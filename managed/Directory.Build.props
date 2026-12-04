@@ -1,0 +1,26 @@
+<Project>
+  <!--
+    Shared settings for the Cult360 managed projects.
+
+    UnityLibDir: the player's game assemblies after the patcher's passes.
+      lib/public/   publicized copies: what Unity360.Engine compiles against
+      lib/patched/  publicized + every engine call redirected into the engine
+    tools/build_managed.py fills both from the Steam install; nothing under lib/
+    may be committed or redistributed.
+  -->
+  <PropertyGroup>
+    <UnityLibDir Condition="'$(UnityLibDir)' == ''">$(MSBuildThisFileDirectory)lib/patched/</UnityLibDir>
+    <UnityPublicDir Condition="'$(UnityPublicDir)' == ''">$(MSBuildThisFileDirectory)lib/public/</UnityPublicDir>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- Cult's Unify layer makes CultureInfo("en-us"): in invariant mode a named culture is allowed (invariant data under
+         its name, en-US formats as invariant does) instead of CultureNotFoundException -->
+    <PredefinedCulturesOnly>false</PredefinedCulturesOnly>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- the wasm publish (obj/) and the PC builds (obj_pc/) keep separate intermediates: neither compiles the other's -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;obj_pc/**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>
