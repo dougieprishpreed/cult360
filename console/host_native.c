@@ -148,18 +148,22 @@ static void test_carry(void) {
 #ifdef _WIN32
 __declspec(dllimport) void __stdcall GetCurrentThreadStackLimits(unsigned long long* low, unsigned long long* high);
 static unsigned long long stack_lo, stack_hi, stack_peak_kb;
-static void stack_report(void) {
-    static int on = -1;
+static int stack_on = -1;
+/* On the guest's thread before the player starts (u360_guest_start_hook): the boot's depth counts too. */
+static void stack_paint(void) {
     volatile char here = 0;
-    if (on < 0) {
-        on = getenv("U360_STACK_REPORT") != NULL;
-        if (on) {
-            GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
-            stack_lo += 64 * 1024;   /* past the guard pages */
-            memset((void*)(uintptr_t)stack_lo, 0xCD, (size_t)((uintptr_t)&here - 16384 - stack_lo));
-        }
+    if (stack_on >= 0) return;
+    stack_on = getenv("U360_STACK_REPORT") != NULL;
+    if (stack_on) {
+        GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
+        stack_lo += 64 * 1024;   /* past the guard pages */
+        memset((void*)(uintptr_t)stack_lo, 0xCD, (size_t)((uintptr_t)&here - 16384 - stack_lo));
     }
-    if (!on || frame_no % 300 != 0) return;
+}
+static void stack_report(void) {
+    volatile char here = 0;
+    stack_paint();
+    if (!stack_on || frame_no % 300 != 0) return;
     {
         const unsigned* p = (const unsigned*)(uintptr_t)stack_lo;
         unsigned long long kb;
@@ -701,6 +705,12 @@ int main(int argc, char** argv) {
         Sleep((unsigned long)atol(getenv("U360_START_DELAY_MS")));
 #endif
     }
+#ifdef _WIN32
+    {
+        extern void (*u360_guest_start_hook)(void);
+        u360_guest_start_hook = stack_paint;
+    }
+#endif
     code = u360_run(root, guestc, guest, memory_mb, getenv("U360_STACK_MB") ? (unsigned)atoi(getenv("U360_STACK_MB")) : 64, -1);
     u360_check3d_report();
     if (wav) { wav_header(wav, audio_frames); fclose(wav); }

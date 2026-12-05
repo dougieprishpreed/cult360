@@ -1745,7 +1745,12 @@ void i4_u3605_audio(wasmModuleInstance* inst, U32 samples, U32 frames) {
     u360_plat_audio(srt_mem_ptr(samples), (int)frames);
 }
 
+/* Called on the guest's thread before the player starts (host_native: U360_STACK_REPORT paints the stack here, so
+ * the boot's depth is measured too). */
+void (*u360_guest_start_hook)(void) = NULL;
+
 static void run_start(void* p) {
+    if (u360_guest_start_hook != NULL) u360_guest_start_hook();
     m6_playerExport6_X5Fstart((m6_playerInstance*)p);
 }
 

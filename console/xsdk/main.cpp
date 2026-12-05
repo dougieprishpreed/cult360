@@ -165,6 +165,9 @@ extern "C" void srt_get_stats(void* out);
 // logged. The third console run of cult360 froze ~40 s in, right after the bootstrap, with 95 MB free; its log
 // ended 2 s before the freeze could be placed.
 const unsigned BOOT_TRACE_FRAMES = 30;
+// The log writer's step, for the watchdog (below): where it is if its lines stop.
+volatile const char* g_logw_stage = "start";
+volatile unsigned g_logw_ticks = 0;
 static inline bool boot_trace() { return g_frames_seen < BOOT_TRACE_FRAMES; }
 static void boot_memory_sample() {
     static unsigned last_free = 0;
@@ -192,12 +195,17 @@ void* log_writer(void*) {
     unsigned frames_at = 0;
     for (unsigned tick = 1;; ++tick) {
         struct timespec ts = { 0, 100000000 };
+        g_logw_stage = "sleeping";
         nanosleep(&ts, NULL);
+        g_logw_ticks = tick;
         unsigned s = (unsigned)((now_ms() - start) / 1000.0);
         bool beat = tick % (s < 120 ? 20 : 100) == 0;
         // The player's output during a long frame (otherwise drained at the next frame).
+        g_logw_stage = "draining the player's output";
         if (g_player_started) u360_drain_output();
+        g_logw_stage = "writing the report";
         if (g_report_due) host_report();
+        g_logw_stage = "the heartbeat";
         if (beat) {
             struct { unsigned long long memory, capacity, stdout_bytes, wasi_calls; } st;
             srt_get_stats(&st);
@@ -256,10 +264,13 @@ void* log_writer(void*) {
             }
         }
         if (boot_trace()) {
+            g_logw_stage = "sampling memory";
             boot_memory_sample();
+            g_logw_stage = "writing the log (boot)";
             flush_log(true);   // nothing queued: no write, no sync
             synced_at = now;
         }
+        g_logw_stage = "writing the log";
         if (tick % 20 == 0 && idle) {
             // Synced every 2 s while loading or stalled: written but not synced, the lines before a lock-up were lost
             // with the power (30 s between syncs before); in play nothing is written.
@@ -4701,6 +4712,7 @@ static bool gpu_lock_within(unsigned ms) {
     return true;
 }
 extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsigned long long to) {
+    Stage stage("runtime: growing the linear memory");
     if (u360_growth_bare) {   // a block of the collector's (u360_gc_grow): its pages are committed as it uses them
         u360_growth_left = 1;
         return 0;
@@ -4747,6 +4759,7 @@ extern "C" int u360_plat_texture_tight(void) {
 // goes back to the console (decommitted: the textures' room), and comes back, zeroed, before the collector uses it;
 // textures not drawn lately make room when free memory would fall under the player's floor.
 extern "C" int u360_plat_memory_decommit(void* p, size_t n) {
+    Stage stage("collector: giving pages back");
     void* q = p;
     uint32_t size = (uint32_t)n;
     NTSTATUS st = NtFreeVirtualMemory(&q, &size, MEM_DECOMMIT, 0);
@@ -4761,6 +4774,7 @@ extern "C" int u360_plat_memory_decommit(void* p, size_t n) {
     return 0;
 }
 extern "C" int u360_plat_memory_commit(void* p, size_t n) {
+    Stage stage("collector: committing pages");
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
     unsigned need_mb = (unsigned)(n >> 20) + 1 + PLAYER_FLOOR_MB;
@@ -4860,6 +4874,63 @@ void install_fault_handler() {
     logf("fault: a fault in the title's code is reported to default.log (the link map names its addresses)");
 }
 }  // namespace
+
+// ------------------------------------------------------------ the watchdog
+// game:\watch.txt: a line every 250 ms from a thread of its own (hardware thread 1) until frame 300, written with the
+// kernel's own file calls: no lock, no malloc, no stdio of the log's. The fourth console run's log stopped 2 s after
+// the boot trace's last line with 91+ MB free and the splash still up: if this file goes on after the log stops, the
+// title hung (each line names the game thread's and the log writer's place and which locks are held); if both stop
+// together, the whole console froze.
+static HANDLE g_watch_file = 0;
+static uint64_t g_watch_at = 0;
+static void watch_write(const char* text, unsigned n) {
+    IO_STATUS_BLOCK io;
+    uint64_t at = g_watch_at;
+    if (NT_SUCCESS(NtWriteFile(g_watch_file, 0, NULL, NULL, &io, text, n, &at))) g_watch_at += n;
+    NtFlushBuffersFile(g_watch_file, &io);
+}
+static bool watch_open() {
+    static const char path[] = "game:\\watch.txt";
+    ANSI_STRING name = { (uint16_t)(sizeof(path) - 1), (uint16_t)sizeof(path), path };
+    OBJECT_ATTRIBUTES attributes = { OB_DOS_DEVICES, &name, 0 };
+    IO_STATUS_BLOCK io;
+    return NT_SUCCESS(NtCreateFile(&g_watch_file, GENERIC_WRITE | SYNCHRONIZE, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL,
+                                   FILE_SHARE_READ, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE));
+}
+static void* watchdog(void*) {
+    xsdk_thread_move(1);
+    char line[400];
+    double start = now_ms();
+    for (unsigned beat = 1;; ++beat) {
+        struct timespec ts = { 0, 250000000 };
+        nanosleep(&ts, NULL);
+        unsigned ms = (unsigned)(now_ms() - start);
+        unsigned free_mb = 0, total_mb = 0;
+        memory_mb(&free_mb, &total_mb);
+        bool log_free = pthread_mutex_trylock(&g_log_lock) == 0;
+        if (log_free) pthread_mutex_unlock(&g_log_lock);
+        bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
+        if (gpu_free) pthread_mutex_unlock(&g_gpu_lock);
+        struct { unsigned long long memory, capacity, stdout_bytes, wasi_calls; } st;
+        srt_get_stats(&st);
+        int n = snprintf(line, sizeof(line),
+                         "%u ms: frame %u; game thread: %s; log writer: %s (tick %u); %u MB free; collector commits %u, "
+                         "decommits %u; wasi calls %u, output %u KB; reads %u, opens %u; log lock %s, renderer lock %s\r\n",
+                         ms, g_frames_seen, (const char*)g_stage, (const char*)g_logw_stage, g_logw_ticks, free_mb,
+                         g_gc_commits, g_gc_decommits, (unsigned)st.wasi_calls, (unsigned)(st.stdout_bytes >> 10), g_io_reads,
+                         g_io_opens, log_free ? "free" : "held", gpu_free ? "free" : "held");
+        if (n > 0) watch_write(line, (unsigned)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
+        if (g_frames_seen >= 300) {
+            static const char done[] = "frame 300: the watchdog stops\r\n";
+            watch_write(done, sizeof(done) - 1);
+            return NULL;
+        }
+        if (ms > 600000) {   // ten minutes in: a line every 5 s
+            struct timespec slow = { 4, 750000000 };
+            nanosleep(&slow, NULL);
+        }
+    }
+}
 
 int main() {
     FILE* fresh = fopen(U360_LOG_PATH, "wb");
@@ -4975,6 +5046,13 @@ int main() {
     }
     pthread_t th;
     if (pthread_create(&th, NULL, log_writer, NULL) == 0) g_log_thread = true;
+    if (watch_open()) {
+        pthread_t wth;
+        pthread_create(&wth, NULL, watchdog, NULL);
+        logf("watchdog: game:\\watch.txt, a line every 250 ms until frame 300");
+    } else {
+        logf("watchdog: game:\\watch.txt could not be made");
+    }
     // Each start-up step's memory (free memory before and after): between the player module and the first frame the
     // first runs lost ~105 MB, which the player's budget is short of.
     unsigned step_free = f;
