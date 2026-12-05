@@ -241,7 +241,7 @@ def stage_c(a):
     else:
         hoist_memory_base(cdir)
     if not a.no_cold_os:
-        split_cold(cdir, LINKMAP, HOT_LIST)
+        split_cold(cdir, LINKMAP, HOT_LIST, a.all_cold)
     else:
         print("the -Os split is off (--no-cold-os): every function -O2")
     hook_gc_memory(cdir, LINKMAP)
@@ -283,24 +283,30 @@ def function_names(linkmap, header):
     return out
 
 
-def split_cold(cdir, linkmap, hot_list):
+def split_cold(cdir, linkmap, hot_list, all_cold=False):
     """Each player file's functions that ran rarely when sampled go to a twin, <file>_cold.c, which the console
     compiles for size (-Os, console/xsdk/CMakeLists.txt: 12-16% smaller than -O2, and slower). The list names
     each method of the sampled build hot or cold; a method it doesn't name (new since) stays -O2, as does
     everything without a list. --no-cold-os: none split. The first console build with it (hw31) stopped at
     start-up, the GCC counted-loop bug's doing (-fno-branch-count-reg since): the split build passed every
     console probe (hw36) and played, 10 MB less resident."""
-    if not os.path.exists(hot_list) or not os.path.exists(linkmap):
+    names = None
+    if all_cold:
+        # --all-cold: no sampled list yet (a new game's first console builds): every function to the -Os files, the
+        # smallest resident code, until tools/hot_functions.py has sampled host_native
+        pass
+    elif not os.path.exists(hot_list) or not os.path.exists(linkmap):
         print("no hot list (%s): every function -O2" % hot_list)
         return
     hot, cold = set(), set()
-    with open(hot_list, encoding="utf-8") as f:
-        for line in f:
-            if line.startswith("H "):
-                hot.add(line[2:].rstrip("\n"))
-            elif line.startswith("C "):
-                cold.add(line[2:].rstrip("\n"))
-    names = function_names(linkmap, os.path.join(cdir, "player.h"))
+    if not all_cold:
+        with open(hot_list, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("H "):
+                    hot.add(line[2:].rstrip("\n"))
+                elif line.startswith("C "):
+                    cold.add(line[2:].rstrip("\n"))
+        names = function_names(linkmap, os.path.join(cdir, "player.h"))
     sig = re.compile(r"^\w+ (f\d+)\(wasmModuleInstance\* instance")
     n_hot = n_cold = n_new = 0
     for name in sorted(os.listdir(cdir)):
@@ -322,8 +328,8 @@ def split_cold(cdir, linkmap, hot_list):
             cur.append(ln)
             depth += ln.count("{") - ln.count("}")
             if depth == 0:
-                method = names.get(fname)
-                if method in cold:
+                method = names.get(fname) if names is not None else None
+                if all_cold or method in cold:
                     rare.extend(cur)
                     n_cold += 1
                 else:
@@ -552,6 +558,8 @@ def main():
                     help="C stage: every access through i->m0 as w2c2 writes it (a console test of the hoist)")
     ap.add_argument("--segments-in-c", action="store_true",
                     help="C stage: the data segments as LZ4 arrays in the C, no PLAYER.DAT (a console test)")
+    ap.add_argument("--all-cold", action="store_true",
+                    help="C stage: every function to the -Os files (no sampled hot list yet)")
     ap.add_argument("--no-cold-os", action="store_true",
                     help="C stage: leave every function in its file (-O2), not the ones hot_functions.txt marks rarely "
                          "run in <file>_cold.c, which the console compiles -Os (10 MB less resident)")

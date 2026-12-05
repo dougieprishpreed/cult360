@@ -10,7 +10,7 @@ namespace Unity360.Engine
     /// %APPDATA%\Cuphead) is patched to ask here instead, so the port never
     /// reads or writes the installed game's saves.
     /// </summary>
-    public static class Platform
+    public static partial class Platform
     {
         /// <summary>
         /// Quick Outline's Outline.SmoothNormals (the patcher's body replacements): each vertex's normal averaged with

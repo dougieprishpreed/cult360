@@ -19,5 +19,11 @@
     <Assembly Name="UnityEngine.UI">
       <Type Name="UnityEngine.UI.Selectable" Dynamic="Required All" />
     </Assembly>
+    <!-- Cult of the Lamb's serialized fields of Unity.Mathematics types (VFXScreenShaker's float2 and others): the field
+         decoder reads their fields by reflection; trimmed, a float2 decoded as 4 of its 12 bytes. -->
+    <Assembly Name="Unity.Mathematics">
+      <Type Name="Unity.Mathematics.float2" Dynamic="Required All" />
+      <Type Name="Unity.Mathematics.float3" Dynamic="Required All" />
+    </Assembly>
   </Application>
 </Directives>

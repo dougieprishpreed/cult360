@@ -53,6 +53,22 @@ def export(sf, rel, outdir, stats, only_missing, quality):
             stats["errors"].append("%s %d: %s" % (rel, path_id, e))
 
 
+
+def bundle_paths(data):
+    """The game's asset bundles: StreamingAssets/AssetBundles (Cuphead), or Addressables' aa/<platform>/*.bundle (Cult of
+    the Lamb), keyed by file name as tools/convert_objects.py keys them (objects/bundles/<bundle file name>/)."""
+    out = []
+    for sub in ("AssetBundles", "aa"):
+        bdir = os.path.join(data, "StreamingAssets", sub)
+        if not os.path.isdir(bdir):
+            continue
+        for root, _, fs in os.walk(bdir):
+            for bname in fs:
+                if not bname.endswith((".manifest", ".json", ".hash", ".xml")):
+                    out.append(os.path.join(root, bname))
+    return sorted(out, key=os.path.basename)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--game", required=True)
@@ -80,12 +96,13 @@ def main():
             if hasattr(sf, "objects"):
                 export(sf, os.path.basename(name) + ".chob", outdir, stats, a.only_missing, a.quality)
     if a.bundles:
-        bdir = os.path.join(data, "StreamingAssets", "AssetBundles")
-        for bname in sorted(os.listdir(bdir)):
-            path = os.path.join(bdir, bname)
-            if not os.path.isfile(path) or bname.endswith(".manifest"):
+        for path in bundle_paths(data):
+            bname = os.path.basename(path)
+            try:
+                env = UnityPy.load(path)
+            except Exception as e:  # noqa: BLE001 - recorded, never silent
+                stats["errors"].append("%s: %s" % (bname, e))
                 continue
-            env = UnityPy.load(path)
 
             def walk(files):
                 for fname, sf in list(files.items()):

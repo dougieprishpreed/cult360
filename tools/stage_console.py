@@ -5,7 +5,7 @@
                      [--workers 2]
 
 Writes <folder>/default.xex, <folder>/GameData/PLAYER.DAT (the module's data
-segments, read at start: from the same build as the XEX), <folder>/GameData/{objects,fonts}, the packs
+segments, read at start: from the same build as the XEX), <folder>/GameData/{objects,fonts,video,StreamingAssets}, the packs
 <folder>/GameData/CTEX0.PAK... and AUDIO0.PAK..., and <folder>/licenses/,
 the layout console/xsdk/main.cpp reads from game:\\.
 
@@ -304,6 +304,8 @@ def main():
     ap.add_argument("--data", default=os.path.join(ROOT, "work", "GameData"))
     ap.add_argument("--xex", default=os.path.join(ROOT, "work", "console", "xsdk", "default.xex"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--max-video-mb", type=int, default=0,
+                    help="leave out converted videos larger than this (MB; 0: all): the engine ends a missing one at once")
     ap.add_argument("--workers", type=int, default=2, help="processes compressing textures (below-normal priority)")
     ap.add_argument("--no-xex", action="store_true", help="the data only (a PC check of the packs; 360convert)")
     ap.add_argument("--xex-only", action="store_true",
@@ -328,8 +330,13 @@ def main():
     packs = write_packs("CTEX", ctex, a.workers) + write_packs("AUDIO", audio, 1)
     plans = {"objects": plan(os.path.join(a.data, "objects"), (".chob", ".bin")),
              # the intro videos' frames (tools/convert_video.py), streamed by the engine's VideoPlayer
-             "video": plan(os.path.join(a.data, "video"), (".v360",)) if os.path.isdir(os.path.join(a.data, "video")) else [],
+             "video": [v for v in (plan(os.path.join(a.data, "video"), (".v360",)) if os.path.isdir(os.path.join(a.data, "video")) else [])
+                       if not a.max_video_mb or os.path.getsize(v[0]) <= a.max_video_mb << 20],
              "": [(os.path.join(PACKS, f), f) for f in packs + [write_audio_info(audio)]]}
+    # Addressables' runtime data (settings.json, catalog.json under StreamingAssets/aa): Cult of the Lamb finds its
+    # scenes and prefabs through it (tools/convert_objects.py copies it)
+    if os.path.isdir(os.path.join(a.data, "StreamingAssets")):
+        plans["StreamingAssets"] = plan(os.path.join(a.data, "StreamingAssets"), None)
     # Each scene's sprite pages in first-draw order (the console's learned read-ahead starts from these; it writes its
     # own beside the XEX): the player's console plays' (console/learned, tools/import_learned.py) where there are any,
     # else the PC's bot plays' (work/console/learned, tools/learned_lists.py).

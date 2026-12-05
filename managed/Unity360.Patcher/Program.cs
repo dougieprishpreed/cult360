@@ -43,6 +43,19 @@ internal static class Program
                 case "gen": return Gen(Need("in"), Need("impl"), Need("out"), opt.GetValueOrDefault("list"));
                 case "dump": return Dump(Need("in"), Need("type"), Need("method"));
                 case "redirect": return Redirect(Need("in"), Need("engine"), Need("out"), opt.GetValueOrDefault("report"), opt.GetValueOrDefault("fixes"));
+                case "scriptasms":
+                    {
+                        // assemblies defining Unity script classes (UnityEngine.Object subclasses outside UnityEngine.*): the ones
+                        // the AOT build must root, since the data names their classes and nothing in the code may (the wasm roots)
+                        foreach (var f in Dlls(Need("in")))
+                        {
+                            using var asm = AssemblyDefinition.ReadAssembly(f, ReadParams(Need("in")));
+                            if (asm.Name.Name.StartsWith("UnityEngine", StringComparison.Ordinal)) continue;
+                            int n = AllTypes(asm.MainModule).Count(t => !t.IsAbstract && IsUnityObject(t));
+                            if (n > 0) Console.WriteLine($"{n,6} {asm.Name.Name}");
+                        }
+                        return 0;
+                    }
                 case "uobjects":
                     {
                         // short names of every UnityEngine.Object class (porting aids)
@@ -546,7 +559,24 @@ internal static class Program
         // PPv2's effect classes (PostProcessManager.ReloadBaseTypes, at the first PostProcessVolume's OnEnable)
         ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Reflection.Assembly[] System.AppDomain::GetAssemblies()", "PostProcessAssemblies"),
         ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Type[] System.Reflection.Assembly::GetTypes()", "TypesOf"),
+        // InputSystem's custom type registration (InputManager.RegisterCustomTypes): NativeAOT keeps no assembly
+        // references, and the PlatformNotSupportedException left InputSystem uninitialized (Platform.ReferencedAssemblies)
+        ("UnityEngine.InputSystem.InputManager", "System.Reflection.AssemblyName[] System.Reflection.Assembly::GetReferencedAssemblies()", "ReferencedAssemblies"),
+        // Cult of the Lamb's save writer: its MessagePack saves written on a thread of their own (the console player has
+        // one thread: the work runs where it starts), every file AES-encrypted (System.Security.Cryptography is a stub on
+        // wasi: Platform's AES and SaveCrypto's stream, the same bytes)
+        ("MMJsonDataReadWriter`1", "System.Void System.Threading.Thread::.ctor(System.Threading.ThreadStart)", "NewThread"),
+        ("MMJsonDataReadWriter`1", "System.Void System.Threading.Thread::Start()", "StartThread"),
+        ("MMJsonDataReadWriter`1", "System.Security.Cryptography.Aes System.Security.Cryptography.Aes::Create()", "AesCreate"),
+        ("MMJsonDataReadWriter`1", "System.Byte[] System.Security.Cryptography.SymmetricAlgorithm::get_IV()", "AesIV"),
+        ("MMJsonDataReadWriter`1", "System.Security.Cryptography.ICryptoTransform System.Security.Cryptography.SymmetricAlgorithm::CreateEncryptor(System.Byte[],System.Byte[])", "AesEncryptor"),
+        ("MMJsonDataReadWriter`1", "System.Security.Cryptography.ICryptoTransform System.Security.Cryptography.SymmetricAlgorithm::CreateDecryptor(System.Byte[],System.Byte[])", "AesDecryptor"),
+        ("MMJsonDataReadWriter`1", "System.Void System.Security.Cryptography.CryptoStream::.ctor(System.IO.Stream,System.Security.Cryptography.ICryptoTransform,System.Security.Cryptography.CryptoStreamMode)", "NewCryptoStream"),
+        ("MMJsonDataReadWriter`1", "System.Void System.Security.Cryptography.RNGCryptoServiceProvider::.ctor()", "NewRng"),
+        ("MMJsonDataReadWriter`1", "System.Void System.Security.Cryptography.RandomNumberGenerator::GetBytes(System.Byte[])", "RngGetBytes"),
     };
+
+    static readonly Dictionary<string, int> scopedHits = new();
 
     static bool Scoped(TypeDefinition t, MethodReference mr, out string name)
     {
@@ -556,6 +586,7 @@ internal static class Program
             if ((full == type || full.StartsWith(type + "/", StringComparison.Ordinal)) && mr.FullName == call)
             {
                 name = platform;
+                scopedHits[type + " " + call] = scopedHits.GetValueOrDefault(type + " " + call) + 1;
                 return true;
             }
         return false;
@@ -929,6 +960,19 @@ internal static class Program
         return n;
     }
 
+    /// <summary>The local an stloc (any form) stores to, else null.</summary>
+    static VariableDefinition? StoredLocal(MethodDefinition m, Instruction? ins)
+    {
+        if (ins == null) return null;
+        var vars = m.Body.Variables;
+        return ins.OpCode.Code switch
+        {
+            Code.Stloc_0 => vars[0], Code.Stloc_1 => vars[1], Code.Stloc_2 => vars[2], Code.Stloc_3 => vars[3],
+            Code.Stloc_S or Code.Stloc => ins.Operand as VariableDefinition,
+            _ => null,
+        };
+    }
+
     static int ReplaceCalls(List<AssemblyDefinition> assemblies, AssemblyDefinition engine)
     {
         var platform = engine.MainModule.GetType(EngineNamespace + ".Platform")
@@ -949,9 +993,20 @@ internal static class Program
                         ins.OpCode = OpCodes.Call;
                         ins.Operand = m.Module.ImportReference(target);
                         n++;
+                        // A constructor replaced by an engine method giving an object of its own type (CryptoStream ->
+                        // SaveCrypto.CbcStream): the local the object goes to takes that type, so no call on it is bound to
+                        // the BCL type's own methods (NativeAOT devirtualizes calls on a type nothing derives from).
+                        if (mr.Name == ".ctor" && target.ReturnType.FullName != mr.DeclaringType.FullName && StoredLocal(m, ins.Next) is { } v)
+                        {
+                            if (v.VariableType.FullName != mr.DeclaringType.FullName)
+                                throw new InvalidOperationException(m.FullName + ": a " + mr.DeclaringType.FullName + " stored in a local of type " + v.VariableType.FullName);
+                            v.VariableType = m.Module.ImportReference(target.ReturnType);
+                        }
                     }
                 }
         Console.WriteLine($"redirect: {n} BCL calls (PC folders, assembly loads, GC.Collect, BigInteger formats) now call Unity360.Engine.Platform");
+        foreach (var (type, call, platformName) in ScopedReplacements)
+            Console.WriteLine($"  scoped {platformName}: {scopedHits.GetValueOrDefault(type + " " + call)} calls in {type}");
         return n;
     }
 

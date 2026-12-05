@@ -41,7 +41,9 @@ import texture2ddecoder
 from PIL import Image
 
 
-BGRA_MAX = 1024   # --bgra-max
+# --bgra-max: textures up to this size stay BGRA8. Cult of the Lamb's textures are painted, not pixel art: at 1024
+# they came to 4,862 BGRA8 textures (7.1 GB); at 64 only icons-sized ones stay uncompressed
+BGRA_MAX = 64
 
 
 def decode(fmt, w, h, data):
@@ -68,6 +70,11 @@ def decode(fmt, w, h, data):
         v = np.frombuffer(data[:w * h * 2], "<u2").reshape(h, w)
         ch = [((v >> s) & 15).astype(np.uint8) * 17 for s in (8, 4, 0, 12)]
         return np.stack(ch, axis=-1)
+    elif fmt == 7:   # RGB565
+        v = np.frombuffer(data[:w * h * 2], "<u2").reshape(h, w).astype(np.uint32)
+        r, g, b = (v >> 11) & 31, (v >> 5) & 63, v & 31
+        ch = [(r * 255 + 15) // 31, (g * 255 + 31) // 63, (b * 255 + 15) // 31]
+        return np.stack([c.astype(np.uint8) for c in ch] + [np.full((h, w), 255, np.uint8)], axis=-1)
     elif fmt == 13:  # RGBA4444
         v = np.frombuffer(data[:w * h * 2], "<u2").reshape(h, w)
         ch = [((v >> s) & 15).astype(np.uint8) * 17 for s in (12, 8, 4, 0)]
@@ -89,6 +96,18 @@ def halve(img):
     h, w = img.shape[:2]
     im = Image.fromarray(np.ascontiguousarray(img[:h - h % 2, :w - w % 2]), "RGBA")
     return np.asarray(im.resize((w // 2, h // 2), Image.LANCZOS)).copy()
+
+
+def fit4(img):
+    """Sides resized to the next multiples of 4 (Lanczos-3 on premultiplied colour, as halve), so a page whose size
+    isn't one can be DXT: the console's DXT images are whole blocks. Cult of the Lamb's sprite atlases are mostly odd
+    sizes (1058, 4175...), and kept as BGRA8 they came to 8.4 GB. UVs are normalized, so nothing else changes."""
+    h, w = img.shape[:2]
+    nh, nw = h + (-h) % 4, w + (-w) % 4
+    if (nh, nw) == (h, w):
+        return img
+    im = Image.fromarray(np.ascontiguousarray(img), "RGBA")
+    return np.asarray(im.resize((nw, nh), Image.LANCZOS)).copy()
 
 
 def pad4(img):
@@ -317,7 +336,12 @@ def convert(src, dst, max_size):
     # Point-sampled pixel art keeps its exact texels (BGRA8) up to --bgra-max; single-channel
     # font atlases (SDF) above 256 px go to DXT5's alpha, whose 8-level ramps suit distances.
     big_alpha = fmt == 1 and max(sw, sh) > 256
-    if not big_alpha and (fmt == 1 or sw * sh <= 64 * 64 or sw % 4 or sh % 4 or max(sw, sh) <= BGRA_MAX):
+    small = sw * sh <= 64 * 64 or max(sw, sh) <= BGRA_MAX
+    if (sw % 4 or sh % 4) and not small and (big_alpha or fmt != 1):
+        img = fit4(img)
+        sh, sw = img.shape[:2]
+        alpha = img[..., 3]
+    if not big_alpha and (fmt == 1 or sw % 4 or sh % 4 or small):
         kind = 3
         payload = img[..., [2, 1, 0, 3]].tobytes()   # BGRA
     elif alpha.min() == 255 or np.all((alpha == 0) | (alpha == 255)):
@@ -351,6 +375,12 @@ def below_normal():
         k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)   # BELOW_NORMAL_PRIORITY_CLASS
 
 
+def worker_init(bgra_max):
+    global BGRA_MAX
+    BGRA_MAX = bgra_max
+    below_normal()
+
+
 def convert_job(job):
     src, dst, max_size = job
     try:
@@ -369,7 +399,7 @@ def main():
     ap.add_argument("--halved-only", action="store_true",
                     help="only the textures <data>/ctex holds halved (the full-size atlas pages tools/cluster_console.py cuts up)")
     ap.add_argument("--workers", type=int, default=1, help="processes, at below-normal priority")
-    ap.add_argument("--bgra-max", type=int, default=1024, help="textures up to this size stay uncompressed BGRA8 (pixel art)")
+    ap.add_argument("--bgra-max", type=int, default=BGRA_MAX, help="textures up to this size stay uncompressed BGRA8 (pixel art)")
     a = ap.parse_args()
     global BGRA_MAX
     BGRA_MAX = a.bgra_max
@@ -388,7 +418,9 @@ def main():
     t0 = time.time()
     if a.workers > 1:
         import multiprocessing
-        pool = multiprocessing.Pool(a.workers, initializer=below_normal)
+        # the workers are new processes (spawned on Windows): --bgra-max reaches them through the initializer, not
+        # this process's global (they kept the default 1024: 4,862 of Cult's pages stayed BGRA8)
+        pool = multiprocessing.Pool(a.workers, initializer=worker_init, initargs=(a.bgra_max,))
         results = pool.imap(convert_job, jobs, chunksize=1)
     else:
         results = map(convert_job, jobs)

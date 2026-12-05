@@ -9,7 +9,7 @@ Unity360.Engine (C#). Both are compiled ahead of time to WebAssembly (NativeAOT-
 for the console with the open xSDK and vulkan4xenon. The engine is shared with the Cuphead360 and Clover360 ports.
 Unity 2022's engine bindings are mapped onto it by generated and hand-written adapters (`Impl/U22`).
 
-So far only the PC test player is set up. The console steps will be added here as they work.
+The PC test player comes first (it is the reference the console build is checked against), then the console build.
 
 ## What you need
 
@@ -18,8 +18,9 @@ So far only the PC test player is set up. The console steps will be added here a
   and `Cult Of The Lamb_Data`, linked or copied to `cult360\game\Cult of the Lamb` (or named with `--game`).
 - Python 3.13 with `UnityPy==1.25.4 numpy Pillow texture2ddecoder lz4`; ffmpeg on PATH.
 - The .NET 10 SDK; `ilspycmd` (dotnet tool) only for reading the game's code.
-- For the console build later: wasi-sdk 29, Spire360's w2c2 build, and the CTR360-XSDK WSL distro with xsdk,
-  vulkan4xenon and glslang in `/opt/cult360-xsdk`.
+- For the console build: Spire360 checked out next to this folder (its wasm runtime and its w2c2 build), clang on
+  PATH for the PC check, and the CTR360-XSDK WSL distro with xsdk, vulkan4xenon, glslang and the toolchain built in
+  `/opt/ctr360-xsdk` (read only; this port builds into `/opt/cult360-xsdk`). About 25 GB free for the build.
 
 ## The PC test player
 
@@ -51,3 +52,37 @@ Set these environment variables for a run:
 - `U360_TRACE_COROUTINES=<part of a name>`: every step of the coroutines whose iterator type's name holds it, what
   they yield, and what they wait for every 30 frames.
 - `U360_TRACE_ACT=1`: what each instantiation allocates during a scene's activation (slow).
+
+## The console build
+
+```
+python tools\convert_textures.py --game "game\Cult of the Lamb" --out work\GameData --bundles
+python tools\convert_console.py --data work\GameData --workers 4
+python tools\convert_audio.py --game "game\Cult of the Lamb" --out work\GameData --bundles
+python tools\build_managed.py --stage wasm,c --all-cold
+python tools\build_console.py --stage native --jobs 3
+python tools\stage_console.py --to work\stage_pc --no-xex
+python tools\build_console.py --stage xsdk --jobs 4
+python tools\stage_console.py --to E:\Apps\cult360
+```
+
+- `convert_textures.py` exports every Texture2D as the GPU uses it (Crunch unpacked to DXT; about 12 GB in
+  `work\GameData\textures`). `convert_console.py` makes the console's textures from them (`work\GameData\ctex`: DXT1,
+  DXT5, and BGRA8 only for icon-sized ones; pages over 2048 halved; about 4.2 GB, 14 minutes with 4 workers). The
+  stager packs them with LZ4 into about 0.6 GB: the game's atlases are mostly empty space.
+- `convert_audio.py` exports the few Unity AudioClips. The game's sound is FMOD Studio, which the console build doesn't
+  play yet.
+- `build_managed.py --stage wasm,c` compiles the game and the engine ahead of time to WebAssembly (about 165 MB, 10
+  minutes) and translates it to C (`work\managed\c`, about 900 MB in 480 files, and `PLAYER.DAT`, the module's data).
+  `--all-cold` builds every function for size until a sampled list of the hot ones exists.
+- `build_console.py --stage native` builds `work\console\native\host_native.exe`, the console build's code as a
+  headless PC program (about 20 minutes). Check it before every console build: from Git Bash,
+  `MSYS_NO_PATHCONV=1 work/console/native/host_native.exe --root work/stage_pc --frames 3000 -- run --console 1 --data /GameData --save /save`
+  should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
+- `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
+  `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB).
+- `stage_console.py` puts `default.xex`, `GameData` (objects, the texture pack `CTEX0.PAK`, the audio pack, videos,
+  the Addressables catalog, `PLAYER.DAT`) and the licences in one folder: about 5.2 GB. Copy it to the console's drive
+  and start `default.xex`. Staging again copies only what changed. The XEX and `PLAYER.DAT` must come from the same
+  build.
+- The console writes its log to `cult360.txt` beside `default.xex`.

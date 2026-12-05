@@ -54,5 +54,51 @@ namespace Cult360.Fixes
         /// <summary>... and whether it runs fully trusted: yes, as under Mono.</summary>
         [Replaces("Socket.Newtonsoft.Json.Serialization.JsonTypeReflector", "get_FullyTrusted")]
         public static bool JsonFullyTrusted() => true;
+
+        // ---- NativeAOT's limits (the console player: one thread, structure marshalling only for types it saw)
+
+        /// <summary>FMOD's MarshalHelper.SizeOf(typeof(X)) (the cbSize of ADVANCEDSETTINGS, BANK_INFO, CREATESOUNDEXINFO):
+        /// Marshal.SizeOf of a type passed through a helper has no marshalling data under NativeAOT, which threw in
+        /// RuntimeManager.Initialize every frame. These structs are sequential ints, uints, enums, IntPtrs and
+        /// delegates, so the value type's own size is the marshalled size.</summary>
+        [Replaces("FMOD.MarshalHelper", "SizeOf")]
+        public static int FmodSizeOf(Type t) =>
+            t.IsValueType ? System.Runtime.CompilerServices.RuntimeHelpers.SizeOf(t.TypeHandle) : System.Runtime.InteropServices.Marshal.SizeOf(t);
+
+        /// <summary>Spine's SkeletonAnimation.GlobalMultithread (true in the Steam build): off, the game's own path that
+        /// updates each skeleton on the main thread (ProcessFrame at Update). On, skeletons are queued to
+        /// DispatchThread's background thread, which the single-threaded console player can't start.</summary>
+        [IlEdit("Spine.Unity.SkeletonAnimation", ".cctor", "ldc.i4.1; stsfld *::GlobalMultithread")]
+        public static int SpineGlobalMultithread() => 0;
+
+        /// <summary>DispatchThread's constructor (its static instance, made when ManualSkeletonUpdater first asks for
+        /// it): the queues, no thread. Thread.Start threw on the console, so DispatchThread's type initializer failed
+        /// and every skeleton update with it.</summary>
+        [Replaces("DispatchThread", ".ctor")]
+        public static void DispatchThreadCreate(DispatchThread self)
+        {
+            BackgroundQueue(null) = new System.Collections.Concurrent.ConcurrentQueue<DispatchThread.DispatchEvent>();
+            MainQueue(null) = new System.Collections.Concurrent.ConcurrentQueue<DispatchThread.DispatchEvent>();
+            IsRunning(self) = true;
+        }
+
+        // DispatchThread's private fields (not in lib/public's publicized set)
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.StaticField, Name = "_backgroundThreadQueue")]
+        static extern ref System.Collections.Concurrent.ConcurrentQueue<DispatchThread.DispatchEvent> BackgroundQueue(DispatchThread? type);
+
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.StaticField, Name = "_mainThreadQueue")]
+        static extern ref System.Collections.Concurrent.ConcurrentQueue<DispatchThread.DispatchEvent> MainQueue(DispatchThread? type);
+
+        [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_isRunning")]
+        static extern ref bool IsRunning(DispatchThread self);
+
+        /// <summary>DispatchThread.Dispatch: the background work runs now (with GlobalMultithread off nothing queues any);
+        /// its exception goes to the main thread's queue as the thread's did.</summary>
+        [Replaces("DispatchThread", "Dispatch")]
+        public static void DispatchNow(DispatchThread.DispatchEvent action)
+        {
+            try { action(); }
+            catch (Exception e) { DispatchThread.DispatchMain(() => UnityEngine.Debug.LogError(e)); }
+        }
     }
 }

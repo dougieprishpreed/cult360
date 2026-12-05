@@ -88,7 +88,11 @@ def stage_native(a):
             objs.append(obj)
             if n % 5 == 0 or n == len(sources):
                 print("  %d/%d (%.0f s)" % (n, len(sources), time.time() - t0), flush=True)
-    link = [cc, "-o", exe] + objs
+    # The objects through a response file: Cult's 480 C files made a command line past Windows' 32 KB limit
+    rsp = os.path.join(build, "link.rsp")
+    with open(rsp, "w", encoding="utf-8") as f:
+        f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs) + "\n")
+    link = [cc, "-o", exe, "@" + rsp]
     if os.name == "nt":
         link += ["-Wl,/STACK:16777216"]
     else:
