@@ -606,7 +606,7 @@ namespace Unity360.Engine
             c.Handle = new Coroutine();
             c.Handle.m_Ptr = (IntPtr)(nextHandle++);
             handles[c.Handle] = c;
-            owner.Coroutines.Add(c);
+            owner.AddCoroutine(c);
             Live.Add(c);
             PlayerLoop.Track(owner);
             Step(c);
@@ -672,7 +672,7 @@ namespace Unity360.Engine
                     {
                         // Unity treats a yielded IEnumerator as a nested coroutine.
                         var inner = new CoroutineState { Owner = c.Owner, Routine = nested, Handle = new Coroutine() };
-                        c.Owner.Coroutines.Add(inner);
+                        c.Owner.AddCoroutine(inner);
                         Live.Add(inner);
                         c.WaitOn = inner; inner.Waiters.Add(c);
                         Step(inner);

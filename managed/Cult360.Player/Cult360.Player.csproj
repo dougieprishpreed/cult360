@@ -69,6 +69,9 @@
     <IlcLlvmExceptionHandlingModel>emulated</IlcLlvmExceptionHandlingModel>
     <IlcWasmStackSize>2097152</IlcWasmStackSize>
     <UseSystemResourceKeys>false</UseSystemResourceKeys>
+    <!-- No time zone database in the image (331 KB): the console's host gives no zone, so local time was UTC already,
+         and the game's code reads no TimeZoneInfo. -->
+    <InvariantTimezone>true</InvariantTimezone>
     <IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
     <IlcGenerateMstatFile>true</IlcGenerateMstatFile>
   </PropertyGroup>

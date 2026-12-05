@@ -2,6 +2,7 @@
 """Convert the game's FMOD Studio banks into the event programs and samples the engine plays (Impl/Fmod).
 
     convert_fmod.py --game <game folder> --out <GameData dir> [--work work/fmod]
+    convert_fmod.py --index-only --out <GameData dir>     (index.json's bankInfo again from the programs there)
 
 The banks (StreamingAssets/*.bank, FMOD Studio bank version 142) hold the events' graph in <name>.bank and their
 samples in <name>.assets.bank (loaded) and <name>.streams.bank (streamed), each an FSB5 of Vorbis samples, encrypted
@@ -13,7 +14,11 @@ with the project's key (FMODUnity's Settings asset; found by trying the game's s
   game's AudioClips).
 - Each bank with events or buses becomes <out>/fmod/<bank>.json, its program (compile_bank: instruments, buses,
   events with their timelines, transitions and parameters; Spire360's converter, which reads the same bank version),
-  and <out>/fmod/index.json lists the events' banks and the strings bank's paths.
+  and <out>/fmod/index.json lists the events' banks and the strings bank's paths, and per bank (bankInfo) its
+  parameters and whether it is parsed when the game loads it ("eager": other banks' programs name its buses, or its
+  buses have paths: Master). The engine registers a bank's parameters when the game loads it and parses the rest
+  of its program when one of its events is first asked for: the game loads every bank at boot (FMODUnity's Load
+  All), and their programs were 14 MB of the heap, 16 of the 33 banks DLC content.
 
 Reads the game folder only; the intermediate FSBs and Ogg files stay in <work>.
 """
@@ -404,12 +409,62 @@ def compile_bank(bank, sources, samples, version):
     return program
 
 
+BUS_REFS = ('bus', 'parent', 'master')   # the program fields that name a bus (Impl/Fmod/FmodData.cs)
+
+
+def bank_info(prog_out, banks, paths):
+    """Per bank: its parameters (as its program has them) and whether the engine parses it when the game loads it."""
+    progs = {b: json.load(open(os.path.join(prog_out, b + '.json'), encoding='utf-8')) for b in banks}
+    owner = {}
+    for b in banks:
+        for bus in progs[b].get('buses') or {}:
+            owner.setdefault(bus, b)
+
+    def refs(o, out):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in BUS_REFS and isinstance(v, str):
+                    out.add(v)
+                refs(v, out)
+        elif isinstance(o, list):
+            for v in o:
+                refs(v, out)
+    eager = set()
+    for b in banks:
+        named = set()
+        for part in ('nodes', 'events', 'buses'):
+            refs(progs[b].get(part), named)
+        for bus in named - set(progs[b].get('buses') or {}):
+            if bus in owner:
+                eager.add(owner[bus])
+    for bus, b in owner.items():
+        if bus in paths:
+            eager.add(b)
+    return {b: {'parameters': progs[b].get('parameters') or {}, 'eager': b in eager} for b in banks}
+
+
+def write_index(prog_out, banks, events, paths):
+    index = {'version': 2, 'banks': banks, 'events': events, 'paths': paths,
+             'bankInfo': bank_info(prog_out, banks, paths)}
+    open(os.path.join(prog_out, 'index.json'), 'wb').write(json.dumps(index, separators=(',', ':')).encode())
+    eager = [b for b, i in index['bankInfo'].items() if i['eager']]
+    print('fmod: index.json: %d banks, parsed at load: %s' % (len(banks), ', '.join(eager)), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--game', required=True)
+    ap.add_argument('--game')
     ap.add_argument('--out', required=True)
     ap.add_argument('--work', default=os.path.join(ROOT, 'work', 'fmod'))
+    ap.add_argument('--index-only', action='store_true', help="index.json's bankInfo again from the programs in <out>/fmod")
     a = ap.parse_args()
+    if a.index_only:
+        prog_out = os.path.join(a.out, 'fmod')
+        old = json.load(open(os.path.join(prog_out, 'index.json'), encoding='utf-8'))
+        write_index(prog_out, old['banks'], old['events'], old['paths'])
+        return
+    if not a.game:
+        ap.error('--game is needed')
     t0 = time.time()
     data_dir = next(os.path.join(a.game, d) for d in os.listdir(a.game) if d.endswith('_Data'))
     banks_dir = os.path.join(data_dir, 'StreamingAssets')
@@ -499,8 +554,7 @@ def main():
         banks.append(stem)
         for guid in bank['graph']['eventNodes']:
             events.setdefault(guid, stem)
-    index = {'version': 1, 'banks': banks, 'events': events, 'paths': meta['paths']}
-    open(os.path.join(prog_out, 'index.json'), 'wb').write(json.dumps(index, separators=(',', ':')).encode())
+    write_index(prog_out, banks, events, meta['paths'])
     print('fmod: %d samples (%.0f MB) in %s, %d programs (%.1f MB), %d events, %.0f s'
           % (len(written), total / 1e6, audio_out, len(banks), size / 1e6, len(events), time.time() - t0), flush=True)
 

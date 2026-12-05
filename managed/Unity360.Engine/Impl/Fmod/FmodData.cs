@@ -106,6 +106,18 @@ namespace Unity360.Engine.Fmod
         public string[] Labels = Array.Empty<string>();
         public string Auto;
         public bool Discrete => Labels.Length > 0;
+
+        public static FParam Read(string name, object p)
+        {
+            var labels = FJson.Arr(p, "labels");
+            var fp = new FParam
+            {
+                Name = name, Min = (float)FJson.Num(p, "minimum"), Max = (float)FJson.Num(p, "maximum"), Default = (float)FJson.Num(p, "defaultValue"),
+                SeekSpeed = (float)FJson.Num(p, "seekSpeed"), SeekSpeedDown = (float)FJson.Num(p, "seekSpeedDown"), Auto = FJson.Str(p, "auto"),
+            };
+            if (labels != null) { fp.Labels = new string[labels.Count]; for (int i = 0; i < labels.Count; i++) fp.Labels[i] = labels[i] as string ?? ""; }
+            return fp;
+        }
     }
 
     /// <summary>A curve's points: x (seconds on a timeline, or the parameter's value), y, shape, type.</summary>
@@ -447,18 +459,7 @@ namespace Unity360.Engine.Fmod
             var b = new FBank { Name = name };
             var ps = FJson.Obj(root, "parameters");
             if (ps != null)
-                foreach (var kv in ps)
-                {
-                    var p = kv.Value;
-                    var labels = FJson.Arr(p, "labels");
-                    var fp = new FParam
-                    {
-                        Name = kv.Key, Min = (float)FJson.Num(p, "minimum"), Max = (float)FJson.Num(p, "maximum"), Default = (float)FJson.Num(p, "defaultValue"),
-                        SeekSpeed = (float)FJson.Num(p, "seekSpeed"), SeekSpeedDown = (float)FJson.Num(p, "seekSpeedDown"), Auto = FJson.Str(p, "auto"),
-                    };
-                    if (labels != null) { fp.Labels = new string[labels.Count]; for (int i = 0; i < labels.Count; i++) fp.Labels[i] = labels[i] as string ?? ""; }
-                    b.Params[kv.Key] = fp;
-                }
+                foreach (var kv in ps) b.Params[kv.Key] = FParam.Read(kv.Key, kv.Value);
             var ns = FJson.Obj(root, "nodes");
             if (ns != null) foreach (var kv in ns) b.Nodes[kv.Key] = FNode.Read(kv.Key, kv.Value);
             var bs = FJson.Obj(root, "buses");

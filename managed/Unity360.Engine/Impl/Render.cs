@@ -1266,12 +1266,11 @@ namespace Unity360.Engine
                 {
                     var f = AssetDb.File(fn);
                     if (f == null) continue;
-                    foreach (var o in f.Ordered)
-                        if (o.Type == "Shader")
-                        {
-                            string n = Tree.Str(o.Tree, "m_Name");
-                            if (n.Length > 0 && !index.ContainsKey(n)) index[n] = (f, o.PathId);
-                        }
+                    foreach (var o in f.OfType("Shader"))
+                    {
+                        string n = Tree.Str(o.Tree, "m_Name");
+                        if (n.Length > 0 && !index.ContainsKey(n)) index[n] = (f, o.PathId);
+                    }
                 }
             }
             if (!index.TryGetValue(name, out var e)) return null;

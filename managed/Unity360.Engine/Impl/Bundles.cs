@@ -46,7 +46,7 @@ namespace Unity360.Engine
             {
                 var cf = AssetDb.File(f);
                 if (cf == null) continue;
-                var ab = cf.Ordered.FirstOrDefault(o => o.Type == "AssetBundle");
+                var ab = cf.OfType("AssetBundle").FirstOrDefault();
                 if (ab != null) { main = cf; manifest = ab; }
             }
             if (manifest == null) { AssetDb.Problem("bundle without an AssetBundle object: " + name); return null; }
@@ -164,8 +164,8 @@ namespace Unity360.Engine
                     var cf = AssetDb.File(fname);
                     if (cf == null) continue;
                     if (all)
-                        foreach (var o in cf.Ordered)
-                            if (AssetDb.TryBuilt(cf, o.PathId, out var obj) && Objects.Of(obj) is NObject rec && !rec.Destroyed && !(rec is NComponent) && !(rec is NGameObject))
+                        foreach (var id in cf.PathIds())
+                            if (AssetDb.TryBuilt(cf, id, out var obj) && Objects.Of(obj) is NObject rec && !rec.Destroyed && !(rec is NComponent) && !(rec is NGameObject))
                                 Lifecycle.DestroyNow(rec);
                     AssetDb.Forget(cf);
                 }

@@ -398,7 +398,7 @@ namespace Unity360.Engine
                 var dt = fi.DeclaringType.IsGenericType ? fi.DeclaringType.GetGenericTypeDefinition() : fi.DeclaringType;
                 dtName = dt.FullName + "::";
             }
-            bool wasPublic = fi.IsPublic && !Publicized.Fields.Contains(dtName + fi.Name);
+            bool wasPublic = fi.IsPublic && !Publicized.WasNonPublic(dtName, fi.Name);
             if (!wasPublic && fi.GetCustomAttribute<SerializeField>() == null) return false;
             return IsSerializableType(fi.FieldType);
         }

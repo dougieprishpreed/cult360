@@ -53,7 +53,11 @@ namespace Unity360.Engine.Fmod
     sealed class FBankHandle
     {
         public string Name;
-        public FBank Data;   // null for a bank without events of its own (the strings bank)
+        /// <summary>Its program, parsed when first asked for (FmodStudio.LoadBank); null for a bank without events of its
+        /// own (the strings bank).</summary>
+        public FBank Data { get { if (File != null) FmodStudio.Parse(this); return data; } }
+        internal FBank data;
+        internal string File;    // the program not parsed yet
         public IntPtr Handle;
         public IntPtr UserData;
     }
@@ -93,7 +97,7 @@ namespace Unity360.Engine.Fmod
         // ---- banks ----
 
         static string root;
-        static Dictionary<string, object> eventBanks, paths;
+        static Dictionary<string, object> eventBanks, paths, bankInfo;
         static readonly Dictionary<string, string> idOfPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, FBankHandle> banks = new Dictionary<string, FBankHandle>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, FBus> buses = new Dictionary<string, FBus>();
@@ -111,6 +115,7 @@ namespace Unity360.Engine.Fmod
             var index = FJson.Parse(File.ReadAllText(fn));
             eventBanks = FJson.Obj(index, "events") ?? new Dictionary<string, object>();
             paths = FJson.Obj(index, "paths") ?? new Dictionary<string, object>();
+            bankInfo = FJson.Obj(index, "bankInfo");
             foreach (var kv in paths) if (kv.Value is string p) idOfPath[p] = kv.Key;
             Log.Line($"FMOD: {eventBanks.Count} events, {paths.Count} paths");
         }
@@ -122,18 +127,40 @@ namespace Unity360.Engine.Fmod
             string fn = root == null ? null : Path.Combine(root, name + ".json");
             if (fn != null && File.Exists(fn))
             {
-                long t0 = Environment.TickCount64;
-                b.Data = FBank.Load(fn, name);
-                foreach (var kv in b.Data.Buses) buses.TryAdd(kv.Key, kv.Value);
-                foreach (var kv in b.Data.Params)
-                    if (parameters.TryAdd(kv.Key, kv.Value)) parameterIds.Add(kv.Key);
-                foreach (var kv in b.Data.Events)
-                    if (paths != null && paths.TryGetValue(kv.Key, out var p)) kv.Value.Path = p as string;
-                Log.Line($"FMOD: bank {name}: {b.Data.Events.Count} events, {b.Data.Nodes.Count} nodes ({Environment.TickCount64 - t0} ms)");
+                b.File = fn;
+                // The bank's parameters now, in its program's order (the parameter ids the game is given follow it); the
+                // rest of its program when one of its events is first asked for, unless other banks name its buses or
+                // its buses have paths (bankInfo's eager: Master). The game loads every bank at boot (FMODUnity's Load
+                // All): their programs were 14 MB of the heap, and 16 of the 33 banks are DLC content.
+                var info = bankInfo != null && bankInfo.TryGetValue(name, out var bi) ? bi : null;
+                var ps = info == null ? null : FJson.Obj(info, "parameters");
+                if (ps != null)
+                    foreach (var kv in ps)
+                        if (!parameters.ContainsKey(kv.Key)) { parameters[kv.Key] = FParam.Read(kv.Key, kv.Value); parameterIds.Add(kv.Key); }
+                if (info == null || FJson.Bool(info, "eager")) Parse(b);
             }
             b.Handle = NewHandle(b);
             banks[name] = b;
             return b;
+        }
+
+        public static int BanksParsed, BanksDeferred;
+
+        internal static void Parse(FBankHandle b)
+        {
+            string fn = b.File;
+            if (fn == null) return;
+            b.File = null;
+            long t0 = Environment.TickCount64;
+            var data = FBank.Load(fn, b.Name);
+            b.data = data;
+            foreach (var kv in data.Buses) buses.TryAdd(kv.Key, kv.Value);
+            foreach (var kv in data.Params)
+                if (parameters.TryAdd(kv.Key, kv.Value)) parameterIds.Add(kv.Key);
+            foreach (var kv in data.Events)
+                if (paths != null && paths.TryGetValue(kv.Key, out var p)) kv.Value.Path = p as string;
+            BanksParsed++;
+            Log.Line($"FMOD: bank {b.Name}: {data.Events.Count} events, {data.Nodes.Count} nodes ({Environment.TickCount64 - t0} ms)");
         }
 
         public static void UnloadBank(FBankHandle b)

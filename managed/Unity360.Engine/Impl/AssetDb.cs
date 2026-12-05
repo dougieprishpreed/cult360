@@ -87,7 +87,7 @@ namespace Unity360.Engine
                 }
             ReadLongNames(objects);
             var ggm = File("globalgamemanagers");
-            foreach (var o in ggm.Ordered)
+            foreach (var o in ggm.All())
             {
                 switch (o.Type)
                 {
@@ -265,7 +265,7 @@ namespace Unity360.Engine
             if (p.IsNull) return null;
             var f = Target(from, p);
             if (f == null) return null;
-            return f.Objects.TryGetValue(p.PathId, out var o) ? o : null;
+            return f.Get(p.PathId);
         }
 
         public static void Problem(string what)
@@ -364,7 +364,7 @@ namespace Unity360.Engine
                 if (!(Engine.Objects.Of(o) is NObject rec) || !rec.Destroyed) return o;
                 built.Remove((f, p.PathId));
             }
-            if (!f.Objects.TryGetValue(p.PathId, out var co)) { Problem("missing object " + p.PathId + " in " + f.Name); return null; }
+            if (!f.TryGet(p.PathId, out var co)) { Problem("missing object " + p.PathId + " in " + f.Name); return null; }
             return BuildAsset(co);
         }
 
@@ -536,7 +536,7 @@ namespace Unity360.Engine
         public static SceneBuild Scene(ChobFile f, int sceneHandle)
         {
             var b = new SceneBuild { File = f, SceneHandle = sceneHandle };
-            b.Create(f.Ordered.Where(o => o.Type == "GameObject").ToList());
+            b.Create(f.OfType("GameObject").ToList());
             b.Finish();
             return b;
         }

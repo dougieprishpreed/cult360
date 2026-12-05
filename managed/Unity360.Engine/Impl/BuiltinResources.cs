@@ -26,7 +26,7 @@ namespace Unity360.Engine
                 {
                     var f = AssetDb.File(fn);
                     if (f == null) continue;
-                    foreach (var o in f.Ordered)
+                    foreach (var o in f.All())
                     {
                         string n = o.Head("m_Name") as string;
                         if (!string.IsNullOrEmpty(n) && !index.ContainsKey((o.Type, n))) index[(o.Type, n)] = (f, o.PathId);

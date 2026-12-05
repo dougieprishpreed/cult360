@@ -18,10 +18,19 @@ namespace Unity360.Engine
         /// <summary>PlayerLoop.OffScreen: -1 not known yet, 0 always updated, 1 a world-space text's TextAnimator (OffCr its renderer).</summary>
         internal int OffKind = -1;
         internal NCanvasRenderer OffCr;
-        public readonly List<CoroutineState> Coroutines = new List<CoroutineState>();
+        // Its coroutines and pending Invokes, each list made with its first entry (most of a scene's tens of thousands of
+        // behaviours never start one: two empty lists each were 3 MB of the first gameplay scene's heap). Read through
+        // Coroutines / Invokes (a shared empty list when there are none: never add to it), add with AddCoroutine / AddInvoke.
+        List<CoroutineState> coroutines;
+        List<InvokeState> invokes;
+        static readonly List<CoroutineState> NoCoroutines = new List<CoroutineState>(0);
+        static readonly List<InvokeState> NoInvokes = new List<InvokeState>(0);
+        public List<CoroutineState> Coroutines => coroutines ?? NoCoroutines;
+        public List<InvokeState> Invokes => invokes ?? NoInvokes;
+        public void AddCoroutine(CoroutineState c) => (coroutines ??= new List<CoroutineState>()).Add(c);
+        public void AddInvoke(InvokeState i) => (invokes ??= new List<InvokeState>()).Add(i);
         public int TrackSeq;                 // the order the player loop first tracked it in
         public bool InInvokers, CoroutinesDirty;
-        public readonly List<InvokeState> Invokes = new List<InvokeState>();
         public long Order;
         /// <summary>Its messages' time since the last PlayerLoop.TopReport (with Profile on), and what they allocated.</summary>
         public long ProfTicks, ProfBytes;
@@ -70,7 +79,7 @@ namespace Unity360.Engine
             var d = new Dictionary<string, int>();
             var f = AssetDb.File("globalgamemanagers.assets");
             if (f == null) return d;
-            foreach (var co in f.Ordered)
+            foreach (var co in f.OfType("MonoScript"))
             {
                 if (co.Type != "MonoScript") continue;
                 int v = (int)Tree.Int(co.Tree, "m_ExecutionOrder");
@@ -371,7 +380,7 @@ namespace Unity360.Engine
 
         public static void Invoke(NBehaviour b, string method, float time, float repeat)
         {
-            b.Invokes.Add(new InvokeState { Method = method, Due = Clock.Time + Math.Max(0f, time), Repeat = repeat });
+            b.AddInvoke(new InvokeState { Method = method, Due = Clock.Time + Math.Max(0f, time), Repeat = repeat });
             PlayerLoop.Track(b);
             PlayerLoop.NoteInvoke(b);
         }

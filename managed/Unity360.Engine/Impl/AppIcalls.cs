@@ -24,7 +24,9 @@ namespace Unity360.Engine
         public static RuntimePlatform UnityEngine_Application__get_platform() => RuntimePlatform.WindowsPlayer;
         public static bool UnityEngine_Application__get_genuine() => true;
         public static bool UnityEngine_Application__get_genuineCheckAvailable() => false;
-        public static SystemLanguage UnityEngine_Application__get_systemLanguage() => SystemLanguage.English;
+        /// <summary>English, or U360_SYSTEM_LANGUAGE (a SystemLanguage name: a fresh save's language in a test run).</summary>
+        public static SystemLanguage UnityEngine_Application__get_systemLanguage() =>
+            Enum.TryParse(Environment.GetEnvironmentVariable("U360_SYSTEM_LANGUAGE"), out SystemLanguage l) ? l : SystemLanguage.English;
         public static NetworkReachability UnityEngine_Application__get_internetReachability() => NetworkReachability.NotReachable;
         public static int UnityEngine_Application__get_targetFrameRate() => TargetFrameRate;
         public static void UnityEngine_Application__set_targetFrameRate(int value) => TargetFrameRate = value;

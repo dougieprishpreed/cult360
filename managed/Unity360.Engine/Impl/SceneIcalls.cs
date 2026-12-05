@@ -167,7 +167,7 @@ namespace Unity360.Engine
                             scene = Scenes.Create(name, Index, building: true);
                             scene.Path = path;
                             build = new SceneBuild { File = file, SceneHandle = scene.Handle, Building = true };
-                            gameObjects = file.Ordered.Where(o => o.Type == "GameObject").ToList();
+                            gameObjects = file.OfType("GameObject").ToList();
                             stage = 1; next = 0;
                             if (Over()) return false;
                             break;
@@ -461,7 +461,7 @@ namespace Unity360.Engine
         /// <summary>A single load's scene lighting and fog (its scene file's RenderSettings), as Unity applies them.</summary>
         static void RenderSettingsOf(ChobFile sf)
         {
-            if (sf != null) foreach (var o in sf.Ordered) if (o.Type == "RenderSettings") { Scene3D.LoadRenderSettings(o); break; }
+            if (sf != null) foreach (var o in sf.OfType("RenderSettings")) { Scene3D.LoadRenderSettings(o); break; }
         }
 
         /// <summary>The managed callbacks the native player makes after a load.</summary>

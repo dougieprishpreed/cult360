@@ -307,6 +307,9 @@ def main():
     for j in ("RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
         if os.path.exists(os.path.join(data, j)):
             shutil.copy2(os.path.join(data, j), os.path.join(a.out, j))
+    # the console's same-size edits of the converted objects (tools/console_trims.py: Rewired's controller list)
+    import subprocess
+    subprocess.check_call([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "console_trims.py"), "--data", a.out])
     print("convert_objects: %d files, %d objects, %d errors in %.1f s" % (stats["files"], stats["objects"], len(stats["errors"]), time.time() - t0))
     for e in stats["errors"][:30]:
         print("  error:", e)

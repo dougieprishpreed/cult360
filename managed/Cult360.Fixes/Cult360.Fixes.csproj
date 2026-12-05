@@ -13,5 +13,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="$(UnityPublicDir)*.dll" Exclude="$(UnityPublicDir)UnityEngine.dll" Private="false" />
+    <!-- the engine (built just before, tools/build_managed.py stage_engine): Blobs, the data's large byte values' places -->
+    <Reference Include="$(MSBuildThisFileDirectory)../../work/managed/engine/Unity360.Engine.dll" Private="false" />
   </ItemGroup>
 </Project>

@@ -165,7 +165,7 @@ namespace Unity360.Engine
         internal static void RecountAgain(IEnumerable<ChobFile> live)
         {
             long n = 0;
-            foreach (var f in live) foreach (var o in f.Objects.Values) if (o.again != null) n += o.again.Length;
+            foreach (var f in live) foreach (var o in f.Made) if (o.again != null) n += o.again.Length;
             againBytes = n;
         }
 
@@ -338,17 +338,18 @@ namespace Unity360.Engine
         public static string Census(IEnumerable<ChobFile> files)
         {
             var by = new Dictionary<string, (int n, long bytes)>();
-            long held = 0, indexed = 0, tableChars = 0;
+            long held = 0, indexed = 0, made = 0, tableChars = 0;
             int nfiles = 0;
             var tables = new HashSet<string[]>();
             foreach (var f in files)
             {
-                byte[] data = null;
                 nfiles++;
-                indexed += f.Ordered.Count;
-                foreach (var o in f.Ordered)
+                indexed += f.Count;
+                made += f.Made.Count;
+                if (f.data != null) held += f.data.Length;
+                if (f.strings != null && tables.Add(f.strings)) foreach (var x in f.strings) tableChars += x?.Length ?? 0;
+                foreach (var o in f.Made)
                 {
-                    if (o.Data != null) data = o.Data;
                     var st0 = o.Strings ?? o.table;
                     if (st0 != null && tables.Add(st0)) foreach (var x in st0) tableChars += x?.Length ?? 0;
                     var t = o.Parsed;
@@ -356,10 +357,9 @@ namespace Unity360.Engine
                     by.TryGetValue(o.Type, out var st);
                     by[o.Type] = (st.n + 1, st.bytes + Size(t));
                 }
-                if (data != null) held += data.Length;
             }
-            // An object's index record: ~84 bytes on the console's 32-bit heap, ~28 more in its file's map and list.
-            var sb = new StringBuilder($"TREES file bytes held {held >> 20} MB, small objects' bytes kept {againBytes >> 10} KB; {nfiles} files index {indexed} objects (~{indexed * 112 >> 20} MB), "
+            // An object's index record is 32 bytes; a made ChobObject ~84 more on the console's 32-bit heap, ~28 in its file's map.
+            var sb = new StringBuilder($"TREES file bytes held {held >> 20} MB, small objects' bytes kept {againBytes >> 10} KB; {nfiles} files index {indexed} objects (~{indexed * 32 >> 20} MB), {made} made (~{made * 112 >> 20} MB), "
                 + $"string tables {tables.Count} (~{(tableChars * 2 + tables.Count * 0L) >> 20} MB of characters);");
             long total = 0;
             foreach (var kv in by) total += kv.Value.bytes;
@@ -399,8 +399,110 @@ namespace Unity360.Engine
         public string[] Externals;
         /// <summary>The .chob file on disk (large files' objects are read from it when first parsed).</summary>
         public string SourcePath;
-        public readonly Dictionary<long, ChobObject> Objects = new Dictionary<long, ChobObject>();
-        public readonly List<ChobObject> Ordered = new List<ChobObject>();
+        // The objects' index: one 32-byte record each in file order (the converter's CHIX layout: PathId, ClassId, type
+        // string, offset, length, a font's m_FontData hole at/length), in ix from ixAt. A ChobObject is made when the
+        // object is first looked up and kept: the menu's 136 files index 324k objects and 41 of them are parsed, and a
+        // ChobObject per object with its map entry and list slot was ~45 MB of the console's heap (~112 B each).
+        byte[] ix;
+        int ixAt, count;
+        int[] byId;                    // record numbers in PathId order, when the records are not
+        internal string[] strings;     // the file's string table
+        internal byte[] data;          // the whole file's bytes (small files), or null: objects read from SourcePath
+        readonly Dictionary<long, ChobObject> made = new Dictionary<long, ChobObject>();
+
+        /// <summary>The number of objects in the file.</summary>
+        public int Count => count;
+        /// <summary>The objects made so far (looked up or enumerated).</summary>
+        internal Dictionary<long, ChobObject>.ValueCollection Made => made.Values;
+
+        long IdAt(int i) { int p = ixAt + i * 32; return (long)(U32At(ix, p) | (ulong)U32At(ix, p + 4) << 32); }
+
+        int Find(long id)
+        {
+            int lo = 0, hi = count - 1;
+            while (lo <= hi)
+            {
+                int mid = (int)((uint)(lo + hi) >> 1), r = byId == null ? mid : byId[mid];
+                long v = IdAt(r);
+                if (v == id) return r;
+                if (v < id) lo = mid + 1; else hi = mid - 1;
+            }
+            return -1;
+        }
+
+        ChobObject At(int i) => made.TryGetValue(IdAt(i), out var o) ? o : Make(i);
+
+        ChobObject Make(int i)
+        {
+            int p = ixAt + i * 32;
+            var o = new ChobObject { PathId = IdAt(i), ClassId = (int)U32At(ix, p + 8), Type = strings[U32At(ix, p + 12)], File = this };
+            o.Strings = strings;
+            o.Offset = (int)U32At(ix, p + 16);
+            o.Length = (int)U32At(ix, p + 20);
+            if (data != null) o.Data = data;
+            else
+            {
+                o.DiskPath = SourcePath;
+                uint holeLen = U32At(ix, p + 28);
+                if (holeLen > 0) { o.HoleAt = U32At(ix, p + 24); o.HoleLen = (int)holeLen; }
+            }
+            made[o.PathId] = o;
+            return o;
+        }
+
+        /// <summary>The object with this PathId, or null.</summary>
+        public ChobObject Get(long pathId) => TryGet(pathId, out var o) ? o : null;
+
+        public bool TryGet(long pathId, out ChobObject o)
+        {
+            if (made.TryGetValue(pathId, out o)) return true;
+            int i = Find(pathId);
+            if (i < 0) return false;
+            o = Make(i);
+            return true;
+        }
+
+        /// <summary>Every object in file order (each one made: for small files).</summary>
+        public IEnumerable<ChobObject> All()
+        {
+            for (int i = 0; i < count; i++) yield return At(i);
+        }
+
+        /// <summary>The objects of one type in file order; only those are made.</summary>
+        public IEnumerable<ChobObject> OfType(string type)
+        {
+            for (int i = 0; i < count; i++)
+                if (strings[U32At(ix, ixAt + i * 32 + 12)] == type) yield return At(i);
+        }
+
+        /// <summary>Every object's PathId in file order (none made).</summary>
+        public IEnumerable<long> PathIds()
+        {
+            for (int i = 0; i < count; i++) yield return IdAt(i);
+        }
+
+        /// <summary>Takes the index records (n of them from at) and orders lookups by PathId.</summary>
+        void SetIndex(byte[] records, int at, int n, string[] table, byte[] whole)
+        {
+            ix = records; ixAt = at; count = n; strings = table; data = whole;
+            bool sorted = true;
+            for (int i = 1; i < n && sorted; i++) sorted = IdAt(i - 1) < IdAt(i);
+            if (sorted) return;
+            var keys = new long[n];
+            byId = new int[n];
+            for (int i = 0; i < n; i++) { keys[i] = IdAt(i); byId[i] = i; }
+            Array.Sort(keys, byId);
+        }
+
+        static void Put32(byte[] b, int p, uint v) { b[p] = (byte)v; b[p + 1] = (byte)(v >> 8); b[p + 2] = (byte)(v >> 16); b[p + 3] = (byte)(v >> 24); }
+
+        static void PutRecord(byte[] b, int p, long pathId, uint classId, uint type, int offset, int length, long holeAt, int holeLen)
+        {
+            Put32(b, p, (uint)pathId); Put32(b, p + 4, (uint)((ulong)pathId >> 32));
+            Put32(b, p + 8, classId); Put32(b, p + 12, type);
+            Put32(b, p + 16, (uint)offset); Put32(b, p + 20, (uint)length);
+            Put32(b, p + 24, (uint)holeAt); Put32(b, p + 28, (uint)holeLen);
+        }
         /// <summary>The key lists of the maps parsed from this file, by the hash of their key indices (ChobMap's shared keys).</summary>
         internal readonly Dictionary<ulong, (uint[] idx, string[] keys)> Shapes = new Dictionary<ulong, (uint[], string[])>();
 
@@ -586,41 +688,43 @@ namespace Unity360.Engine
                 else if (sc.Index(n) is byte[] index)
                 {
                     t1 = t0;
-                    FromIndex(f, index, 0, n, strings, path, null);
+                    f.SetIndex(index, 0, (int)n, strings, null);
                     f.Adopt(sc.Take());   // its objects are read from this file: the open stays (an open is ~110 ms on the console)
                 }
                 else
                 {
                     t1 = t0;
-                    for (uint i = 0; i < n; i++)
+                    var records = new byte[n * 32];
+                    var probe = new ChobObject();   // SkipValue notes a font's hole in it
+                    for (int i = 0; i < n; i++)
                     {
-                        var o = new ChobObject { PathId = sc.I64(), ClassId = (int)sc.U32(), Type = strings[sc.U32()], File = f };
-                        o.Strings = strings; o.DiskPath = path;
-                        o.Offset = (int)sc.Pos;
-                        sc.SkipValue(strings, o, false);
-                        o.Length = (int)(sc.Pos - o.Offset);
-                        f.Objects[o.PathId] = o;
-                        f.Ordered.Add(o);
+                        long id = sc.I64();
+                        uint cls = sc.U32(), type = sc.U32();
+                        int at = (int)sc.Pos;
+                        probe.HoleAt = 0; probe.HoleLen = 0;
+                        sc.SkipValue(strings, probe, false);
+                        PutRecord(records, i * 32, id, cls, type, at, (int)(sc.Pos - at), probe.HoleAt, probe.HoleLen);
                     }
+                    f.SetIndex(records, 0, (int)n, strings, null);
                 }
                 read = sc.BytesRead;
             }
             LoadedBytes += read; LoadedFiles++;
             if (data != null && Trailer(data, data.Length - 16, data.Length, n, out long indexAt))
-                FromIndex(f, data, (int)indexAt, n, strings, null, data);
+                f.SetIndex(data, (int)indexAt, (int)n, strings, data);
             else if (data != null)
             {
+                var records = new byte[n * 32];
                 var r = new Reader(data, start, strings);
-                for (uint i = 0; i < n; i++)
+                for (int i = 0; i < n; i++)
                 {
-                    var o = new ChobObject { PathId = r.I64(), ClassId = r.I32(), Type = strings[r.U32()], File = f };
-                    o.Strings = strings; o.Offset = r.Pos;
+                    long id = r.I64();
+                    uint cls = (uint)r.I32(), type = r.U32();
+                    int at = r.Pos;
                     r.Skip();
-                    o.Length = r.Pos - o.Offset;
-                    o.Data = data;
-                    f.Objects[o.PathId] = o;
-                    f.Ordered.Add(o);
+                    PutRecord(records, i * 32, id, cls, type, at, r.Pos - at, 0, 0);
                 }
+                f.SetIndex(records, 0, (int)n, strings, data);
             }
             if (Trace != null)
             {
@@ -645,35 +749,6 @@ namespace Unity360.Engine
             if (U32At(t, at + 8) != 0x58494843u || U32At(t, at + 12) != 1 || count != n || off + (long)count * 32 > length - 16) return false;
             indexAt = off;
             return true;
-        }
-
-        /// <summary>
-        /// The file's objects from its index (no walk over their values, which took the console
-        /// 5.7 s for a level's shared files): their place and length, and for a file read from the
-        /// drive its fonts' large m_FontData (read when the font is drawn), as the walk noted them.
-        /// </summary>
-        static void FromIndex(ChobFile f, byte[] idx, int at, uint n, string[] strings, string diskPath, byte[] data)
-        {
-            for (uint i = 0; i < n; i++, at += 32)
-            {
-                var o = new ChobObject
-                {
-                    PathId = (long)(U32At(idx, at) | (ulong)U32At(idx, at + 4) << 32), ClassId = (int)U32At(idx, at + 8),
-                    Type = strings[U32At(idx, at + 12)], File = f
-                };
-                o.Strings = strings;
-                o.Offset = (int)U32At(idx, at + 16);
-                o.Length = (int)U32At(idx, at + 20);
-                if (data != null) o.Data = data;
-                else
-                {
-                    o.DiskPath = diskPath;
-                    uint holeLen = U32At(idx, at + 28);
-                    if (holeLen > 0) { o.HoleAt = U32At(idx, at + 24); o.HoleLen = (int)holeLen; }
-                }
-                f.Objects[o.PathId] = o;
-                f.Ordered.Add(o);
-            }
         }
 
         /// <summary>A converted file read through a 64 KB buffer, seeking over what is skipped.</summary>
@@ -906,7 +981,9 @@ namespace Unity360.Engine
                                 p += n;
                                 return blob;
                             }
-                            var b = new byte[n]; Buffer.BlockCopy(d, p, b, 0, n); p += n; return b;
+                            var b = new byte[n]; Buffer.BlockCopy(d, p, b, 0, n);
+                            if (n >= Blobs.NoteBytes && BlobPath != null) Blobs.Note(b, BlobPath, FileAt(p));
+                            p += n; return b;
                         }
                     case 8:
                         {

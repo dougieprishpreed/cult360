@@ -20,8 +20,13 @@ namespace Unity360.Engine
         public static void UnityEngine_Application__get_streamingAssetsPath_Injected(out ManagedSpanWrapper ret) => Bind.OutStr(Path.Combine(AssetDb.Root ?? "", "StreamingAssets"), out ret);
         public static void UnityEngine_Application__get_persistentDataPath_Injected(out ManagedSpanWrapper ret)
             => Bind.OutStr(Platform.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), out ret);
+        // Unity makes the folder (I2's language cache writes into it without making it).
         public static void UnityEngine_Application__get_temporaryCachePath_Injected(out ManagedSpanWrapper ret)
-            => Bind.OutStr(Path.Combine(Platform.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "cache"), out ret);
+        {
+            string dir = Path.Combine(Platform.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "cache");
+            Directory.CreateDirectory(dir);
+            Bind.OutStr(dir, out ret);
+        }
         public static void UnityEngine_Application__get_unityVersion_Injected(out ManagedSpanWrapper ret) => Bind.OutStr(UnityVersion, out ret);
         public static void UnityEngine_Application__get_version_Injected(out ManagedSpanWrapper ret) => Bind.OutStr(Tree.Str(AssetDb.PlayerSettings, "bundleVersion") ?? "1.0", out ret);
         public static void UnityEngine_Application__get_productName_Injected(out ManagedSpanWrapper ret) => Bind.OutStr(Tree.Str(AssetDb.PlayerSettings, "productName") ?? "CloverPit", out ret);

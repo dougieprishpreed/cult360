@@ -333,8 +333,24 @@ namespace Cult360.Player
                     Console.WriteLine($"TOP {f - 599}-{f} ms/frame:{PlayerLoop.TopOf(ticks, 600, 12, out _)}");
                     Console.WriteLine($"ALLOC {f - 599}-{f} KB/frame:{PlayerLoop.TopBytesOf(bytes, 600, 12)}");
                 }
+                // U360_TEST_LANGUAGE=Name@frame: the language set at that frame as the settings screen sets it (I2's
+                // language cache test), and a title text read back in it.
+                if (testLanguage != null && f == testLanguageFrame)
+                {
+                    I2.Loc.LocalizationManager.CurrentLanguage = testLanguage;
+                    Console.WriteLine($"LANGUAGE {I2.Loc.LocalizationManager.CurrentLanguage}: UI/Settings = \"{I2.Loc.LocalizationManager.GetTranslation("UI/Settings")}\", UI/Quit Game = \"{I2.Loc.LocalizationManager.GetTranslation("UI/Quit Game")}\"");
+                }
+                // U360_REWIRED_REPORT=frame: each joystick Rewired sees and the controller definition it chose (its place in
+                // ControllerDataFiles.hardwareJoystickMaps: the console data keeps only that one, tools/convert_objects.py).
+                if (rewiredReportFrame > 0 && f == rewiredReportFrame) RewiredReport();
                 if (report > 0 && f % report == 0)
+                {
                     Console.WriteLine($"FRAME {f} t={UnityEngine.Time.time:0.00} scene={Unity360.Engine.Scenes.Active?.Name} objects={Objects.LiveCount} exceptions={Exceptions.Count} missing={Icall.MissingCount}");
+                    if (Cult360.Fixes.SpineLazy.FromFile + Cult360.Fixes.SpineLazy.Kept > 0)
+                        Console.WriteLine($"SPINE skeletons {Cult360.Fixes.SpineLazy.FromFile} read from their files, {Cult360.Fixes.SpineLazy.Kept} kept in memory, "
+                            + $"{Cult360.Fixes.SpineLazy.StringsShared} string tables shared; skins read {Cult360.Fixes.SpineLazy.SkinsRead} of {Cult360.Fixes.SpineLazy.SkinsDeferred}, "
+                            + $"animations {Cult360.Fixes.SpineLazy.AnimationsRead} of {Cult360.Fixes.SpineLazy.AnimationsDeferred}; part reads {Unity360.Engine.Blobs.ReadCount} ({Unity360.Engine.Blobs.ReadBytes >> 10} KB)");
+                }
                     if (f % 300 == 0 && Environment.GetEnvironmentVariable("U360_TRACE_ANIM") == "1")
                     {
                         Console.WriteLine($"ANIM f{f}: animators updated {Animators.Updated / 300.0:0.#}, curves {Animators.Sampled / 300.0:0}, writes {Animators.Written / 300.0:0} a frame");
@@ -367,6 +383,29 @@ namespace Cult360.Player
 
         static readonly HashSet<int> dumpAt = new HashSet<int>();
         static string inspect;
+        static readonly int rewiredReportFrame = int.TryParse(Environment.GetEnvironmentVariable("U360_REWIRED_REPORT"), out var rrf) ? rrf : 0;
+
+        static void RewiredReport()
+        {
+            try
+            {
+                var files = UnityEngine.Resources.FindObjectsOfTypeAll<Rewired.Data.ControllerDataFiles>();
+                var maps = files.Length > 0 ? files[0].HardwareJoystickMaps : null;
+                int live = 0;
+                if (maps != null) foreach (var m in maps) if (m != null) live++;
+                Console.WriteLine($"REWIRED data files {files.Length}, maps {maps?.Length ?? 0} ({live} loaded), default {files.FirstOrDefault()?.DefaultHardwareJoystickMap?.ControllerName}");
+                foreach (var j in Rewired.ReInput.controllers.Joysticks)
+                {
+                    int at = -1;
+                    if (maps != null) for (int i = 0; i < maps.Length; i++) if (maps[i] != null && maps[i].Guid == j.hardwareTypeGuid) { at = i; break; }
+                    Console.WriteLine($"REWIRED joystick \"{j.name}\" hardware \"{j.hardwareName}\" type {j.hardwareTypeGuid}: map index {at}");
+                }
+            }
+            catch (Exception e) { Console.WriteLine("REWIRED report failed: " + e.Message); }
+        }
+
+        static readonly string testLanguage = Environment.GetEnvironmentVariable("U360_TEST_LANGUAGE")?.Split('@')[0];
+        static readonly int testLanguageFrame = Environment.GetEnvironmentVariable("U360_TEST_LANGUAGE")?.Split('@') is string[] tl && tl.Length > 1 ? int.Parse(tl[1]) : 600;
         static bool PathHas(NGameObject g, string name) { for (var t = g.Transform; t != null; t = t.Parent) if (t.GameObject.Name == name) return true; return false; }
 
         // U360_DEBUG_TMPWATCH=name (PC): that TextMesh Pro object's dirty flags and inputs after Update and after the frame,
@@ -698,7 +737,7 @@ namespace Cult360.Player
             Platform.SaveRoot = System.IO.Path.GetFullPath("work/managed/save");
             AssetDb.Init(System.IO.Path.GetFullPath(data));
             var f = AssetDb.File(a[0]);
-            var co = f.Objects[long.Parse(a[1])];
+            var co = f.Get(long.Parse(a[1]));
             var raw = Tree.Get(co.Tree, "_raw") as byte[];
             Console.WriteLine($"{co.Type} {Tree.Str(co.Tree, "m_Name")} raw={raw?.Length} script={AssetDb.ScriptType(co)}");
             FieldDecoder.Trace = Console.WriteLine;
