@@ -86,6 +86,7 @@ namespace Unity360.Engine
         /// <summary>RuntimeInitializeOnLoads.json, as the build lists it (copied into the converted data).</summary>
         sealed class Entry { public string Assembly, Namespace, Class, Method; public int LoadType; }
         static List<Entry> inits;
+        static readonly bool TraceInits = Environment.GetEnvironmentVariable("U360_BOOT_TRACE") is string bt && bt != "0";
 
         static List<Entry> Inits()
         {
@@ -137,8 +138,23 @@ namespace Unity360.Engine
                     t ??= ByExactName(full) ?? ByExactName(full.Replace('/', '+'));
                     var m = t?.GetMethod(e.Method, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
                     if (m == null) { Log.Line($"RUNTIMEINIT not found: {e.Assembly} {full}.{e.Method}"); continue; }
+                    // U360_BOOT_TRACE=1: each initializer named before it runs (a console freeze in one is placed by
+                    // the last name logged), then its time, allocations and collections.
+                    long t0 = 0, a0 = 0;
+                    int c0 = 0, c2 = 0;
+                    if (TraceInits)
+                    {
+                        Log.Line($"RUNTIMEINIT {full}.{e.Method}");
+                        t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        a0 = GC.GetTotalAllocatedBytes(false);
+                        c0 = GC.CollectionCount(0);
+                        c2 = GC.CollectionCount(2);
+                    }
                     try { m.Invoke(null, null); }
                     catch (TargetInvocationException x) { Exceptions.Report(x.InnerException, null, "RuntimeInitializeOnLoad " + full + "." + e.Method); }
+                    if (TraceInits)
+                        Log.Line($"RUNTIMEINIT {full}.{e.Method} done: {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms, " +
+                                 $"allocated {(GC.GetTotalAllocatedBytes(false) - a0) >> 10} KB, collections {GC.CollectionCount(0) - c0} ({GC.CollectionCount(2) - c2} full), heap {GC.GetTotalMemory(false) >> 20} MB");
                 }
         }
     }
