@@ -6,11 +6,14 @@ Unity's engine is replaced by a rewrite built for the console.
 
 ## Status
 
-Early work. There is no console build yet.
+Early work. The first console test build exists; it hasn't run on a console yet.
 
-- On the PC test player the game starts, runs its splash screens (including the Devolver intro video), and loads the
-  main menu through its Addressables scene bundles.
-- Sound (FMOD Studio), drawing on the console, controller input and saving are still to come.
+- On the PC the game starts, plays its splash screens (including the Devolver intro video) and loads the main menu
+  through its Addressables scene bundles. The menu takes controller input. Settings and saves are written in the
+  game's own encrypted format, so saves move between the Steam game and the port.
+- The console build's code reaches the same main menu in its headless check on the PC. Its code is large (about 180
+  MB), which leaves the console little memory for the game; the first console runs will show how much.
+- There is no sound yet: the game plays its sound through FMOD Studio, which the port doesn't emulate yet.
 - The goal is a version that plays as close to full speed as the console allows. Whether it gets there is still an
   open question: Cult of the Lamb has a lot more game code and data than the earlier ports.
 
@@ -19,7 +22,7 @@ There is nothing to download or try yet. This page will say when there is.
 ## What you will need
 
 - Cult of the Lamb from Steam (this port follows Steam build 25223484).
-- An Xbox 360 that runs homebrew, and a USB drive or internal drive with room for the converted game (a few GB).
+- An Xbox 360 that runs homebrew, and a USB drive or internal drive with about 5.5 GB free for the converted game.
 - A Windows PC to convert your copy of the game.
 
 ## Acknowledgements
