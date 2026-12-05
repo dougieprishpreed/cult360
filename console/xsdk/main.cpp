@@ -160,6 +160,23 @@ static unsigned fold_items_now() {
 }   // the collector's pages: calls, and times textures made room
 extern "C" void srt_get_stats(void* out);
 
+// The boot trace: until BOOT_TRACE_FRAMES frames have been presented the log is written and synced every 100 ms (it
+// was every 2 s), and the boot's file opens, its first images and frames and any sharp change of free memory are
+// logged. The third console run of cult360 froze ~40 s in, right after the bootstrap, with 95 MB free; its log
+// ended 2 s before the freeze could be placed.
+const unsigned BOOT_TRACE_FRAMES = 30;
+static inline bool boot_trace() { return g_frames_seen < BOOT_TRACE_FRAMES; }
+static void boot_memory_sample() {
+    static unsigned last_free = 0;
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    if (last_free != 0 && free_mb + 4 > last_free && free_mb < last_free + 16) return;
+    last_free = free_mb;
+    logf("boot: %u MB free, player %u MB, textures %u MB; game thread: %s; texture loader: %s; clip reader: %s; replay: %s",
+         free_mb, u360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20), (const char*)g_stage, g_texload_what,
+         (const char*)u360_clip_reader_stage, (const char*)g_replay_stage);
+}
+
 // The USB drive is slow per write, and the texture loader and the clip reader read from it: lines queue in
 // memory and a thread writes them only while nothing plays: the loading screen up, or no frame finished for
 // half a second (a load behind the black, or a hang: what led up to a freeze still reaches the drive), and
@@ -237,6 +254,11 @@ void* log_writer(void*) {
                 flush_log(true);
                 synced_at = now;
             }
+        }
+        if (boot_trace()) {
+            boot_memory_sample();
+            flush_log(true);   // nothing queued: no write, no sync
+            synced_at = now;
         }
         if (tick % 20 == 0 && idle) {
             // Synced every 2 s while loading or stalled: written but not synced, the lines before a lock-up were lost
@@ -1988,6 +2010,9 @@ bool Renderer::make_image(Tex& t, VkFormat format, int w, int h, VkImageUsageFla
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
     unsigned need_mb = MEMORY_FLOOR_MB + (unsigned)(size >> 20) + 1;
+    if (boot_trace() || size >= (4u << 20))
+        logf("vk: image %dx%d, format %d, usage 0x%x, %u KB; %u MB free, textures %u MB", w, h, (int)format, (unsigned)usage,
+             (unsigned)(size >> 10), free_mb, (unsigned)(texture_bytes_ >> 20));
     if (free_mb < need_mb) {
         size_t want = (size_t)(need_mb - free_mb) << 20;
         release_unused(want);
@@ -3672,6 +3697,9 @@ void Renderer::frame(const u360_frame* f) {
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &fr.rendered;
     g_stage = "vk: submitting";
+    static unsigned traced_frames = 0;
+    bool trace_frame = traced_frames < 3;
+    if (trace_frame) logf("vk: frame %u: submitting", ++traced_frames);
     vk(vkQueueSubmit(queue_, 1, &si, fr.fence), "vkQueueSubmit");
     double t6 = now_ms();
     VkPresentInfoKHR pi;
@@ -3683,7 +3711,9 @@ void Renderer::frame(const u360_frame* f) {
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &image;
     g_stage = "vk: presenting";
+    if (trace_frame) logf("vk: frame %u: presenting", traced_frames);
     vk(vkQueuePresentKHR(queue_, &pi), "vkQueuePresentKHR");
+    if (trace_frame) logf("vk: frame %u: presented", traced_frames);
     if (shooting) {
         g_stage = "vk: saving a screenshot";
         vkWaitForFences(dev_, 1, &fr.fence, VK_TRUE, ~(uint64_t)0);
@@ -4437,6 +4467,7 @@ extern "C" void u360_plat_textures_scene(int begin) {
 
 extern "C" void u360_plat_texture_pixels(int id, int width, int height, const unsigned char* bgra) {
     Stage stage("vk: run-time texture");
+    if (boot_trace()) logf("boot: run-time texture %d, %dx%d", id, width, height);
     GpuLock lock;
     g_renderer->texture_pixels(id, width, height, bgra);
 }
@@ -4629,6 +4660,7 @@ extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
     if (g_save_thread && save_path(path)) save_drain();   // a save still waiting is on the drive first
     ++g_io_opens;
     snprintf(g_io_last_open, sizeof(g_io_last_open), "%s", path);
+    if (boot_trace()) logf("boot: open %s", path);
     double t0 = now_ms();
     int r = __real_srt_plat_open(path, flags, out);
     g_io_ms += now_ms() - t0;
