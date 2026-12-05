@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Cult360.Fixes
 {
@@ -66,6 +67,106 @@ namespace Cult360.Fixes
         /// <summary>... and whether it runs fully trusted: yes, as under Mono.</summary>
         [Replaces("Socket.Newtonsoft.Json.Serialization.JsonTypeReflector", "get_FullyTrusted")]
         public static bool JsonFullyTrusted() => true;
+
+        // ---- Reflection scans at boot
+
+        /// <summary>
+        /// The extension classes of BlendModes' effect, by the component each extends, as the Steam build's Mono runtime
+        /// lists them: the assemblies in Unity's load order (ScriptingAssemblies.json: Assembly-CSharp, then
+        /// Elringus.BlendModes.Runtime), each one's classes in metadata order. Twenty, all public, from the game's
+        /// [ExtendedComponent] attributes.
+        /// </summary>
+        static readonly (Type Component, Type Extension)[] BlendExtensionTypes =
+        {
+            (typeof(UnityEngine.MeshRenderer), typeof(global::DappleLighting_BlendModeExtension)),
+            (typeof(UnityEngine.MeshRenderer), typeof(global::DecalSpriteExtension)),
+            (typeof(UnityEngine.ParticleSystemRenderer), typeof(global::Godrays_BlendModeExtension)),
+            (typeof(UnityEngine.SpriteRenderer), typeof(global::GroundDetails)),
+            (typeof(UnityEngine.SpriteRenderer), typeof(global::GroundDetails_Vs)),
+            (typeof(UnityEngine.UI.Image), typeof(global::LightLeak)),
+            (typeof(UnityEngine.UI.Image), typeof(global::PlayerShadowOverlay)),
+            (typeof(Spine.Unity.SkeletonAnimation), typeof(global::SkeletonAnimationExtension)),
+            (typeof(UnityEngine.UI.Image), typeof(global::WatercolorImageExtension)),
+            (typeof(UnityEngine.Camera), typeof(BlendModes.CameraExtension)),
+            (typeof(UnityEngine.MeshRenderer), typeof(BlendModes.MeshRendererExtension)),
+            (typeof(UnityEngine.ParticleSystemRenderer), typeof(BlendModes.ParticleSystemRendererExtension)),
+            (typeof(UnityEngine.SkinnedMeshRenderer), typeof(BlendModes.SkinnedMeshRendererExtension)),
+            (typeof(UnityEngine.SpriteRenderer), typeof(BlendModes.SpriteRendererExtension)),
+            (typeof(UnityEngine.Tilemaps.TilemapRenderer), typeof(BlendModes.TilemapRendererExtension)),
+            (typeof(TMPro.TextMeshProUGUI), typeof(BlendModes.TMProUGUIExtension)),
+            (typeof(UnityEngine.TrailRenderer), typeof(BlendModes.TrailRendererExtension)),
+            (typeof(UnityEngine.UI.Image), typeof(BlendModes.UIImageExtension)),
+            (typeof(UnityEngine.UI.RawImage), typeof(BlendModes.UIRawImageExtension)),
+            (typeof(UnityEngine.UI.Text), typeof(BlendModes.UITextExtension)),
+        };
+        static Dictionary<Type, List<Type>> blendExtensionMap;
+
+        /// <summary>
+        /// BlendModes' ComponentExtension.GetExtensionMap, from the table above. The game's own scan reads every exported
+        /// type of every loaded assembly for [ExtendedComponent] (PreloadExtensionMap, before the first scene: 470 ms and
+        /// 17 MB of garbage on the PC's AOT player, seconds on the console, where the fourth run's log stopped inside it).
+        /// The lists' order is the game's rule, not cosmetic: ResolveComponentExtensionType takes the first class that no
+        /// other one derives from, and a MeshRenderer, a SpriteRenderer and an Image each have two or three such; the AOT
+        /// runtime's own type order is not Mono's. U360_BLEND_VERIFY=1 (the PC's JIT player) runs the game's scan too and
+        /// compares the classes found and each component's chosen class.
+        /// </summary>
+        [Replaces("BlendModes.ComponentExtension", "GetExtensionMap")]
+        public static Dictionary<Type, List<Type>> BlendGetExtensionMap()
+        {
+            if (blendExtensionMap != null) return blendExtensionMap;
+            var map = new Dictionary<Type, List<Type>>();
+            foreach (var (component, extension) in BlendExtensionTypes)
+            {
+                if (!map.TryGetValue(component, out var list)) map.Add(component, list = new List<Type>());
+                list.Add(extension);
+            }
+            blendExtensionMap = map;
+            if (Environment.GetEnvironmentVariable("U360_BLEND_VERIFY") == "1") BlendVerify(map);
+            return map;
+        }
+
+        static void BlendVerify(Dictionary<Type, List<Type>> map)
+        {
+            // The game's scan (every exported type of every loaded assembly carrying [ExtendedComponent]), one assembly at a
+            // time: on .NET a whole assembly's GetExportedTypes can throw (com.steamworks.net's OptionValue overlaps an
+            // object field), which ended the game's own scan early. The lists follow this runtime's assembly order; within
+            // an assembly both are in metadata order.
+            var attribute = typeof(BlendModes.ComponentExtension).GetNestedType("ExtendedComponentAttribute", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            var scan = new Dictionary<Type, List<Type>>();
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (asm.IsDynamic) continue;
+                Type[] types;
+                try { types = asm.GetExportedTypes(); }
+                catch (Exception e) { Console.WriteLine($"BLEND verify: {asm.GetName().Name} skipped ({e.GetType().Name})"); continue; }
+                foreach (var t in types)
+                {
+                    if (!t.IsDefined(attribute, false)) continue;
+                    var on = (Type)t.GetCustomAttributesData().First(d => d.AttributeType == attribute).ConstructorArguments[0].Value;
+                    if (!scan.TryGetValue(on, out var l)) scan.Add(on, l = new List<Type>());
+                    l.Add(t);
+                }
+            }
+            static Type Chosen(List<Type> l) => l.FirstOrDefault(t1 => !l.Exists(t2 => t2.BaseType == t1));
+            static string Names(IEnumerable<Type> l) => string.Join(", ", l.Select(t => t.Name));
+            int bad = 0;
+            foreach (var key in map.Keys.Union(scan.Keys))
+            {
+                map.TryGetValue(key, out var mine);
+                scan.TryGetValue(key, out var theirs);
+                mine ??= new List<Type>();
+                theirs ??= new List<Type>();
+                bool same = mine.Count == theirs.Count && mine.All(theirs.Contains)
+                    && mine.GroupBy(t => t.Assembly).All(g => g.SequenceEqual(theirs.Where(t => t.Assembly == g.Key)));
+                Console.WriteLine($"BLEND verify: {key.Name}: table chooses {Chosen(mine)?.Name}, scan chooses {Chosen(theirs)?.Name}");
+                if (!same || Chosen(mine) != Chosen(theirs))
+                {
+                    ++bad;
+                    Console.WriteLine($"BLEND verify: {key.Name} differs: table [{Names(mine)}]; scan [{Names(theirs)}]");
+                }
+            }
+            Console.WriteLine($"BLEND verify: {scan.Values.Sum(l => l.Count)} classes on {scan.Count} components scanned, {bad} differences");
+        }
 
         // ---- NativeAOT's limits (the console player: one thread, structure marshalling only for types it saw)
 
