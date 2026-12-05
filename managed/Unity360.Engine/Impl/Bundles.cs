@@ -40,7 +40,7 @@ namespace Unity360.Engine
                 return null;
             }
             string dir = Path.Combine(AssetDb.Root, "objects", "bundles", name);
-            if (!Directory.Exists(dir)) { AssetDb.Problem("bundle not converted: " + name); return null; }
+            if (!AssetDb.DirExists(dir)) { AssetDb.Problem("bundle not converted: " + name); return null; }
             ChobFile main = null; ChobObject manifest = null;
             foreach (var f in AssetDb.FilesIn(dir))
             {
@@ -158,7 +158,7 @@ namespace Unity360.Engine
             // Loaded assets stay alive unless all = true (then they are destroyed);
             // either way the next load of this bundle makes new objects.
             string dir = Path.Combine(AssetDb.Root, "objects", "bundles", b.BundleName);
-            if (Directory.Exists(dir))
+            if (AssetDb.DirExists(dir))
                 foreach (var fname in AssetDb.FilesIn(dir))
                 {
                     var cf = AssetDb.File(fname);

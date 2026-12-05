@@ -420,8 +420,19 @@ def main():
         os.makedirs(PACKS, exist_ok=True)
         with open(names, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
+    # objects/FILES.TXT: every staged .chob's path under objects ("/" between folders), which the engine reads at boot
+    # instead of listing 3,421 bundle folders on the drive (AssetDb.ReadFileIndex; the console's first run never got
+    # past that listing). Written before LONGNAME.TXT joins the plan, so it lists only converted files.
+    index = os.path.join(PACKS, "FILES.TXT")
+    text = "".join(sorted(rel.replace(os.sep, "/") + "\n" for _, rel in plans["objects"] if rel.endswith(".chob")))
+    if not (os.path.exists(index) and open(index, encoding="utf-8").read() == text):
+        os.makedirs(PACKS, exist_ok=True)
+        with open(index, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    plans["objects"].append((index, "FILES.TXT"))
     plans["objects"].append((names, "LONGNAME.TXT"))
-    print("long names: %d object files shortened for the console's hard drive" % len(long_names), flush=True)
+    print("long names: %d object files shortened for the console's hard drive; FILES.TXT lists %d"
+          % (len(long_names), text.count("\n")), flush=True)
     # Which atlases are shipped smaller and which copies there are to try (console/u360_imports.c, art_scale).
     text = "# Written by tools/stage_console.py from console/artscale.txt. An artscale.txt next to default.xex chooses copies.\n"
     text += "".join("shipped %s %d\n" % (n, p) for n, p in sorted(shipped.items()))

@@ -79,11 +79,12 @@ namespace Unity360.Engine
                 if (seen.Add(an)) try { Walk(Assembly.Load(an)); } catch (Exception) { }
             }
             string objects = Path.Combine(gameData, "objects");
-            foreach (var f in Directory.GetFiles(objects, "*.chob", SearchOption.AllDirectories))
-            {
-                string name = Path.GetFileNameWithoutExtension(f);
-                paths[name] = f;
-            }
+            if (!ReadFileIndex(objects))
+                foreach (var f in Directory.GetFiles(objects, "*.chob", SearchOption.AllDirectories))
+                {
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    paths[name] = f;
+                }
             ReadLongNames(objects);
             var ggm = File("globalgamemanagers");
             foreach (var o in ggm.Ordered)
@@ -174,10 +175,51 @@ namespace Unity360.Engine
         /// <summary>A converted file's own name from its name on the drive (without .chob).</summary>
         public static string OwnName(string fileName) => longNames.TryGetValue(fileName, out var own) ? own : fileName;
 
+        /// <summary>
+        /// The staged folder's index of its converted files (tools/stage_console.py: objects/FILES.TXT, one path under
+        /// objects a line, "/" between folders, as the drive names them). The console's first run never got past
+        /// listing objects at boot: 3,421 bundle folders on the USB drive, and the runtime's fd_readdir opens a folder
+        /// again and skips what it has returned at every call. With the index, boot reads one file and a bundle's
+        /// load lists nothing. Null without one (the PC player's converted data): the folders are listed.
+        /// </summary>
+        static Dictionary<string, List<string>> dirFiles;
+
+        static string DirKey(string dir) => dir.Replace('\\', '/').TrimEnd('/');
+
+        static bool ReadFileIndex(string objects)
+        {
+            string fn = Path.Combine(objects, "FILES.TXT");
+            if (!System.IO.File.Exists(fn)) return false;
+            var index = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var line in System.IO.File.ReadAllLines(fn))
+            {
+                if (line.Length == 0) continue;
+                string full = DirKey(Path.Combine(objects, line));
+                int slash = full.LastIndexOf('/');
+                string name = Path.GetFileNameWithoutExtension(full.Substring(slash + 1));
+                paths[name] = full;
+                string dir = full.Substring(0, slash);
+                if (!index.TryGetValue(dir, out var list)) index[dir] = list = new List<string>();
+                list.Add(name);
+            }
+            dirFiles = index;
+            Log.Line($"AssetDb: {paths.Count} files in {index.Count} folders from FILES.TXT");
+            return true;
+        }
+
+        /// <summary>Whether the converted data has the folder (a bundle's): from the index when there is one.</summary>
+        public static bool DirExists(string dir) => dirFiles != null ? dirFiles.ContainsKey(DirKey(dir)) : Directory.Exists(dir);
+
         /// <summary>The converted files in a folder (a bundle's), by their own names.</summary>
         public static List<string> FilesIn(string dir)
         {
             var list = new List<string>();
+            if (dirFiles != null)
+            {
+                if (dirFiles.TryGetValue(DirKey(dir), out var names))
+                    foreach (var n in names) list.Add(OwnName(n));
+                return list;
+            }
             foreach (var f in Directory.GetFiles(dir, "*.chob")) list.Add(OwnName(Path.GetFileNameWithoutExtension(f)));
             return list;
         }
