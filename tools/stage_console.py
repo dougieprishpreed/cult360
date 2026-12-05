@@ -242,6 +242,64 @@ def sprite_pages(data, shipped, tried):
     return out
 
 
+# The console's hard drive (FATX) takes names of 42 characters at most (Cuphead360 issue #2: a copy to the HDD failed on
+# exactly the longer ones). Addressables bundles hold CAB-<32 hex>.sharedAssets files (54 with .chob): staged under a
+# shortened name, listed in objects/LONGNAME.TXT, which the engine reads (AssetDb.ReadLongNames).
+FATX_NAME = 42
+
+
+def fnv32(text):
+    h = 0x811c9dc5
+    for c in text.encode("utf-8"):
+        h = ((h ^ c) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def shorten_objects(files):
+    """The object files' plan with names over FATX_NAME shortened (their first 28 characters, "_", the FNV-1a of the
+    whole name): the plan and LONGNAME.TXT's lines."""
+    out, lines, seen = [], [], set()
+    for src, rel in files:
+        d, f = os.path.split(rel)
+        if len(f) > FATX_NAME and f.endswith(".chob"):
+            own = f[:-5]
+            short = "%s_%08x" % (own[:28], fnv32(own))
+            if (d, short) in seen:
+                sys.exit("two staged names shorten to %s" % short)
+            seen.add((d, short))
+            lines.append("%s\t%s\n" % (short, own))
+            rel = os.path.join(d, short + ".chob")
+        out.append((src, rel))
+    return out, lines
+
+
+def shorten_videos(files):
+    """The videos' plan with names over FATX_NAME shortened by the same rule, without a list: the engine works the
+    short name out from the video's key (NVideoPlayer.StartFrames, AssetDb.DriveName)."""
+    out = []
+    for src, rel in files:
+        d, f = os.path.split(rel)
+        stem, ext = os.path.splitext(f)
+        if len(f) > FATX_NAME:
+            rel = os.path.join(d, "%s_%08x%s" % (stem[:28], fnv32(stem), ext))
+        out.append((src, rel))
+    return out
+
+
+def check_names(plans):
+    """Every staged path's parts fit FATX's names."""
+    bad = []
+    for sub, files in plans.items():
+        for _, rel in files:
+            for part in os.path.normpath(os.path.join(sub, rel)).split(os.sep):
+                if len(part) > FATX_NAME:
+                    bad.append(os.path.join(sub, rel))
+                    break
+    if bad:
+        sys.exit("%d staged names are longer than the console's hard drive takes (%d characters), e.g. %s"
+                 % (len(bad), FATX_NAME, bad[0]))
+
+
 def entries_of(folder, ext, compress):
     out = []
     if os.path.isdir(folder):
@@ -328,15 +386,21 @@ def main():
         ctex.append(("ctexmap", os.path.join(a.data, "ctexc", "ctexmap.bin"), True))
     audio = entries_of(os.path.join(a.data, "audio"), ".ogg", False)
     packs = write_packs("CTEX", ctex, a.workers) + write_packs("AUDIO", audio, 1)
-    plans = {"objects": plan(os.path.join(a.data, "objects"), (".chob", ".bin")),
+    objects, long_names = shorten_objects(plan(os.path.join(a.data, "objects"), (".chob", ".bin")))
+    plans = {"objects": objects,
              # the intro videos' frames (tools/convert_video.py), streamed by the engine's VideoPlayer
-             "video": [v for v in (plan(os.path.join(a.data, "video"), (".v360",)) if os.path.isdir(os.path.join(a.data, "video")) else [])
-                       if not a.max_video_mb or os.path.getsize(v[0]) <= a.max_video_mb << 20],
+             "video": shorten_videos([v for v in (plan(os.path.join(a.data, "video"), (".m360",)) if os.path.isdir(os.path.join(a.data, "video")) else [])
+                                      if not a.max_video_mb or os.path.getsize(v[0]) <= a.max_video_mb << 20]),
              "": [(os.path.join(PACKS, f), f) for f in packs + [write_audio_info(audio)]]}
     # Addressables' runtime data (settings.json, catalog.json under StreamingAssets/aa): Cult of the Lamb finds its
     # scenes and prefabs through it (tools/convert_objects.py copies it)
     if os.path.isdir(os.path.join(a.data, "StreamingAssets")):
         plans["StreamingAssets"] = plan(os.path.join(a.data, "StreamingAssets"), None)
+    # the FMOD Studio banks' programs (tools/convert_fmod.py; their samples are clips in the audio pack)
+    if os.path.isdir(os.path.join(a.data, "fmod")):
+        plans["fmod"] = plan(os.path.join(a.data, "fmod"), (".json",))
+    else:
+        print("warning: no fmod programs in %s (tools/convert_fmod.py): the game will be silent" % a.data, flush=True)
     # Each scene's sprite pages in first-draw order (the console's learned read-ahead starts from these; it writes its
     # own beside the XEX): the player's console plays' (console/learned, tools/import_learned.py) where there are any,
     # else the PC's bot plays' (work/console/learned, tools/learned_lists.py).
@@ -350,6 +414,14 @@ def main():
         plans["learned"] = sorted((p, f) for f, p in lists.items())
         print("learned lists: %d scenes (%d from the console's plays)" % (
             len(lists), sum(1 for p in lists.values() if os.sep + "work" + os.sep not in p)), flush=True)
+    names = os.path.join(PACKS, "LONGNAME.TXT")
+    text = "".join(sorted(long_names))
+    if not (os.path.exists(names) and open(names, encoding="utf-8").read() == text):
+        os.makedirs(PACKS, exist_ok=True)
+        with open(names, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    plans["objects"].append((names, "LONGNAME.TXT"))
+    print("long names: %d object files shortened for the console's hard drive" % len(long_names), flush=True)
     # Which atlases are shipped smaller and which copies there are to try (console/u360_imports.c, art_scale).
     text = "# Written by tools/stage_console.py from console/artscale.txt. An artscale.txt next to default.xex chooses copies.\n"
     text += "".join("shipped %s %d\n" % (n, p) for n, p in sorted(shipped.items()))
@@ -364,6 +436,7 @@ def main():
     for j in ("RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
         if os.path.exists(os.path.join(a.data, j)):
             plans[""].append((os.path.join(a.data, j), j))
+    check_names(plans)
     # The old layouts' textures and clips (staged names, loose files), and packs not written this time.
     removed = 0
     for sub in ("ctex", "audio"):
@@ -375,7 +448,7 @@ def main():
                 shutil.rmtree(old)
     # Object and video files this data doesn't have: a game update renames them (build 22785177 moved the intro videos
     # from sharedassets1.assets_4/_5 to _5/_6, and the old _4 stayed behind, 18 MB the player never reads).
-    for sub, exts in (("objects", (".chob", ".bin")), ("video", (".v360",))):
+    for sub, exts in (("objects", (".chob", ".bin")), ("video", (".v360", ".m360"))):
         keep = {os.path.normcase(os.path.normpath(rel)) for _, rel in plans.get(sub, [])}
         root = os.path.join(gd, sub)
         for dp, _, files in os.walk(root):

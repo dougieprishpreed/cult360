@@ -87,5 +87,6 @@ cp "$OUT/cmake/cult360.map" "$ROOT/work/maps/${COMMIT}-${NAME%.xex}.map"
 cp "$XSDK/LICENSE" "$DST/licenses/xsdk.txt"
 cp "$XSDK/THIRD_PARTY_NOTICES.md" "$DST/licenses/xsdk-third-party.md" 2>/dev/null || true
 cp "$VULKAN4XENON/LICENSE" "$DST/licenses/vulkan4xenon.txt"
+cp "$ROOT/console/third_party/pl_mpeg/LICENSE.txt" "$DST/licenses/pl_mpeg.txt"
 cp "$XSDK_TOOLCHAIN"/share/*-licenses/* "$DST/licenses/" 2>/dev/null || true
 echo "Built $DST/$NAME ($(stat -c %s "$OUT/$NAME") bytes, source $COMMIT)"

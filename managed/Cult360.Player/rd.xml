@@ -1,17 +1,38 @@
 <!--
   Runtime directives for NativeAOT (console build): metadata the game reaches
-  only by reflection. XmlSerializer (Dialoguer's saved variables) reflects on
-  the lists it writes, their indexers included.
+  only by reflection.
+
+  List<T>: the field decoder (Unity360.Engine FieldDecoder) and Newtonsoft make a
+  serialized List<X> field's list with Activator.CreateInstance, which needs the
+  constructor reflectable. A method made reflectable here is reflectable on the
+  generic definition, so ILC compiles it for every List<X> the program builds:
+  the constructors only. ("Required All" compiled all 76 List<T> methods for each
+  of the 572 lists, with their ReadOnlyCollection, ArraySortHelper and delegate
+  instantiations: about 20 MB of the wasm code.) The XmlSerializer that wanted
+  whole lists in Cuphead360 is not used by Cult of the Lamb's saves (MessagePack;
+  the XML reader only converts old PC saves).
 -->
 <Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata">
   <Application>
     <Assembly Name="System.Private.CoreLib">
-      <Type Name="System.Collections.Generic.List`1[[System.Boolean,System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Int32,System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Single,System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Double,System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.String,System.Private.CoreLib]]" Dynamic="Required All" />
-      <Type Name="System.Collections.Generic.List`1[[System.Int64,System.Private.CoreLib]]" Dynamic="Required All" />
+      <Type Name="System.Collections.Generic.List`1[[System.Boolean,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Int32,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Single,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Double,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.String,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
+      <Type Name="System.Collections.Generic.List`1[[System.Int64,System.Private.CoreLib]]">
+        <Method Name=".ctor" Dynamic="Required" />
+      </Type>
     </Assembly>
     <!-- Rewired's control mapper reads Selectable.m_GroupsAllowInteraction by name
          (ReflectionTools.GetPrivateField, which the patcher widens to public members:

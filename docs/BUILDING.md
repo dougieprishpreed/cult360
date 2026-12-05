@@ -29,6 +29,7 @@ python tools\build_managed.py
 python tools\convert_objects.py --game "game\Cult of the Lamb" --out work\GameData
 python tools\convert_objects.py --game "game\Cult of the Lamb" --out work\GameData --files none --bundles
 python tools\convert_video.py --game "game\Cult of the Lamb" --out work\GameData
+python tools\convert_fmod.py --game "game\Cult of the Lamb" --out work\GameData
 dotnet work\managed\jit\Cult360.Player.dll run --frames 3000 --report 600
 ```
 
@@ -39,16 +40,25 @@ dotnet work\managed\jit\Cult360.Player.dll run --frames 3000 --report 600
   generated stub already covers.
 - `convert_objects.py` converts the game's serialized files to `work\GameData\objects`; with `--bundles` it converts
   the 3,421 Addressables bundles (about 4 minutes) and copies the Addressables catalog.
-- `convert_video.py` converts the video clips and the StreamingAssets videos to `work\GameData\video` (about 3 GB at
-  640x360).
-- `run` plays the game headless (no window, no sound) for the given number of frames and writes its log to the
-  console: scene loads, exceptions, engine methods the game reached that aren't written yet, and data problems.
+- `convert_video.py` converts the video clips and the StreamingAssets videos to `work\GameData\video`: 640x360
+  MPEG-1 (`.m360`, qscale 4, about 145 MB for all 14) with each soundtrack as Ogg. The PC player
+  decodes them through ffmpeg, the console with pl_mpeg.
+- `convert_fmod.py` converts the FMOD Studio banks: each bank's events, buses and parameters to
+  `work\GameData\fmod\<bank>.json` and their samples to `work\GameData\audio\fmod_<hash>.ogg` (the Vorbis data as
+  it is, not re-encoded; about 450 MB). It builds `tools\fmod_metadata` (FModBankParser, Fmod5Sharp) on first use.
+  The engine (`Impl/Fmod`) plays the events as FMOD Studio does: timelines, transitions, parameters, 3D attenuation
+  and the bus mix. Snapshots and VCAs don't apply yet.
+- `run` plays the game headless (no window, no sound; `--audio-out <file.wav>` writes what it plays) for the given
+  number of frames and writes its log to the console: scene loads, exceptions, engine methods the game reached that
+  aren't written yet, and data problems.
 
 ### Trace switches
 
 Set these environment variables for a run:
 
 - `U360_TRACE_VIDEO=1`: each video player's state once a second.
+- `U360_FMOD_TRACE=1`: every FMOD event that starts and stops. `U360_FMOD_JUMPS=1`: every timeline jump and
+  transition.
 - `U360_TRACE_COROUTINES=<part of a name>`: every step of the coroutines whose iterator type's name holds it, what
   they yield, and what they wait for every 30 frames.
 - `U360_TRACE_ACT=1`: what each instantiation allocates during a scene's activation (slow).
@@ -68,21 +78,23 @@ python tools\stage_console.py --to E:\Apps\cult360
 
 - `convert_textures.py` exports every Texture2D as the GPU uses it (Crunch unpacked to DXT; about 12 GB in
   `work\GameData\textures`). `convert_console.py` makes the console's textures from them (`work\GameData\ctex`: DXT1,
-  DXT5, and BGRA8 only for icon-sized ones; pages over 2048 halved; about 4.2 GB, 14 minutes with 4 workers). The
-  stager packs them with LZ4 into about 0.6 GB: the game's atlases are mostly empty space.
-- `convert_audio.py` exports the few Unity AudioClips. The game's sound is FMOD Studio, which the console build doesn't
-  play yet.
-- `build_managed.py --stage wasm,c` compiles the game and the engine ahead of time to WebAssembly (about 165 MB, 10
-  minutes) and translates it to C (`work\managed\c`, about 900 MB in 480 files, and `PLAYER.DAT`, the module's data).
+  DXT5, and BGRA8 only for icon-sized ones; about 2.5 GB, 10 minutes with 4 workers). Pages of 1024 px and more are
+  resized to 720p: two thirds of the size the game draws them at 1080p (`--screen-scale 1` keeps them), and pages
+  over 2048 are halved. SDF font atlases and lookup strips (colour LUTs) keep their size. The stager packs them with
+  LZ4 into about 0.5 GB: the game's atlases are mostly empty space.
+- `convert_audio.py` exports the few Unity AudioClips. The stager packs them with the FMOD samples into the audio
+  pack.
+- `build_managed.py --stage wasm,c` compiles the game and the engine ahead of time to WebAssembly (about 145 MB, 18
+  minutes) and translates it to C (`work\managed\c`, about 760 MB in 400 files, and `PLAYER.DAT`, the module's data).
   `--all-cold` builds every function for size until a sampled list of the hot ones exists.
 - `build_console.py --stage native` builds `work\console\native\host_native.exe`, the console build's code as a
-  headless PC program (about 20 minutes). Check it before every console build: from Git Bash,
+  headless PC program (about 10 minutes). Check it before every console build: from Git Bash,
   `MSYS_NO_PATHCONV=1 work/console/native/host_native.exe --root work/stage_pc --frames 3000 -- run --console 1 --data /GameData --save /save`
   should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
 - `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
   `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB).
 - `stage_console.py` puts `default.xex`, `GameData` (objects, the texture pack `CTEX0.PAK`, the audio pack, videos,
-  the Addressables catalog, `PLAYER.DAT`) and the licences in one folder: about 5.2 GB. Copy it to the console's drive
+  the Addressables catalog, `PLAYER.DAT`, the FMOD banks' programs) and the licences in one folder: about 2.9 GB. Copy it to the console's drive
   and start `default.xex`. Staging again copies only what changed. The XEX and `PLAYER.DAT` must come from the same
   build.
 - The console writes its log to `cult360.txt` beside `default.xex`.

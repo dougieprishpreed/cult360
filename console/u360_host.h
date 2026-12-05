@@ -232,6 +232,8 @@ int u360_prepare(const char* root_dir, int argc, const char* const* argv, unsign
 int u360_start(unsigned stack_mb, int hw_thread);
 /* The folder the guest's "/" is (u360_ogg.c opens clips under it). */
 void u360_ogg_root(const char* root_dir);
+/* That folder (u360_video.c opens the converted videos under it). */
+const char* u360_ogg_root_dir(void);
 /* The audio's memory: decoded clips, their KB and peak KB, open and kept compressed KB, stream buffer KB,
  * open decoders (u360_ogg.c). */
 void u360_audio_memory(unsigned out[7]);

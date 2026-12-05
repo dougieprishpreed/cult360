@@ -92,6 +92,42 @@ namespace Cult360.Player
                                    float gl, float gr, int* result);
         [DllImport("u360", EntryPoint = "mix_end"), WasmImportLinkage]
         static extern void MixEnd(int frames);
+        [DllImport("u360", EntryPoint = "video_open"), WasmImportLinkage]
+        static extern int VideoOpen(byte* path, int length, int* info);
+        [DllImport("u360", EntryPoint = "video_frame"), WasmImportLinkage]
+        static extern int VideoFrame(int handle, int index, byte* rgba);
+        [DllImport("u360", EntryPoint = "video_close"), WasmImportLinkage]
+        static extern void VideoClose(int handle);
+
+        /// <summary>A converted video decoded by the host (pl_mpeg in native code, console/u360_video.c).</summary>
+        sealed class HostVideo : NVideoPlayer.IVideoDecoder
+        {
+            int h;
+            public int Width { get; }
+            public int Height { get; }
+            public int Frames { get; }
+            public double Fps { get; }
+            HostVideo(int handle, int w, int hgt, int n, double fps) { h = handle; Width = w; Height = hgt; Frames = n; Fps = fps; }
+
+            public static NVideoPlayer.IVideoDecoder Open(string path)
+            {
+                var b = Encoding.UTF8.GetBytes(path);
+                int* info = stackalloc int[4];
+                int handle;
+                fixed (byte* p = b) handle = VideoOpen(p, b.Length, info);
+                if (handle < 0) return null;
+                if (info[0] <= 0 || info[1] <= 0) { VideoClose(handle); return null; }
+                return new HostVideo(handle, info[0], info[1], info[2], info[3] / 1000.0);
+            }
+
+            public bool Frame(int index, byte[] rgba)
+            {
+                if (h < 0 || rgba.Length < Width * Height * 4) return false;
+                fixed (byte* p = rgba) return VideoFrame(h, index, p) != 0;
+            }
+
+            public void Dispose() { if (h >= 0) VideoClose(h); h = -1; }
+        }
 
         /// <summary>The host's native mixer (console/u360_ogg.c; Audio.IHostMixer).</summary>
         sealed class HostMixer : Audio.IHostMixer
@@ -619,6 +655,7 @@ namespace Cult360.Player
             // The console reports slow loads and keeps a smaller decoded-audio cache (32 MB).
             Unity360.Engine.SceneLoader.Timing = true;
             Audio.OpenReader = HostClip.Open;
+            NVideoPlayer.OpenVideo = HostVideo.Open;
             ChobFile.Trace = Console.WriteLine;
             Audio.CacheFloats = 2L * 1024 * 1024;   // 8 MB of the host mixer's decoded clips (textures need the room)
             if (ChobObject.TreeBudget == long.MaxValue) ChobObject.TreeBudget = 24L << 20;   // parsed trees kept (estimated bytes)

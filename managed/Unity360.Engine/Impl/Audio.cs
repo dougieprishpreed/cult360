@@ -460,6 +460,16 @@ namespace Unity360.Engine
             voices.Add(new Voice { Src = s, Clip = c, OneShot = true });
         }
 
+        /// <summary>An FMOD instrument's voice (Fmod/FmodPlayer.cs) on its own hidden source: from a frame of the clip,
+        /// after a delay in seconds (where in this frame's time its event started it). The source's Loop loops it.</summary>
+        public static Voice PlayFmod(NAudioSource s, Clip c, double frame, double delaySeconds)
+        {
+            var v = new Voice { Src = s, Clip = c, Frame = Math.Max(0, frame), Delay = Math.Max(0, delaySeconds) };
+            s.Main = v;
+            voices.Add(v);
+            return v;
+        }
+
         public static void PlayOneShot(NAudioSource s, AudioClip clip, float volumeScale)
         {
             var c = ClipOf(clip);
@@ -502,6 +512,14 @@ namespace Unity360.Engine
             for (int i = voices.Count - 1; i >= 0; i--)
                 if (voices[i].Src == s) { Close(voices[i]); voices.RemoveAt(i); }
             s.Main = null;
+        }
+
+        /// <summary>Stops the one-shot voices of one clip on a source (a video's soundtrack on its AudioSource).</summary>
+        public static void StopVoicesOf(NAudioSource s, string key)
+        {
+            if (s == null) return;
+            for (int i = voices.Count - 1; i >= 0; i--)
+                if (voices[i].Src == s && voices[i].OneShot && voices[i].Clip?.Key == key) { Close(voices[i]); voices.RemoveAt(i); }
         }
 
         public static void Pause(NAudioSource s, bool paused)

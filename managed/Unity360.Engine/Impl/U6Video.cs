@@ -43,6 +43,13 @@ namespace Unity360.Engine
             TimeMode = (VideoTimeUpdateMode)Tree.Int(t, "m_TimeUpdateMode", 2);
             Source = (VideoSource)Tree.Int(t, "m_DataSource", 0);
             Url = Tree.Str(t, "m_Url");
+            AudioOutputMode = (int)Tree.Int(t, "m_AudioOutputMode", 2);
+            var mutes = Tree.List(t, "m_DirectAudioMutes");
+            DirectMute = mutes.Count > 0 && mutes[0] is bool m && m;
+            var tracks = Tree.List(t, "m_EnabledAudioTracks");
+            TrackEnabled = tracks.Count == 0 || !(tracks[0] is bool e) || e;
+            var targets = Tree.List(t, "m_TargetAudioSources");
+            TargetAudio = targets.Count > 0 && targets[0] is PPtr tp ? b.Resolve(tp) as AudioSource : null;
             if (!All.Contains(this)) All.Add(this);
         }
 
@@ -51,6 +58,8 @@ namespace Unity360.Engine
             var s = (NVideoPlayer)src;
             Clip = s.Clip; Target = s.Target; PlayOnAwake = s.PlayOnAwake; Looping = s.Looping; Speed = s.Speed; RenderMode = s.RenderMode; TimeMode = s.TimeMode;
             Source = s.Source; Url = s.Url;
+            AudioOutputMode = s.AudioOutputMode; DirectMute = s.DirectMute; TrackEnabled = s.TrackEnabled; AudioVolume = s.AudioVolume;
+            TargetAudio = s.TargetAudio != null && map.TryGetValue(Objects.Of(s.TargetAudio), out var to) ? to.Managed as AudioSource : s.TargetAudio;
         }
 
         public override void Added() { if (!All.Contains(this)) All.Add(this); }
@@ -95,17 +104,22 @@ namespace Unity360.Engine
         // ---- frames and sound ----
         sealed class Frames
         {
-            public System.IO.FileStream F;
+            public IVideoDecoder Dec;
             public int W, H, N;
             public double Fps;
-            public uint[] Off, Len;
-            public byte[] Packed = Array.Empty<byte>(), Pixels, Delta;
+            public byte[] Pixels;
             public Texture2D Tex;
             public int Shown = -1, Version;
         }
         Frames frames;
         public float AudioVolume = 1f;
-        NAudioSource soundSource;
+        /// <summary>VideoAudioOutputMode (0 none, 1 an AudioSource, 2 direct, 3 API only), the direct track's mute, the
+        /// AudioSource mode's source, the first track enabled: Cult's splash player is set to none (FMOD plays its sound).</summary>
+        public int AudioOutputMode = 2;
+        public bool DirectMute, TrackEnabled = true;
+        public AudioSource TargetAudio;
+        NAudioSource soundSource, playingOn;
+        string playingKey;
 
         /// <summary>The converted frames' key: a URL's file name (url_&lt;name&gt;), else the clip's object.</summary>
         string Key() => Source == VideoSource.Url ? UrlKey(Url) : KeyOf(Clip);
@@ -138,24 +152,17 @@ namespace Unity360.Engine
             string key = Key();
             urlLength = 0;
             if (key == null || AssetDb.Root == null) return;
-            string fn = System.IO.Path.Combine(AssetDb.Root, "video", key + ".v360");
+            string fn = System.IO.Path.Combine(AssetDb.Root, "video", key + ".m360");
+            // the staged folder's name for a key past FATX's 42 characters (the converted data keeps the whole name)
+            if (!System.IO.File.Exists(fn)) fn = System.IO.Path.Combine(AssetDb.Root, "video", AssetDb.DriveName(key, ".m360"));
             string title = Source == VideoSource.Url ? System.IO.Path.GetFileName(Url) : Clip.name;
             try
             {
-                if (!System.IO.File.Exists(fn)) { Log.Line("VIDEO " + key + " is not converted: " + title + " ends at once"); return; }
-                var f = new System.IO.FileStream(fn, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read, 65536);
-                var head = new byte[20];
-                f.ReadExactly(head, 0, 20);
-                if (head[0] != (byte)'V' || head[1] != (byte)'3') { f.Dispose(); return; }
-                var fr = new Frames { F = f, W = BitConverter.ToInt32(head, 4), H = BitConverter.ToInt32(head, 8), N = BitConverter.ToInt32(head, 12) };
-                fr.Fps = BitConverter.ToInt32(head, 16) / 1000.0;
+                var dec = OpenVideo != null && System.IO.File.Exists(fn) ? OpenVideo(fn) : null;
+                if (dec == null) { Log.Line("VIDEO " + key + " is not converted: " + title + " ends at once"); return; }
+                var fr = new Frames { Dec = dec, W = dec.Width, H = dec.Height, N = dec.Frames, Fps = dec.Fps };
                 if (fr.Fps > 0) urlLength = fr.N / fr.Fps;
-                var table = new byte[fr.N * 8];
-                f.ReadExactly(table, 0, table.Length);
-                fr.Off = new uint[fr.N]; fr.Len = new uint[fr.N];
-                for (int i = 0; i < fr.N; i++) { fr.Off[i] = BitConverter.ToUInt32(table, i * 8); fr.Len[i] = BitConverter.ToUInt32(table, i * 8 + 4); }
                 fr.Pixels = new byte[fr.W * fr.H * 4];
-                fr.Delta = new byte[fr.W * fr.H * 4];
                 fr.Tex = Lifecycle.NewManaged<Texture2D>();   // as the fonts' atlases (no Texture2D creation icall here)
                 Objects.Register(fr.Tex, new NAsset(), "Video Frame " + title);
                 Icalls.RuntimeTexture(fr.Tex, fr.W, fr.H, (int)TextureFormat.RGBA32);
@@ -163,21 +170,34 @@ namespace Unity360.Engine
                 ShowFrame(0);
             }
             catch (Exception e) { Log.Line("VIDEO " + fn + " not played: " + e.Message); frames = null; }
-            // the soundtrack, 2D, from the start
+            // the soundtrack, from the start: 2D on the player's own source (direct), or on its AudioSource
+            if (!TrackEnabled || (AudioOutputMode != 1 && AudioOutputMode != 2)) return;
             var clip = new Audio.Clip { Key = key, Name = title, Channels = 2, Frequency = 48000, Stream = true };
             clip.Frames = (long)(LengthNow * 48000);
-            soundSource ??= new NAudioSource();
-            soundSource.Volume = AudioVolume;
-            Audio.PlayVoice(soundSource, clip);
+            if (AudioOutputMode == 1)
+            {
+                playingOn = TargetAudio != null ? Objects.Of(TargetAudio) as NAudioSource : null;
+                if (playingOn == null) return;
+            }
+            else
+            {
+                soundSource ??= new NAudioSource();
+                soundSource.Volume = AudioVolume;
+                soundSource.Mute = DirectMute;
+                playingOn = soundSource;
+            }
+            playingKey = key;
+            Audio.PlayVoice(playingOn, clip);
         }
 
         public void StopFramesPublic() => StopFrames();
         public void SetVolume(float v) { AudioVolume = v; if (soundSource != null) soundSource.Volume = v; }
+        public void SetMute(bool m) { DirectMute = m; if (soundSource != null) soundSource.Mute = m; }
 
         void StopFrames()
         {
-            if (frames != null) { try { frames.F.Dispose(); } catch { } frames = null; }
-            if (soundSource != null) Audio.StopAll(soundSource);
+            if (frames != null) { try { frames.Dec.Dispose(); } catch { } frames = null; }
+            if (playingOn != null) { Audio.StopVoicesOf(playingOn, playingKey); playingOn = null; }
         }
 
         void ShowFrame(int i)
@@ -186,58 +206,104 @@ namespace Unity360.Engine
             if (fr == null || fr.N == 0) return;
             i = Math.Clamp(i, 0, fr.N - 1);
             if (i == fr.Shown) return;
-            // frames with bit 31 of their size are the last frame XOR'd (tools/convert_video.py): decoded in order from
-            // the shown frame, or from the last full frame at or before i
-            int from = fr.Shown + 1;
-            if (fr.Shown < 0 || i < fr.Shown)
-            {
-                from = i;
-                while (from > 0 && (fr.Len[from] & 0x80000000u) != 0) from--;
-            }
-            else
-            {
-                for (int k = i; k > from; k--) if ((fr.Len[k] & 0x80000000u) == 0) { from = k; break; }
-            }
-            for (int k = from; k <= i; k++)
-            {
-                bool delta = (fr.Len[k] & 0x80000000u) != 0;
-                int len = (int)(fr.Len[k] & 0x7FFFFFFFu);
-                if (fr.Packed.Length < len) fr.Packed = new byte[len];
-                fr.F.Position = fr.Off[k];
-                fr.F.ReadExactly(fr.Packed, 0, len);
-                if (!delta) Lz4Block(fr.Packed, len, fr.Pixels);
-                else
-                {
-                    Lz4Block(fr.Packed, len, fr.Delta);
-                    var px = fr.Pixels; var dl = fr.Delta;
-                    var p8 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(px.AsSpan());
-                    var d8 = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(dl.AsSpan());
-                    for (int q = 0; q < p8.Length; q++) p8[q] ^= d8[q];
-                }
-            }
+            // the decoder goes on from the frame shown (a frame before it starts the stream over)
+            fr.Dec.Frame(i, fr.Pixels);
             fr.Shown = i;
             RuntimePixels.Set(fr.Tex, fr.Pixels, fr.W, fr.H, 4, ++fr.Version);
         }
 
-        /// <summary>An LZ4 block (no frame header) into dst, which holds exactly its output.</summary>
-        static void Lz4Block(byte[] src, int n, byte[] dst)
+        /// <summary>A converted video's frames, one at a time (tools/convert_video.py's .m360: MPEG-1 at 640x360).</summary>
+        public interface IVideoDecoder : IDisposable
         {
-            int s = 0, d = 0;
-            while (s < n)
+            int Width { get; }
+            int Height { get; }
+            int Frames { get; }
+            double Fps { get; }
+            /// <summary>Frame index as RGBA, top row first, into rgba: false when there is no such frame (the last stays).</summary>
+            bool Frame(int index, byte[] rgba);
+        }
+
+        /// <summary>Opens a converted video (the console host's pl_mpeg; by default an ffmpeg pipe, the PC's check).</summary>
+        public static Func<string, IVideoDecoder> OpenVideo = OperatingSystem.IsWasi() ? null : FfmpegVideo.Open;   // (the wasm build: no Process)
+
+        /// <summary>
+        /// The PC's decoder: ffmpeg (on PATH) reads the .m360's MPEG-1 stream past its header and pipes RGBA frames, read in
+        /// order; a frame before the next one starts ffmpeg over.
+        /// </summary>
+        sealed class FfmpegVideo : IVideoDecoder
+        {
+            readonly string path;
+            readonly long offset;
+            System.Diagnostics.Process proc;
+            System.IO.Stream pipe;
+            int next;
+            public int Width { get; private set; }
+            public int Height { get; private set; }
+            public int Frames { get; private set; }
+            public double Fps { get; private set; }
+
+            FfmpegVideo(string path, long offset) { this.path = path; this.offset = offset; }
+
+            public static IVideoDecoder Open(string path)
             {
-                int token = src[s++];
-                int lit = token >> 4;
-                if (lit == 15) { int b; do { b = src[s++]; lit += b; } while (b == 255); }
-                Buffer.BlockCopy(src, s, dst, d, lit); s += lit; d += lit;
-                if (s >= n) break;
-                int off = src[s] | (src[s + 1] << 8); s += 2;
-                int m = token & 15;
-                if (m == 15) { int b; do { b = src[s++]; m += b; } while (b == 255); }
-                m += 4;
-                int from = d - off;
-                if (off >= m) { Buffer.BlockCopy(dst, from, dst, d, m); d += m; }
-                else for (int k = 0; k < m; k++) dst[d++] = dst[from + k];
+                var head = new byte[24];
+                using (var f = System.IO.File.OpenRead(path))
+                    if (f.Read(head, 0, 24) != 24 || head[0] != (byte)'M' || head[1] != (byte)'3') return null;
+                return new FfmpegVideo(path, BitConverter.ToUInt32(head, 20))
+                {
+                    Width = BitConverter.ToInt32(head, 4), Height = BitConverter.ToInt32(head, 8), Frames = BitConverter.ToInt32(head, 12),
+                    Fps = BitConverter.ToInt32(head, 16) / 1000.0,
+                };
             }
+
+            void Start()
+            {
+                Stop();
+                var psi = new System.Diagnostics.ProcessStartInfo("ffmpeg")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = false,
+                };
+                foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-skip_initial_bytes", offset.ToString(), "-f", "mpegvideo", "-i", path,
+                                            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1" })
+                    psi.ArgumentList.Add(arg);
+                proc = System.Diagnostics.Process.Start(psi);
+                pipe = proc.StandardOutput.BaseStream;
+                next = 0;
+            }
+
+            void Stop()
+            {
+                if (proc == null) return;
+                try { if (!proc.HasExited) proc.Kill(); } catch { }
+                proc.Dispose();
+                proc = null; pipe = null;
+            }
+
+            bool ReadOne(byte[] rgba)
+            {
+                int got = 0, n = Width * Height * 4;
+                while (got < n)
+                {
+                    int r = pipe.Read(rgba, got, n - got);
+                    if (r <= 0) return false;
+                    got += r;
+                }
+                next++;
+                return true;
+            }
+
+            public bool Frame(int index, byte[] rgba)
+            {
+                try
+                {
+                    if (proc == null || index < next) Start();
+                    while (next <= index) if (!ReadOne(rgba)) return false;
+                    return true;
+                }
+                catch (Exception e) { Log.Line("VIDEO ffmpeg: " + e.Message); return false; }
+            }
+
+            public void Dispose() => Stop();
         }
 
         /// <summary>The frame texture a playing video shows in rt, its target (hosts draw it in rt's place), or null.</summary>
@@ -353,6 +419,15 @@ namespace Unity360.Engine
         public static float UnityEngine_Video_VideoPlayer__get_frameRate_Injected(IntPtr self) => VP(self)?.Clip is VideoClip c ? (float)UnityEngine_Video_VideoClip__get_frameRate_Injected(c.m_CachedPtr) : 0;
         public static double UnityEngine_Video_VideoPlayer__get_length_Injected(IntPtr self) => VP(self)?.LengthNow ?? 0;
         public static void UnityEngine_Video_VideoPlayer__SetDirectAudioVolume_Injected(IntPtr self, ushort trackIndex, float volume) { var p = VP(self); if (p != null) p.SetVolume(volume); }
-        public static void UnityEngine_Video_VideoPlayer__SetDirectAudioMute_Injected(IntPtr self, ushort trackIndex, bool mute) { }
+        public static void UnityEngine_Video_VideoPlayer__SetDirectAudioMute_Injected(IntPtr self, ushort trackIndex, bool mute) { VP(self)?.SetMute(mute); }
+        static NVideoPlayer VPm(VideoPlayer p) => Objects.Of(p) as NVideoPlayer;
+        public static VideoAudioOutputMode UnityEngine_Video_VideoPlayer__get_audioOutputMode(VideoPlayer self) => (VideoAudioOutputMode)(VPm(self)?.AudioOutputMode ?? 2);
+        public static void UnityEngine_Video_VideoPlayer__set_audioOutputMode(VideoPlayer self, VideoAudioOutputMode value) { var p = VPm(self); if (p != null) p.AudioOutputMode = (int)value; }
+        public static bool UnityEngine_Video_VideoPlayer__GetDirectAudioMute(VideoPlayer self, ushort trackIndex) => VPm(self)?.DirectMute ?? false;
+        public static float UnityEngine_Video_VideoPlayer__GetDirectAudioVolume(VideoPlayer self, ushort trackIndex) => VPm(self)?.AudioVolume ?? 1f;
+        public static AudioSource UnityEngine_Video_VideoPlayer__GetTargetAudioSource(VideoPlayer self, ushort trackIndex) => VPm(self)?.TargetAudio;
+        public static void UnityEngine_Video_VideoPlayer__SetTargetAudioSource(VideoPlayer self, ushort trackIndex, AudioSource source) { var p = VPm(self); if (p != null) p.TargetAudio = source; }
+        public static void UnityEngine_Video_VideoPlayer__EnableAudioTrack(VideoPlayer self, ushort trackIndex, bool enabled) { var p = VPm(self); if (p != null && trackIndex == 0) p.TrackEnabled = enabled; }
+        public static bool UnityEngine_Video_VideoPlayer__IsAudioTrackEnabled(VideoPlayer self, ushort trackIndex) => trackIndex == 0 && (VPm(self)?.TrackEnabled ?? false);
     }
 }

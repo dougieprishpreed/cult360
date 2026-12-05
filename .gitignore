@@ -24,3 +24,7 @@ __pycache__/
 
 # Development notes, investigations and renders of the game (its art): local only.
 /notes/
+
+# The FMOD metadata tool's build folders.
+/tools/fmod_metadata/bin/
+/tools/fmod_metadata/obj/

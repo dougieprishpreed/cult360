@@ -42,9 +42,9 @@ namespace Unity360.Engine
             string dir = Path.Combine(AssetDb.Root, "objects", "bundles", name);
             if (!Directory.Exists(dir)) { AssetDb.Problem("bundle not converted: " + name); return null; }
             ChobFile main = null; ChobObject manifest = null;
-            foreach (var f in Directory.GetFiles(dir, "*.chob"))
+            foreach (var f in AssetDb.FilesIn(dir))
             {
-                var cf = AssetDb.File(Path.GetFileNameWithoutExtension(f));
+                var cf = AssetDb.File(f);
                 if (cf == null) continue;
                 var ab = cf.Ordered.FirstOrDefault(o => o.Type == "AssetBundle");
                 if (ab != null) { main = cf; manifest = ab; }
@@ -60,7 +60,7 @@ namespace Unity360.Engine
             {
                 // m_SceneHashes: scene path -> the scene's own file in the bundle (Addressables' builds: CAB-<hash>, its
                 // objects' shared assets beside it as CAB-<hash>.sharedAssets)
-                var files = Directory.GetFiles(dir, "*.chob").Select(Path.GetFileNameWithoutExtension).ToList();
+                var files = AssetDb.FilesIn(dir);
                 foreach (var e in Tree.List(manifest.Tree, "m_SceneHashes"))
                     if (e is List<object> pair && pair.Count == 2 && pair[0] is string sp)
                     {
@@ -159,9 +159,9 @@ namespace Unity360.Engine
             // either way the next load of this bundle makes new objects.
             string dir = Path.Combine(AssetDb.Root, "objects", "bundles", b.BundleName);
             if (Directory.Exists(dir))
-                foreach (var fpath in Directory.GetFiles(dir, "*.chob"))
+                foreach (var fname in AssetDb.FilesIn(dir))
                 {
-                    var cf = AssetDb.File(Path.GetFileNameWithoutExtension(fpath));
+                    var cf = AssetDb.File(fname);
                     if (cf == null) continue;
                     if (all)
                         foreach (var o in cf.Ordered)

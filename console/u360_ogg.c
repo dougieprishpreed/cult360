@@ -301,6 +301,10 @@ void u360_ogg_root(const char* root_dir) {
     ogg_root = root_dir;
 }
 
+const char* u360_ogg_root_dir(void) {
+    return ogg_root != NULL ? ogg_root : ".";
+}
+
 static void put_u32(U8* p, U32 u) {
     p[0] = (U8)u;
     p[1] = (U8)(u >> 8);

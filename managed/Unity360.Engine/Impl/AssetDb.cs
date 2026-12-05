@@ -84,6 +84,7 @@ namespace Unity360.Engine
                 string name = Path.GetFileNameWithoutExtension(f);
                 paths[name] = f;
             }
+            ReadLongNames(objects);
             var ggm = File("globalgamemanagers");
             foreach (var o in ggm.Ordered)
             {
@@ -134,6 +135,53 @@ namespace Unity360.Engine
             Log.Line($"AssetDb: {paths.Count} files, {BuildScenes.Length} build scenes, fixed step {Clock.FixedDeltaTime:0.######}, {ResourcePaths.Count} resource paths");
         }
 
+        /// <summary>
+        /// The staged folder's shortened file names (tools/stage_console.py): the console's hard drive (FATX) takes names
+        /// of 42 characters at most, and Addressables bundles hold files named CAB-&lt;32 hex&gt;.sharedAssets (54 with
+        /// .chob). objects/LONGNAME.TXT lists each shortened name and its own, tab-separated; the files are found by their
+        /// own names, as the converted data names them.
+        /// </summary>
+        static readonly Dictionary<string, string> longNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        static void ReadLongNames(string objects)
+        {
+            string fn = Path.Combine(objects, "LONGNAME.TXT");
+            if (!System.IO.File.Exists(fn)) return;
+            foreach (var line in System.IO.File.ReadAllLines(fn))
+            {
+                int tab = line.IndexOf('\t');
+                if (tab <= 0) continue;
+                string shortName = line.Substring(0, tab), own = line.Substring(tab + 1);
+                longNames[shortName] = own;
+                if (paths.TryGetValue(shortName, out var f)) { paths.Remove(shortName); paths[own] = f; }
+            }
+            Log.Line($"AssetDb: {longNames.Count} shortened file names");
+        }
+
+        /// <summary>
+        /// A file's name as the stager writes it when the name is past FATX's 42 characters: its first 28 characters,
+        /// "_" and the FNV-1a of the whole name (without the extension, as UTF-8), then the extension (stage_console.py
+        /// shorten_objects / shorten_videos). Names that fit are as they are.
+        /// </summary>
+        public static string DriveName(string own, string ext)
+        {
+            if (own.Length + ext.Length <= 42) return own + ext;
+            uint h = 0x811c9dc5;
+            foreach (byte c in System.Text.Encoding.UTF8.GetBytes(own)) h = (h ^ c) * 0x01000193;
+            return own.Substring(0, 28) + "_" + h.ToString("x8") + ext;
+        }
+
+        /// <summary>A converted file's own name from its name on the drive (without .chob).</summary>
+        public static string OwnName(string fileName) => longNames.TryGetValue(fileName, out var own) ? own : fileName;
+
+        /// <summary>The converted files in a folder (a bundle's), by their own names.</summary>
+        public static List<string> FilesIn(string dir)
+        {
+            var list = new List<string>();
+            foreach (var f in Directory.GetFiles(dir, "*.chob")) list.Add(OwnName(Path.GetFileNameWithoutExtension(f)));
+            return list;
+        }
+
         public static ChobFile File(string name)
         {
             string key = Normalize(name);
@@ -145,7 +193,11 @@ namespace Unity360.Engine
                 return null;
             }
             f = ChobFile.Load(path, key);
-            f.Path = System.IO.Path.GetRelativePath(System.IO.Path.Combine(Root, "objects"), path).Replace('\\', '/');
+            // the file's own name (a staged copy's shortened one is the drive's only): textures, clips and videos are
+            // keyed by it
+            string rel = System.IO.Path.GetRelativePath(System.IO.Path.Combine(Root, "objects"), path).Replace('\\', '/');
+            int cut = rel.LastIndexOf('/');
+            f.Path = (cut >= 0 ? rel.Substring(0, cut + 1) : "") + key + ".chob";
             files[key] = f;
             return f;
         }

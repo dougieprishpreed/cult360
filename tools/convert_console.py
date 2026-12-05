@@ -315,7 +315,25 @@ def encode_blocks(bl, kind):
 SMALLER = {"bundles_tex_screen_fx_": 512}
 
 
-def convert(src, dst, max_size):
+# The console draws 720p; Cult of the Lamb's art is drawn for 1080p (Lamb.UI.MMCanvasScaler: reference resolution
+# 1920x1080; the world's sprite pages taken to hold their sprites at about one texel a 1080p pixel too, not measured:
+# check the console's screenshots, and give --screen-scale 1 to go back). The pages of --scale-from px and more are
+# resized by --screen-scale (720/1080) in one Lanczos-3 pass: one texel a 720p pixel, as the 1080p game shows them, at
+# 44% of the memory (2048 px pages: 1364). The 2048 px pages were 3.16 GB of the 4.13 GB of console textures. Left as
+# they are: single-channel textures (TMP's SDF font atlases, whose glyph metrics stay in their own pixels) and strips
+# 16 or more times as long as they are wide (AmplifyColor's 1024x32 colour LUTs and gradient ramps: lookups, read by
+# their exact texel).
+SCREEN_SCALE = 720 / 1080
+SCALE_FROM = 1024
+
+
+def resize(img, w, h):
+    """img resized to w x h with Pillow's Lanczos-3 on premultiplied colour (as halve)."""
+    im = Image.fromarray(np.ascontiguousarray(img), "RGBA")
+    return np.asarray(im.resize((w, h), Image.LANCZOS)).copy()
+
+
+def convert(src, dst, max_size, screen_scale=SCREEN_SCALE, scale_from=SCALE_FROM):
     for prefix, cap in SMALLER.items():
         if os.path.basename(src).startswith(prefix):
             max_size = min(max_size, cap)
@@ -329,6 +347,12 @@ def convert(src, dst, max_size):
     # stored row, which is where Unity's v = 0 is, so the UVs need no flip.
     img = decode(fmt, w, h, data)
     ow, oh = w, h
+    big, small_side = max(w, h), min(w, h)
+    if screen_scale < 1 and big >= scale_from and fmt != 1 and big < 16 * small_side:
+        t = min(int(round(big * screen_scale)), max_size)
+        if t < big:
+            # sides at multiples of 4 here, so DXT needs no second resample (fit4)
+            img = resize(img, max(4, int(round(w * t / big / 4.0)) * 4), max(4, int(round(h * t / big / 4.0)) * 4))
     while max(img.shape[0], img.shape[1]) > max_size:
         img = halve(img)
     sh, sw = img.shape[:2]
@@ -382,14 +406,15 @@ def worker_init(bgra_max):
 
 
 def convert_job(job):
-    src, dst, max_size = job
+    src, dst, max_size, screen_scale, scale_from = job
     try:
-        return src, convert(src, dst, max_size), None
+        return src, convert(src, dst, max_size, screen_scale, scale_from), None
     except Exception as e:  # noqa: BLE001 - recorded, never silent
         return src, None, str(e)
 
 
 def main():
+    global BGRA_MAX
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", required=True)
     ap.add_argument("--only-missing", action="store_true")
@@ -400,8 +425,10 @@ def main():
                     help="only the textures <data>/ctex holds halved (the full-size atlas pages tools/cluster_console.py cuts up)")
     ap.add_argument("--workers", type=int, default=1, help="processes, at below-normal priority")
     ap.add_argument("--bgra-max", type=int, default=BGRA_MAX, help="textures up to this size stay uncompressed BGRA8 (pixel art)")
+    ap.add_argument("--screen-scale", type=float, default=SCREEN_SCALE,
+                    help="size of the big pages against the source (720p of the game's 1080p: 0.667; 1 keeps them)")
+    ap.add_argument("--scale-from", type=int, default=SCALE_FROM, help="pages this size and larger get --screen-scale")
     a = ap.parse_args()
-    global BGRA_MAX
     BGRA_MAX = a.bgra_max
     src_dir = os.path.join(a.data, "textures")
     out_dir = a.out or os.path.join(a.data, "ctex")
@@ -413,7 +440,8 @@ def main():
     if a.halved_only:
         names = [n for n in names if halved(os.path.join(a.data, "ctex", n[:-4] + ".ctx"))]
     todo = [n for n in names if not (a.only_missing and os.path.exists(os.path.join(out_dir, n[:-4] + ".ctx")))]
-    jobs = [(os.path.join(src_dir, n), os.path.join(out_dir, n[:-4] + ".ctx"), a.max_size) for n in todo]
+    jobs = [(os.path.join(src_dir, n), os.path.join(out_dir, n[:-4] + ".ctx"), a.max_size, a.screen_scale, a.scale_from)
+            for n in todo]
     counts, sizes, errors = {}, 0, []
     t0 = time.time()
     if a.workers > 1:
