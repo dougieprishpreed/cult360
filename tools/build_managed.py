@@ -350,8 +350,8 @@ def split_cold(cdir, linkmap, hot_list, all_cold=False):
 # The collector's four calls for memory (libPortableRuntime's gcenv.wasm.cpp) and what each becomes: the host's hook
 # in its place, or the hook around the function as translated (kept as <fN>_translated).
 GC_HOOKS = {
-    "_ZN15GCToOSInterface14VirtualReserveEmmjt": ("around", "U32 p=u360_gc_reuse(instance,l0,l1);\nif(p==0U){p=%(inner)s(instance,l0,l1,l2,l3);u360_gc_reserved(instance,p,l0);}\nreturn p;",
-                                                  "void u360_gc_reserved(wasmModuleInstance*,U32,U32);U32 u360_gc_reuse(wasmModuleInstance*,U32,U32);"),
+    "_ZN15GCToOSInterface14VirtualReserveEmmjt": ("around", "U32 p=u360_gc_reuse(instance,l0,l1);\nif(p==0U)p=u360_gc_grow(instance,l0,l1);\nif(p==0U){p=%(inner)s(instance,l0,l1,l2,l3);u360_gc_reserved(instance,p,l0);}\nreturn p;",
+                                                  "void u360_gc_reserved(wasmModuleInstance*,U32,U32);U32 u360_gc_reuse(wasmModuleInstance*,U32,U32);U32 u360_gc_grow(wasmModuleInstance*,U32,U32);"),
     "_ZN15GCToOSInterface14VirtualReleaseEPvm": ("around", "if(u360_gc_release(instance,l0,l1))return 1U;\nreturn %(inner)s(instance,l0,l1);",
                                                  "U32 u360_gc_release(wasmModuleInstance*,U32,U32);"),
     "_ZN15GCToOSInterface13VirtualCommitEPvmt": ("instead", "return u360_gc_commit(instance,l0,l1);",

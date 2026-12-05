@@ -17,14 +17,51 @@ namespace Unity360.Engine
     public static class FieldDecoder
     {
         public static int Decoded, Mismatched;
+        // U360_MEM_TRACE=1: the heap around each decode of 1 MB or more (=2: live, after a full collection each side)
+        const int BigRaw = 1 << 20;
+        static readonly bool MemTrace = Environment.GetEnvironmentVariable("U360_MEM_TRACE") is string mt && mt != "0";
+        static readonly bool MemLive = Environment.GetEnvironmentVariable("U360_MEM_TRACE") == "2";
         static readonly HashSet<Type> reported = new HashSet<Type>();
 
+        /// <summary>
+        /// The serialized bytes being read: the whole value (D from 0), or a window onto a value of 1 MB or more kept in
+        /// its file (a ChobBlob: the object's parse leaves it there). The game's I2Languages is 12 MB: read whole it was
+        /// two arrays of its size (the object's bytes and the value copied out of them), large objects that stayed
+        /// until a full collection, and the console's boot ran out of memory there. Through the window it costs
+        /// WindowBytes, and a string or byte list longer than the window grows it for that read.
+        /// </summary>
         sealed class Bin
         {
-            public readonly byte[] D; public int P;
+            public byte[] D; public int P;
             public readonly ChobFile File; public readonly SceneBuild Scene;
-            public Bin(byte[] d, ChobFile f, SceneBuild s) { D = d; File = f; Scene = s; }
-            public void Need(int n) { if (P + n > D.Length) throw new FormatException("read past end at " + P + "+" + n + " of " + D.Length); }
+            readonly ChobBlob blob;   // null: D is the whole value
+            long done;                // bytes of the value before D[0] (a multiple of 4: alignment is the value's)
+            int len;                  // bytes of D in use
+            public const int WindowBytes = 64 << 10;
+            public Bin(byte[] d, ChobFile f, SceneBuild s) { D = d; len = d.Length; File = f; Scene = s; }
+            public Bin(ChobBlob b, ChobFile f, SceneBuild s) { blob = b; D = new byte[Math.Min(WindowBytes, b.Count)]; File = f; Scene = s; }
+            /// <summary>Bytes of the value read so far, and in all.</summary>
+            public long Pos => done + P;
+            public long Total => blob != null ? blob.Count : len;
+            public long Left => Total - Pos;
+            public void Need(int n)
+            {
+                if (P + n <= len) return;
+                if (blob == null || n < 0 || Pos + n > blob.Count)
+                    throw new FormatException("read past end at " + Pos + "+" + n + " of " + Total);
+                // keep from P (rounded down to 4) on, then fill the window from the file
+                int from = P & ~3, keep = Math.Max(0, len - from);   // (P past len: alignment padding not read yet)
+                int size = Math.Max(D.Length, (P - from) + n);
+                var dst = size > D.Length ? new byte[size] : D;
+                if (keep > 0) Buffer.BlockCopy(D, from, dst, 0, keep);
+                D = dst;
+                done += from;
+                P -= from;
+                len = keep;
+                int want = (int)Math.Min(D.Length - len, blob.Count - (done + len));
+                Blobs.ReadAt(blob.Path, blob.Offset + done + len, D, len, want);
+                len += want;
+            }
             public int I32() { Need(4); int v = D[P] | D[P + 1] << 8 | D[P + 2] << 16 | D[P + 3] << 24; P += 4; return v; }
             public long I64() { long lo = (uint)I32(), hi = (uint)I32(); return lo | hi << 32; }
             public float F32() => BitConverter.Int32BitsToSingle(I32());
@@ -36,16 +73,22 @@ namespace Unity360.Engine
 
         public static void Apply(object target, ChobObject co, SceneBuild scene)
         {
-            if (!(Tree.Get(co.Tree, "_raw") is byte[] raw)) return;
-            var b = new Bin(raw, co.File, scene);
+            var value = Tree.Get(co.Tree, "_raw");
+            Bin b;
+            if (value is byte[] raw) b = new Bin(raw, co.File, scene);
+            else if (value is ChobBlob blob && blob.Raw) b = new Bin(blob, co.File, scene);
+            else return;
             var t = target.GetType();
+            long heapAt = b.Total >= BigRaw && MemTrace ? GC.GetTotalMemory(MemLive) : 0;
             try
             {
                 ReadFields(b, target, t, 0);
-                if (b.P != raw.Length) Mismatch(t, $"consumed {b.P} of {raw.Length} bytes");
+                if (b.Pos != b.Total) Mismatch(t, $"consumed {b.Pos} of {b.Total} bytes");
                 else Decoded++;
             }
-            catch (Exception e) { Mismatch(t, e.GetType().Name + " at byte " + b.P + " of " + raw.Length + ": " + e.Message); }
+            catch (Exception e) { Mismatch(t, e.GetType().Name + " at byte " + b.Pos + " of " + b.Total + ": " + e.Message); }
+            if (heapAt != 0)
+                Console.WriteLine($"MEM decode {t.Name} {co.File?.Name}:{co.PathId} {b.Total >> 10} KB{(value is ChobBlob ? " from the file" : "")}: heap {heapAt >> 20} -> {GC.GetTotalMemory(MemLive) >> 20} MB{(MemLive ? " live" : "")}");
         }
 
         static string Show(object v)
@@ -72,7 +115,7 @@ namespace Unity360.Engine
             {
                 var f = fields[i];
                 if (depth > 7 && !Serialization.DepthAllows(f.FieldType, depth)) continue;
-                int at = b.P;
+                long at = b.Pos;
                 object v = Read(b, fplans[i], depth, true);
                 Trace?.Invoke(new string(' ', depth * 2) + at + " " + f.DeclaringType.Name + "." + f.Name + " : " + f.FieldType.Name + " = " + Show(v));
                 f.SetValue(obj, v);
@@ -253,7 +296,7 @@ namespace Unity360.Engine
         static int Count(Bin b)
         {
             int n = b.I32();
-            if (n < 0 || n > b.D.Length - b.P + 1 && n > 1 << 20) throw new FormatException("bad element count " + n);
+            if (n < 0 || n > b.Left + 1 && n > 1 << 20) throw new FormatException("bad element count " + n);
             return n;
         }
 

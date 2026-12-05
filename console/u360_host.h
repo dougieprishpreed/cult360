@@ -325,6 +325,11 @@ int u360_plat_memory_decommit(void* p, size_t n);
 int u360_plat_memory_commit(void* p, size_t n);
 unsigned u360_gc_memory(unsigned* reserved_kb, unsigned* fails);
 extern int u360_gc_memory_off;
+/* Set while the collector's new block grows the linear memory (u360_imports.c u360_gc_grow): a platform whose growth
+ * hook can leave the new pages uncommitted does so and sets u360_growth_left. */
+extern int u360_growth_bare, u360_growth_left;
+extern unsigned u360_gc_grown_blocks;
+void u360_gc_owners(unsigned* bare_kb, unsigned* kept_kb, unsigned* committed_kb);
 /* Moves the player's buffered stdout into the log now. One thread drains:
  * each frame unless the host clears u360_frame_drain and drains itself. */
 void u360_drain_output(void);

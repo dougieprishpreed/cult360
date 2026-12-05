@@ -34,9 +34,9 @@ CHOB v1 (little-endian):
     n x (i64 pathID, i32 classID, u32 type-name string, u32 value offset,
          u32 value length, u32 font hole offset, u32 font hole length)
     u32 index offset, u32 n, 'CHIX', u32 1
-  offsets from the file's start; the font hole is the object's first
-  m_FontData of 1 MB or more (its bytes, read when the font is drawn), 0 0
-  for none. Readers of the objects alone stop before the index.
+  offsets from the file's start; the hole is the object's first m_FontData
+  or _raw of 1 MB or more (its bytes, read when the font is drawn or the
+  script's fields are decoded, from the file), 0 0 for none. Readers of the objects alone stop before the index.
 
 Reads the game folder only; never writes into it.
 """
@@ -49,6 +49,8 @@ import time
 import UnityPy
 
 OMIT_KEYS = {"image data", "m_StreamData", "m_AudioData", "m_Resource", "m_PlatformBlob"}
+# Values kept in the file when 1 MB or more (the CHIX hole): a font's data, a script's serialized fields (I2Languages)
+HOLE_KEYS = ("m_FontData", "_raw")
 OMIT_CLASSES = {"CGProgram"}             # replaced by the port's own shaders
 NAME_ONLY_CLASSES = {"Shader"}           # kept as {"m_Name"} so references resolve
 
@@ -116,7 +118,7 @@ class Writer:
                 self.u32(self.sid(k))
                 at = len(self.buf)
                 self.value("_omitted" if k in OMIT_KEYS and x not in (None, "", b"") else x)
-                if k == "m_FontData" and self.hole is None and self.buf[at] == 7:
+                if k in HOLE_KEYS and self.hole is None and self.buf[at] == 7:
                     n = struct.unpack_from("<I", self.buf, at + 1)[0]
                     if n >= 1 << 20:
                         self.hole = (at + 5, n)

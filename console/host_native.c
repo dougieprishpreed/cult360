@@ -243,19 +243,25 @@ static void stack_report(void) {}
 static void io_report(void) {}
 #endif
 
+static void held_peak_check(void);
+static unsigned held_peak_kb, held_peak_step;
 int u360_plat_frame_begin(void) {
     test_carry();
     stack_report();
     io_report();
+    held_peak_check();
     if (frame_ms > 0) {
         while ((clock() - frame_start) * 1000 / CLOCKS_PER_SEC < frame_ms) {
         }
         frame_start = clock();
     }
     if (frame_no > 0 && frame_no % 300 == 0) {
-        unsigned reserved, fails, out = u360_gc_memory(&reserved, &fails);
+        unsigned reserved, fails, out;
         static unsigned least = 0xFFFFFFFFu;
-        unsigned held = u360_memory_kb() - out;
+        unsigned held;
+        held_peak_check();
+        out = u360_gc_memory(&reserved, &fails);
+        held = u360_memory_kb() - out;
         if (held < least) least = held;
         {
             unsigned fc, fi, ff, fd = u360_fold_counts(&fc, &fi, &ff);
@@ -271,9 +277,16 @@ int u360_plat_frame_begin(void) {
             memcpy(last, u360_libm_calls, sizeof(last));
         }
 #endif
-        printf("[host] frame %ld: collector's blocks %u MB, %u MB of linear memory given back: %u of %u MB held (least %u); "
-               "%lu decommits, %lu commits, %u failed\n", frame_no, reserved >> 10, out >> 10, held >> 10, u360_memory_kb() >> 10,
-               least >> 10, gc_decommits, gc_commits, fails);
+        printf("[host] frame %ld: collector's blocks %u MB, %u MB of linear memory given back: %u of %u MB held (least %u, most %u); "
+               "%lu decommits, %lu commits, %u failed; %u blocks grown bare\n", frame_no, reserved >> 10, out >> 10, held >> 10,
+               u360_memory_kb() >> 10, least >> 10, held_peak_kb >> 10, gc_decommits, gc_commits, fails, u360_gc_grown_blocks);
+        {
+            unsigned bare, kept, committed;
+            u360_gc_owners(&bare, &kept, &committed);
+            printf("[host] frame %ld: linear memory %u MB = collector's blocks grown %u MB (%u MB kept for reuse; %u MB of its "
+                   "blocks committed) + module data and malloc %u MB (all held)\n", frame_no, u360_memory_kb() >> 10, bare >> 10,
+                   kept >> 10, committed >> 10, (u360_memory_kb() - bare) >> 10);
+        }
     }
     if (frame_no > 0 && frame_no % 600 == 0) {
         double secs = (double)(clock() - started) / CLOCKS_PER_SEC;
@@ -431,6 +444,21 @@ void u360_plat_texture_prefetch(int id, int wanted) {
 /* A level's page kept as stored bytes on the console (its fill under the hourglass): traced ("G frame id"). */
 /* The collector's pages: decommitted and committed in the linear memory's reservation (VirtualAlloc'd by
  * srt_plat_win32.c), so a touch of a page given back faults here as it would freeze the console. */
+/* The most linear memory held so far (grown, less the collector's pages given back): the console's physical cost.
+ * U360_MEM_STEPS=1 prints each new peak in 4 MB steps, in order with the player's own output (which phase it was). */
+static int mem_steps = -1;
+static void held_peak_check(void) {
+    unsigned out = u360_gc_memory(NULL, NULL), total = u360_memory_kb(), held = total - out;
+    if (held <= held_peak_kb) return;
+    held_peak_kb = held;
+    if (mem_steps < 0) mem_steps = getenv("U360_MEM_STEPS") != NULL && atoi(getenv("U360_MEM_STEPS")) != 0;
+    if (mem_steps && held >> 12 > held_peak_step) {
+        held_peak_step = held >> 12;
+        u360_drain_output();   /* the player's own lines so far first: which phase it was */
+        printf("[mem] frame %ld: held %u MB (new peak), linear memory %u MB, %u MB given back\n", frame_no, held >> 10,
+               total >> 10, out >> 10);
+    }
+}
 #ifdef _WIN32
 __declspec(dllimport) void* __stdcall VirtualAlloc(void* p, size_t n, unsigned long type, unsigned long protect);
 __declspec(dllimport) int __stdcall VirtualFree(void* p, size_t n, unsigned long type);
@@ -439,8 +467,11 @@ int u360_plat_memory_decommit(void* p, size_t n) {
     return VirtualFree(p, n, 0x4000 /* MEM_DECOMMIT */) ? 0 : -1;
 }
 int u360_plat_memory_commit(void* p, size_t n) {
+    int r;
     ++gc_commits;
-    return VirtualAlloc(p, n, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */) != NULL ? 0 : -1;
+    r = VirtualAlloc(p, n, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */) != NULL ? 0 : -1;
+    held_peak_check();
+    return r;
 }
 #else
 int u360_plat_memory_decommit(void* p, size_t n) { (void)p; (void)n; return -1; }

@@ -827,6 +827,11 @@ namespace Unity360.Engine
                 return all;
             }
             /// <summary>Steps over one value, noting where a large m_FontData lies in o.</summary>
+            /// <summary>A value kept in the file when it is 1 MB or more (a hole in the object's parse, read when used):
+            /// a font's m_FontData, and a script's serialized fields (I2Languages: 12 MB, read twice into arrays of
+            /// its size at the console's boot; FieldDecoder streams it from the file).</summary>
+            internal static bool IsHoleKey(string key) => key == "m_FontData" || key == "_raw";
+
             public void SkipValue(string[] strings, ChobObject o, bool fontKey)
             {
                 byte tag = Byte();
@@ -845,7 +850,7 @@ namespace Unity360.Engine
                             return;
                         }
                     case 8: { uint k = U32(); for (uint j = 0; j < k; j++) SkipValue(strings, o, false); return; }
-                    case 9: { uint k = U32(); for (uint j = 0; j < k; j++) SkipValue(strings, o, strings[U32()] == "m_FontData"); return; }
+                    case 9: { uint k = U32(); for (uint j = 0; j < k; j++) SkipValue(strings, o, IsHoleKey(strings[U32()])); return; }
                     case 10: Skip(12); return;
                 }
                 throw new InvalidDataException("bad CHOB value tag " + tag + " at " + (Pos - 1));
@@ -973,8 +978,9 @@ namespace Unity360.Engine
                         {
                             int n = (int)U32();
                             if (p == HoleAt && n == HoleLen) return new ChobBlob { Path = BlobPath, Offset = HoleFile, Count = n, Raw = true };
-                            // A font's data stays in the file until the font is drawn (other
-                            // byte values, TextAssets and script fields, are read as bytes).
+                            // A font's data stays in the file until the font is drawn, and a script's serialized
+                            // fields of 1 MB or more until FieldDecoder streams them (Scan.IsHoleKey); other byte
+                            // values (TextAssets, smaller script fields) are read as bytes.
                             if (n >= 1 << 20 && BlobPath != null && lazyKey)
                             {
                                 var blob = new ChobBlob { Path = BlobPath, Offset = FileAt(p), Count = n, Raw = true };
@@ -1061,7 +1067,7 @@ namespace Unity360.Engine
                                 uint ki = U32();
                                 keyIdx[at + i] = ki;
                                 h = (h ^ ki) * 1099511628211UL;
-                                lazyKey = Strings[ki] == "m_FontData";
+                                lazyKey = Scan.IsHoleKey(Strings[ki]);
                                 vals[i] = Value();
                                 lazyKey = false;
                             }

@@ -106,6 +106,8 @@ namespace Cult360.Fixes
         public static void I2SaveLanguages(I2.Loc.LanguageSourceData self, bool unloadAll, I2.Loc.PersistentStorage.eFileType fileLocation)
         {
             if (!I2.Loc.PersistentStorage.CanAccessFiles()) return;
+            if (Environment.GetEnvironmentVariable("U360_MEM_TRACE") is string mt && mt != "0")
+                Console.WriteLine($"MEM I2 SaveLanguages: heap {GC.GetTotalMemory(mt == "2") >> 20} MB{(mt == "2" ? " live" : "")}");
             self._AllowUnloadingLanguages = I2.Loc.LanguageSourceData.eAllowUnloadLanguages.OnlyInDevice;
             var temporal = I2.Loc.PersistentStorage.eFileType.Temporal;
             string stampName = "LangSource_" + I2SourceKey(self) + ".stamp";
@@ -130,6 +132,13 @@ namespace Cult360.Fixes
             if (!unloadAll) return;
             for (int j = 0; j < self.mLanguages.Count; j++)
                 if (I2OnDisk.Contains(self.mLanguages[j].Name) && !self.IsCurrentLanguage(j)) self.UnloadLanguage(j);
+            // The columns just let go (most of the translations' strings) and the boot's garbage before them: one full
+            // compacting collection now, so the collector's pages go back to the console before the first scene is
+            // built on top of them. The console's boot ran out of memory in this phase (held 68 -> 172 MB on the PC).
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (Environment.GetEnvironmentVariable("U360_MEM_TRACE") is string mt2 && mt2 != "0")
+                Console.WriteLine($"MEM I2 languages let go: heap {GC.GetTotalMemory(false) >> 20} MB");
         }
 
         /// <summary>I2's cache file of one language (its name was "LangSource_" + the source's player-pref name, here 51

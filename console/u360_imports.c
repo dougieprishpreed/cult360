@@ -2037,6 +2037,27 @@ unsigned u360_gc_memory(unsigned* reserved_kb, unsigned* fails) {
     return gc_out_pages * (GC_PAGE / 1024u);
 }
 
+/* The linear memory by owner (KB): grown bare for the collector's blocks (u360_gc_grow, alignment gaps included),
+ * the collector's blocks kept for its next reserve, and the pages the collector holds committed (its blocks' pages
+ * not given back). The rest of the linear memory is the module's data and malloc's. */
+static unsigned gc_bare_kb;
+static unsigned gc_committed_kb(void) {
+    unsigned i, k, a, b, held = 0;
+    for (i = 0; i < GC_BLOCKS; i++) {
+        if (gc_block[i].p == 0 || gc_block[i].kept) continue;
+        a = gc_block[i].p / GC_PAGE;
+        b = (gc_block[i].p + gc_block[i].n) / GC_PAGE;
+        for (k = a; k < b; k++)
+            if (gc_out == NULL || k >= gc_out_cap || !gc_out[k]) held++;
+    }
+    return held * (GC_PAGE / 1024u);
+}
+void u360_gc_owners(unsigned* bare_kb, unsigned* kept_kb, unsigned* committed_kb) {
+    if (bare_kb != NULL) *bare_kb = gc_bare_kb;
+    if (kept_kb != NULL) *kept_kb = gc_kept_kb;
+    if (committed_kb != NULL) *committed_kb = gc_committed_kb();
+}
+
 static int gc_map(U32 end) {
     unsigned need = (unsigned)(((U64)end + GC_PAGE - 1) / GC_PAGE);
     if (need > gc_out_cap) {
@@ -2154,6 +2175,58 @@ U32 u360_gc_release(wasmModuleInstance* inst, U32 p, U32 n) {
             return 0;
         }
     return 0;
+}
+
+/* The collector's new blocks, grown here at the linear memory's end instead of malloc'd (u360_gc_grow, before the
+ * collector's own reserve). A malloc'd block grew the linear memory by its whole size, and the platform committed all
+ * of the growth before the block's pages were given back (gc_give): on the console a 16-49 MB moment of physical
+ * memory at each new block, with the player near its last free megabytes at boot and in scene loads. Grown here, the
+ * platform's growth hook leaves the new pages uncommitted (u360_growth_bare set; it answers u360_growth_left = 1) and
+ * they start out given back; the collector commits what it uses (gc_take), as for any block. A platform that commits
+ * the growth anyway (the PC) has them given back at once: the same pages held after. malloc (dlmalloc) sees the
+ * linear memory grown past its last segment and starts its next growth there. The alignment's gap before the block
+ * stays given back, address space only. */
+int u360_growth_bare, u360_growth_left;
+unsigned u360_gc_grown_blocks;
+
+U32 u360_gc_grow(wasmModuleInstance* inst, U32 n, U32 align) {
+    wasmMemory* m = m6_playerExport6_memory(&instance);
+    U64 old, start, end;
+    U32 got, a, b, k;
+    unsigned i;
+    (void)inst;
+    if (u360_gc_memory_off || m == NULL || n == 0 || n % GC_PAGE != 0) return 0;
+    for (i = 0; i < GC_BLOCKS && gc_block[i].p != 0; i++) {}
+    if (i == GC_BLOCKS) return 0;   /* not tracked: malloc'd as before */
+    if (align < GC_PAGE) align = GC_PAGE;
+    old = (U64)m->pages * GC_PAGE;
+    start = (old + align - 1) / align * align;
+    end = start + n;
+    if (end > 0xFFFF0000u || !gc_map((U32)end)) return 0;
+    u360_growth_bare = 1;
+    u360_growth_left = 0;
+    got = wasmMemoryGrow(m, (U32)((end - old) / GC_PAGE));
+    u360_growth_bare = 0;
+    if (got == (U32)-1) return 0;   /* no room: malloc tries (and fails as it did) */
+    if ((U64)got * GC_PAGE != old) abort();   /* the guest is single-threaded: nothing grew it meanwhile */
+    gc_bare_kb += (unsigned)((end - old) / 1024u);
+    if (u360_growth_left) {
+        a = (U32)(old / GC_PAGE);
+        b = (U32)(end / GC_PAGE);
+        for (k = a; k < b; k++)
+            if (!gc_out[k]) {
+                gc_out[k] = 1;
+                gc_out_pages++;
+            }
+    } else {
+        gc_give((U32)old, (U32)(end - old));
+    }
+    gc_block[i].p = (U32)start;
+    gc_block[i].n = n;
+    gc_block[i].kept = 0;
+    gc_reserved_kb += n / 1024u;
+    u360_gc_grown_blocks++;
+    return (U32)start;
 }
 
 /* A kept block of n bytes for the collector's reserve (aligned as it asks), or 0. */

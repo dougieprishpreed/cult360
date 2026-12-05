@@ -346,6 +346,29 @@ const unsigned MEMORY_FLOOR_MB = 24;
 // drawn lately go only under this, so the 12 MB between the two floors takes the collector's ups and downs in play
 // without a texture let go for them or read into what it gave back for a moment.
 const unsigned PLAYER_FLOOR_MB = 12;
+// Free memory the player never takes (its linear memory's growth, the collector's pages): the kernel's own. The
+// first console runs of cult360 froze hard at boot (even the log's heartbeat stopped) with the player taking the
+// last of it; refused here, the growth fails as an out of memory the log reports, with this much left to write it.
+const unsigned KERNEL_RESERVE_MB = 8;
+static bool g_reserve_logged = false;
+// The player's memory asked for past KERNEL_RESERVE_MB: logged and written to the drive at once (the first time and
+// every refusal after it counts), and refused.
+static bool reserve_refuses(size_t bytes, const char* what) {
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    unsigned need_mb = (unsigned)((bytes + (1u << 20) - 1) >> 20) + KERNEL_RESERVE_MB;
+    if (free_mb >= need_mb) return false;
+    static unsigned refused;
+    ++refused;
+    if (!g_reserve_logged || refused % 64 == 0) {
+        g_reserve_logged = true;
+        logf("memory: OUT OF MEMORY: %s of %u KB refused with %u MB free (the console keeps %u MB); player %u MB, "
+             "textures %u MB, frame %u (%s); %u refused so far", what, (unsigned)(bytes >> 10), free_mb, KERNEL_RESERVE_MB,
+             u360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20), g_frames_seen, (const char*)g_stage, refused);
+        flush_log(true);
+    }
+    return true;
+}
 // Read-ahead makes room from textures not drawn for this many frames (behind the camera, a phase gone by),
 // never from what the screen showed lately; a sprite page is 4 MB at most (tools/cluster_console.py).
 const unsigned AHEAD_AGE = 180;
@@ -4646,6 +4669,10 @@ static bool gpu_lock_within(unsigned ms) {
     return true;
 }
 extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsigned long long to) {
+    if (u360_growth_bare) {   // a block of the collector's (u360_gc_grow): its pages are committed as it uses them
+        u360_growth_left = 1;
+        return 0;
+    }
     if (g_renderer && to > from) {
         unsigned free_mb, total_mb;
         memory_mb(&free_mb, &total_mb);
@@ -4666,6 +4693,7 @@ extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsig
                  (unsigned)(freed >> 10));
         }
     }
+    if (to > from && reserve_refuses((size_t)(to - from), "the player's growth")) return -1;
     int r = __real_srt_plat_commit(base, from, to);
     if (r != 0 && g_renderer) {
         size_t freed = 0;
@@ -4709,6 +4737,7 @@ extern "C" int u360_plat_memory_commit(void* p, size_t n) {
         pthread_mutex_unlock(&g_gpu_lock);
         ++g_gc_made_room;
     }
+    if (reserve_refuses(n, "the collector's pages")) return -1;
     for (int tries = 0;; ++tries) {
         void* q = p;
         uint32_t size = (uint32_t)n;
@@ -4914,6 +4943,15 @@ int main() {
     }
     pthread_t th;
     if (pthread_create(&th, NULL, log_writer, NULL) == 0) g_log_thread = true;
+    // Each start-up step's memory (free memory before and after): between the player module and the first frame the
+    // first runs lost ~105 MB, which the player's budget is short of.
+    unsigned step_free = f;
+    auto step_log = [&](const char* what) {
+        unsigned now_free, tot;
+        memory_mb(&now_free, &tot);
+        logf("memory: %s took %d MB (%u MB free)", what, (int)step_free - (int)now_free, now_free);
+        step_free = now_free;
+    };
     static Renderer renderer;
     g_renderer = &renderer;
     u360_gpu_meshes = g_cpu3d ? 0 : 1;
@@ -4922,11 +4960,14 @@ int main() {
         flush_log();
         return 1;
     }
+    step_log("the renderer's set-up");
     renderer.start_loader();
+    step_log("the texture loader");
     {
         pthread_t rth;
         pthread_create(&rth, NULL, replay_thread, NULL);
     }
+    step_log("the replay thread");
     if (xsdk_audio_open(0) == 0) {
         g_audio_open = true;
         pthread_t ath;
@@ -4939,6 +4980,7 @@ int main() {
     } else {
         logf("no audio output");
     }
+    step_log("the audio output");
     g_stage = "game";
     u360_frame_drain = 0;   // the log thread drains the player's output instead
     g_player_started = true;
