@@ -642,8 +642,10 @@ namespace Unity360.Engine
             bool more;
             long t0 = PlayerLoop.CountAllocs ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             long a0 = t0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0;
+            long tb = Behaviours.TraceBoot ? Behaviours.BootTraceStart(c.Routine, "MoveNext", c.Owner?.Name) : 0;
             try { more = c.Routine.MoveNext(); }
             catch (Exception e) { Exceptions.Report(e, c.Owner, "coroutine " + c.Routine.GetType().Name); more = false; }
+            if (tb != 0) Behaviours.BootTraceEnd(tb, c.Routine, "MoveNext");
             if (t0 != 0)
             {
                 c.ProfTicks += PlayerLoop.SlowCall(t0, c.Routine.GetType(), null, "MoveNext") * PlayerLoop.AllocSampling;

@@ -4932,6 +4932,29 @@ static void* watchdog(void*) {
     }
 }
 
+// U360_STORE_CHECK (console/w2c2/w2c2_base.h): a guest store outside the linear memory, caught before it writes. Titles
+// run in supervisor mode (the CPU probe's MSR 9030) and the generated code adds the guest address to the memory's base
+// unchecked: such a store wrote into whatever lay there, the kernel's memory included, and froze the whole console
+// with nothing logged (the fifth run: watch.txt and the log stopped together). Logged with the generated code's
+// address (default.map names the function), then the game thread waits for the power button.
+extern "C" void u360_plat_wild_store(unsigned address, unsigned count, unsigned memory, void* caller) {
+    g_stage = "stopped: a store outside the wasm memory";
+    logf("WILD STORE: the guest stored %u bytes at 0x%08x, outside its %u KB linear memory, from 0x%08x (default.map "
+         "names it); the game thread stops here, before the store", count, address, memory >> 10,
+         (unsigned)(uintptr_t)caller);
+    flush_log(true);
+    if (g_watch_file) {
+        char line[200];
+        int n = snprintf(line, sizeof(line), "WILD STORE at 0x%08x (%u bytes) from 0x%08x\r\n", address, count,
+                         (unsigned)(uintptr_t)caller);
+        if (n > 0) watch_write(line, (unsigned)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
+    }
+    for (;;) {
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);
+    }
+}
+
 int main() {
     FILE* fresh = fopen(U360_LOG_PATH, "wb");
     if (fresh) fclose(fresh);

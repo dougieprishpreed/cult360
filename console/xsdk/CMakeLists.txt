@@ -46,7 +46,8 @@ add_library(u360_player STATIC ${PLAYER_SOURCES}
 target_include_directories(u360_player PRIVATE "${CONSOLE}/w2c2"
     "${U360_RUNTIME}/runtime/include" "${U360_RUNTIME}/runtime/src" "${U360_RUNTIME}/third_party/w2c2/w2c2"
     "${U360_PLAYER_C}" "${CONSOLE}")
-target_compile_definitions(u360_player PRIVATE W2C2_HOST_MEMORY)
+# U360_STORE_CHECK: every guest store's address checked against the linear memory's size (console/w2c2/w2c2_base.h)
+target_compile_definitions(u360_player PRIVATE W2C2_HOST_MEMORY U360_STORE_CHECK)
 # No unwind tables for the C: nothing unwinds through it (the runtime traps with longjmp; an uncaught
 # exception ends the title either way), and they were 10 MB of the image the console keeps in memory.
 target_compile_options(u360_player PRIVATE ${COMMON_FLAGS} -std=gnu99 -w -fno-asynchronous-unwind-tables -fno-unwind-tables)

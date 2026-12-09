@@ -240,12 +240,33 @@ namespace Unity360.Engine
 
         public static bool ActiveAndEnabled(NBehaviour b) => b.Enabled && !b.Destroyed && b.GameObject.ActiveInHierarchy;
 
+        /// <summary>
+        /// U360_BOOT_TRACE=1: until the first frame ends, each message is named before it is sent and timed after (1 ms
+        /// or more): a console freeze in the first scene's set-up is placed by the last name logged.
+        /// </summary>
+        public static readonly bool TraceBoot = Environment.GetEnvironmentVariable("U360_BOOT_TRACE") is string bt && bt != "0";
+
+        internal static long BootTraceStart(object target, string what, string objectName)
+        {
+            if (!TraceBoot || Clock.FrameCount > 0) return 0;
+            Log.Line("SEND " + (target is Type ty ? ty.FullName : target?.GetType().FullName) + "." + what + " ('" + objectName + "')");
+            return System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        internal static void BootTraceEnd(long start, object target, string what)
+        {
+            if (start == 0) return;
+            long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+            if (ms >= 1) Log.Line("SEND " + (target is Type ty ? ty.FullName : target?.GetType().FullName) + "." + what + " done: " + ms + " ms");
+        }
+
         /// <summary>Calls a message; an exception is logged and the frame goes on, as in Unity.</summary>
         public static object Send(NBehaviour b, MethodInfo m, object arg = null)
         {
             if (m == null) return null;
             long t0 = PlayerLoop.CountAllocs ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             long a0 = t0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0;
+            long tb = TraceBoot ? BootTraceStart(b.Managed, m.Name, b.Name) : 0;
             try
             {
                 var bound = Bound(b, m);
@@ -271,6 +292,7 @@ namespace Unity360.Engine
             catch (Exception e) { Exceptions.Report(e, b, m.Name); }
             finally
             {
+                if (tb != 0) BootTraceEnd(tb, b.Managed, m.Name);
                 if (t0 != 0)
                 {
                     b.ProfTicks += PlayerLoop.SlowCall(t0, b.Managed, m) * PlayerLoop.AllocSampling;

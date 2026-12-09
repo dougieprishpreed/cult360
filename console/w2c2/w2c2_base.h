@@ -1188,6 +1188,25 @@ wasmAtomicCheckAccess(
 #define wasmAtomicCheckAccess(memory, address, size) ((void)0)
 #endif
 
+/* cult360 (U360_STORE_CHECK): every store's address against the linear memory's size. The console runs titles in
+ * supervisor mode and adds the guest address to the memory's base unchecked, so a store outside the memory wrote into
+ * whatever lies there (the kernel's memory included: a whole-console freeze, nothing logged) where the PC faults. The
+ * size is cached (u360_store_limit, never below 8); a store past it calls u360_store_out_of_range, which re-reads the
+ * size (the memory grew) and, if the store is still outside, has the platform log it with its caller and stop the
+ * thread before it writes. */
+#ifdef U360_STORE_CHECK
+extern U32 u360_store_limit;
+void u360_store_out_of_range(U32 address, U32 count);
+#define U360_STORE_RANGE(address, count) \
+    do { if (__builtin_expect((U32)(address) > u360_store_limit - (U32)(count), 0)) u360_store_out_of_range((U32)(address), (U32)(count)); } while (0)
+#define U360_STORE_RANGE_N(address, count) \
+    do { if (__builtin_expect((U32)(count) > u360_store_limit || (U32)(address) > u360_store_limit - (U32)(count), 0)) \
+             u360_store_out_of_range((U32)(address), (U32)(count)); } while (0)
+#else
+#define U360_STORE_RANGE(address, count) ((void)0)
+#define U360_STORE_RANGE_N(address, count) ((void)0)
+#endif
+
 static
 W2C2_INLINE
 void
@@ -1203,6 +1222,7 @@ wasmMemoryCopy(
     if (count == 0) {
         return;
     }
+    U360_STORE_RANGE_N(destinationAddress, count);
     memmove(
         destinationMemory->data + destinationAddress,
         sourceMemory->data + sourceAddress,
@@ -1223,6 +1243,7 @@ wasmMemoryFill(
     if (count == 0) {
         return;
     }
+    U360_STORE_RANGE_N(destinationAddress, count);
     memset(
         memory->data + destinationAddress,
         (int) value,
@@ -1409,6 +1430,7 @@ static W2C2_INLINE void writeSwapU64(void* address, WasmMemoryAddress offset, U6
 #define DEFINE_STORE(name, t1, t2)                                          \
     static W2C2_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
         t1 wrapped = (t1)value;                                             \
+        U360_STORE_RANGE(addr, sizeof(t1));                                 \
         memcpy(&data[addr], &wrapped, sizeof(t1));                          \
     }                                                                       \
     static W2C2_INLINE void name(wasmMemory* mem, WasmMemoryAddress addr, t2 value) { \
@@ -1434,6 +1456,7 @@ static W2C2_INLINE void writeSwapU64(void* address, WasmMemoryAddress offset, U6
     static W2C2_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
         t1 wrapped = (t1)value;                                             \
         U##n v;                                                             \
+        U360_STORE_RANGE(addr, sizeof(t1));                                 \
         memcpy(&v, &wrapped, sizeof(U##n));                                 \
         writeSwapU##n(data, addr, v);                                       \
     }                                                                       \

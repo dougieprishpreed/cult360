@@ -1745,6 +1745,24 @@ void i4_u3605_audio(wasmModuleInstance* inst, U32 samples, U32 frames) {
     u360_plat_audio(srt_mem_ptr(samples), (int)frames);
 }
 
+#ifdef U360_STORE_CHECK
+/* The linear memory's size as the store check last saw it (console/w2c2/w2c2_base.h); never below 8, so the check's
+ * "limit - count" cannot wrap. The guest runs on one thread. */
+U32 u360_store_limit = 8;
+
+/* A store past the cached size: the memory may have grown since (re-read it); if the store is still outside, the
+ * platform reports it with the generated function that made it and stops. Not inlined, so the return address is in
+ * that function. */
+__attribute__((noinline, cold)) void u360_store_out_of_range(U32 address, U32 count) {
+    void* caller = __builtin_return_address(0);
+    srt_stats st;
+    srt_get_stats(&st);
+    if (st.memory_bytes >= 8) u360_store_limit = st.memory_bytes > 0xFFFFFFFFu ? 0xFFFFFFFFu : (U32)st.memory_bytes;
+    if (count <= u360_store_limit && address <= u360_store_limit - count) return;
+    u360_plat_wild_store(address, count, u360_store_limit, caller);
+}
+#endif
+
 /* Called on the guest's thread before the player starts (host_native: U360_STACK_REPORT paints the stack here, so
  * the boot's depth is measured too). */
 void (*u360_guest_start_hook)(void) = NULL;

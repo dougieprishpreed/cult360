@@ -635,6 +635,23 @@ static void wav_header(FILE* f, unsigned long frames) {
     fwrite(h, 1, 44, f);
 }
 
+/* U360_STORE_CHECK: a guest store outside the linear memory (the console would have written into whatever lies past
+ * it). Where it came from, as an offset into this executable (the link map names it); then out. */
+#ifdef _WIN32
+__declspec(dllimport) void* __stdcall GetModuleHandleA(const char* name);
+#endif
+void u360_plat_wild_store(unsigned address, unsigned count, unsigned memory, void* caller) {
+#ifdef _WIN32
+    unsigned long long at = (unsigned long long)((char*)caller - (char*)GetModuleHandleA(NULL));
+#else
+    unsigned long long at = (unsigned long long)(uintptr_t)caller;
+#endif
+    printf("WILD STORE: the guest stored %u bytes at 0x%08x, outside its %u KB linear memory, from host_native+0x%llx\n",
+           count, address, memory >> 10, at);
+    fflush(stdout);
+    exit(86);
+}
+
 int main(int argc, char** argv) {
     static const char* defaults[] = { "cuphead360", "run", "--console", "1", "--data", "/work/GameData", "--save",
                                       "/work/managed/save_native" };
