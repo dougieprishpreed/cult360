@@ -22,6 +22,11 @@ namespace Cult360.Fixes
     /// read from there when it is first used; only bytes of unknown origin are kept (shared by identical skeletons). The
     /// string table is shared by identical skeletons (the follower's two copies).
     ///
+    /// A skeleton of 1 MB or more is not read into an array at all (the console's ninth run: SkeletonDataAsset asked for
+    /// Follower.skel's 20 MB with 14 MB free, twenty times, and the first gameplay scene ended in an OutOfMemoryException):
+    /// its bytes stay in the data file (the CHIX hole, tools/console_trims.py), and GetSkeletonData's two steps that take
+    /// them (TextAsset.bytes, ReadSkeletonData(byte[])) hand this reader a FileBytes window over the file instead.
+    ///
     /// U360_SPINE_VERIFY=1 (the PC's JIT player): every skeleton is also read by the game's original reader, all its
     /// parts are read here, and the two are compared field by field ("SPINE verify" lines).
     /// </summary>
@@ -105,13 +110,141 @@ namespace Cult360.Fixes
             return input;
         }
 
+        /// <summary>
+        /// A TextAsset's bytes left in their file, read forward through a window: the reader's SkeletonInput reads them as
+        /// a stream (ReadByte, Read, Position), the Scan steps over the same bytes by index (At), both through the one
+        /// window. The skeleton keeps only the file and offset (Source.Path, Source.Offset).
+        /// </summary>
+        sealed class FileBytes : Stream
+        {
+            public const int WindowBytes = 128 << 10;
+            public readonly string Path;
+            public readonly long Offset;
+            public readonly int Count;
+            readonly byte[] win = new byte[WindowBytes];
+            int winAt, winLen, pos;
+
+            public FileBytes(string path, long offset, int count) { Path = path; Offset = offset; Count = count; }
+
+            void Fill(int at)
+            {
+                winAt = at;
+                winLen = Math.Min(win.Length, Count - at);
+                if (winLen > 0) Unity360.Engine.Blobs.ReadAt(Path, Offset + at, win, 0, winLen);
+                else winLen = 0;
+            }
+
+            /// <summary>The byte at i of the value (the window moved there when it lies outside).</summary>
+            public byte At(int i)
+            {
+                if ((uint)(i - winAt) >= (uint)winLen)
+                {
+                    if ((uint)i >= (uint)Count) throw new EndOfStreamException();
+                    Fill(i);
+                }
+                return win[i - winAt];
+            }
+
+            public byte[] ReadAll()
+            {
+                var all = new byte[Count];
+                Unity360.Engine.Blobs.ReadAt(Path, Offset, all, 0, Count);
+                return all;
+            }
+
+            public override int ReadByte()
+            {
+                if (pos >= Count) return -1;
+                if ((uint)(pos - winAt) >= (uint)winLen) Fill(pos);
+                return win[pos++ - winAt];
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int done = 0;
+                while (count > 0 && pos < Count)
+                {
+                    if ((uint)(pos - winAt) >= (uint)winLen) Fill(pos);
+                    int n = Math.Min(count, winAt + winLen - pos);
+                    Buffer.BlockCopy(win, pos - winAt, buffer, offset, n);
+                    pos += n; offset += n; count -= n; done += n;
+                }
+                return done;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => Count;
+            public override long Position { get => pos; set => pos = checked((int)value); }
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                Position = origin == SeekOrigin.Begin ? offset : origin == SeekOrigin.Current ? pos + offset : Count + offset;
+                return pos;
+            }
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
+        // GetSkeletonData's TextAsset.bytes for a skeleton left in its file: a token (an empty array of its own) that the
+        // next step, ReadSkeletonData(byte[]), finds here
+        static readonly ConditionalWeakTable<byte[], FileBytes> inFile = new ConditionalWeakTable<byte[], FileBytes>();
+
+        /// <summary>SkeletonDataAsset.GetSkeletonData's skeletonJSON.bytes: a skeleton left in its file (1 MB or more)
+        /// is not read here; the TextAsset's own bytes otherwise.</summary>
+        [IlEdit("Spine.Unity.SkeletonDataAsset", "GetSkeletonData", "callvirt *TextAsset::get_bytes")]
+        public static byte[] SkeletonAssetBytes(UnityEngine.TextAsset text)
+        {
+            if (Unity360.Engine.Blobs.LocateText(text, out string path, out long offset, out int count))
+            {
+                var token = new byte[0];
+                inFile.AddOrUpdate(token, new FileBytes(path, offset, count));
+                return token;
+            }
+            return text.bytes;
+        }
+
+        /// <summary>SkeletonDataAsset.ReadSkeletonData(byte[], AttachmentLoader, float), as the game's (a SkeletonBinary
+        /// with the loader and scale reads a stream of the bytes), or from the file for SkeletonAssetBytes' token.</summary>
+        [IlEdit("Spine.Unity.SkeletonDataAsset", "GetSkeletonData", "call *SkeletonDataAsset::ReadSkeletonData(System.Byte[]")]
+        public static SkeletonData ReadSkeletonAsset(byte[] bytes, AttachmentLoader attachmentLoader, float scale)
+        {
+            var binary = new SkeletonBinary(attachmentLoader) { Scale = scale };
+            if (bytes != null && inFile.TryGetValue(bytes, out var file))
+            {
+                inFile.Remove(bytes);
+                return ReadSkeletonData(binary, file);
+            }
+            using (var ms = new MemoryStream(bytes))
+                return binary.ReadSkeletonData(ms);
+        }
+
         [Replaces("Spine.SkeletonBinary", "ReadSkeletonData", KeepOriginal = true)]
         public static SkeletonData ReadSkeletonData(SkeletonBinary self, Stream file)
         {
             if (file == null) throw new ArgumentNullException("file");
-            byte[] bytes = BytesOf(file);
-            bool located = Unity360.Engine.Blobs.Locate(bytes, out string blobPath, out long blobOffset);
-            var stream = new MemoryStream(bytes, false);
+            byte[] bytes = null;
+            bool located;
+            string blobPath;
+            long blobOffset;
+            Stream stream;
+            var fileBytes = file as FileBytes;
+            if (fileBytes != null)
+            {
+                located = true;
+                blobPath = fileBytes.Path;
+                blobOffset = fileBytes.Offset;
+                fileBytes.Position = 0;
+                stream = fileBytes;
+            }
+            else
+            {
+                bytes = BytesOf(file);
+                located = Unity360.Engine.Blobs.Locate(bytes, out blobPath, out blobOffset);
+                stream = new MemoryStream(bytes, false);
+            }
+            int total = bytes != null ? bytes.Length : fileBytes.Count;
             var skeletonInput = new SkeletonBinary.SkeletonInput(stream);
             float scale = self.Scale;
             SkeletonData skeletonData = new SkeletonData();
@@ -140,7 +273,7 @@ namespace Cult360.Fixes
             for (int i = 0; i < num; i++) array[i] = skeletonInput.ReadString();
             if (skeletonData.hash != null)
             {
-                var key = (skeletonData.hash, bytes.Length);
+                var key = (skeletonData.hash, total);
                 if (sharedStrings.TryGetValue(key, out var ws) && ws.TryGetTarget(out var have) && have.Count == num)
                 {
                     skeletonInput.strings = have;
@@ -267,7 +400,7 @@ namespace Cult360.Fixes
             }
             int first = skeletonData.skins.Count;
             array = skeletonData.skins.Resize(num = first + skeletonInput.ReadInt(optimizePositive: true)).Items;
-            var scan = new Scan(bytes, nonessential);
+            var scan = fileBytes != null ? new Scan(fileBytes, nonessential) : new Scan(bytes, nonessential);
             for (int s = first; s < num; s++)
             {
                 var named = new Skin(skeletonInput.ReadStringRef());
@@ -326,7 +459,7 @@ namespace Cult360.Fixes
                 AnimationsDeferred++;
                 array[a] = anim;
             }
-            if (verify) Verify(self, bytes, skeletonData);
+            if (verify) Verify(self, bytes ?? fileBytes.ReadAll(), skeletonData);
             return skeletonData;
         }
 
@@ -402,27 +535,31 @@ namespace Cult360.Fixes
         /// <summary>Steps over a skin's attachments and an animation's timelines as the game's reader reads them.</summary>
         sealed class Scan
         {
-            readonly byte[] b;
+            readonly byte[] b;          // the bytes in memory, or null: read through f's window
+            readonly FileBytes f;
             readonly bool nonessential;
             public int Pos;
 
             public Scan(byte[] bytes, bool nonessential) { b = bytes; this.nonessential = nonessential; }
+            public Scan(FileBytes file, bool nonessential) { f = file; this.nonessential = nonessential; }
 
-            int Byte() => b[Pos++];
+            int At(int i) => b != null ? b[i] : f.At(i);
+
+            int Byte() => At(Pos++);
 
             int VarInt()
             {
-                int v = b[Pos++], r = v & 0x7F;
+                int v = At(Pos++), r = v & 0x7F;
                 if ((v & 0x80) != 0)
                 {
-                    v = b[Pos++]; r |= (v & 0x7F) << 7;
+                    v = At(Pos++); r |= (v & 0x7F) << 7;
                     if ((v & 0x80) != 0)
                     {
-                        v = b[Pos++]; r |= (v & 0x7F) << 14;
+                        v = At(Pos++); r |= (v & 0x7F) << 14;
                         if ((v & 0x80) != 0)
                         {
-                            v = b[Pos++]; r |= (v & 0x7F) << 21;
-                            if ((v & 0x80) != 0) r |= (b[Pos++] & 0x7F) << 28;
+                            v = At(Pos++); r |= (v & 0x7F) << 21;
+                            if ((v & 0x80) != 0) r |= (At(Pos++) & 0x7F) << 28;
                         }
                     }
                 }
@@ -431,7 +568,7 @@ namespace Cult360.Fixes
 
             float Float()
             {
-                int i = b[Pos] << 24 | b[Pos + 1] << 16 | b[Pos + 2] << 8 | b[Pos + 3];
+                int i = At(Pos) << 24 | At(Pos + 1) << 16 | At(Pos + 2) << 8 | At(Pos + 3);
                 Pos += 4;
                 return BitConverter.Int32BitsToSingle(i);
             }

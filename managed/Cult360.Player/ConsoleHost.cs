@@ -59,6 +59,8 @@ namespace Cult360.Player
         static extern void TextureGuess(int id, float u0, float v0, float u1, float v1);
         [DllImport("u360", EntryPoint = "textures_pending"), WasmImportLinkage]
         static extern int TexturesPending();
+        [DllImport("u360", EntryPoint = "free_mb"), WasmImportLinkage]
+        static extern int FreeMb();
         [DllImport("u360", EntryPoint = "textures_scene"), WasmImportLinkage]
         static extern void TexturesScene(int begin);
         [DllImport("u360", EntryPoint = "textures_waited"), WasmImportLinkage]
@@ -507,6 +509,8 @@ namespace Cult360.Player
             Audio.PreloadFresh(restNow: true);
             // A load's last step waits under the hourglass for the pages it read ahead (SceneLoad, RenderList.ReadAheadLoad).
             RenderList.TexturesPending = () => TexturesPending();
+            // A converted file read at random is read whole while the console has room (ChobFile.ReadAt).
+            Unity360.Engine.ChobFile.FreeMemoryMB = () => FreeMb();
             RenderList.SceneReadAhead = begin => TexturesScene(begin ? 1 : 0);
             // A scene activated: the host's learned read-ahead (each scene's pages in the order its plays drew them).
             Unity360.Engine.SceneLoader.Activated = name =>

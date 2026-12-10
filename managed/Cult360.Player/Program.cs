@@ -154,6 +154,12 @@ namespace Cult360.Player
             string data = "work/GameData", save = "work/managed/save";
             // U360_TRACE_FIELDS=1: every decoded script field (a check that a decoder change reads the same values)
             if (Environment.GetEnvironmentVariable("U360_TRACE_FIELDS") == "1") FieldDecoder.Trace = Console.WriteLine;
+            // U360_FREE_MB=n: a console's free memory for ChobFile's whole reads on the PC (the console host asks its own)
+            if (int.TryParse(Environment.GetEnvironmentVariable("U360_FREE_MB"), out int freeMb))
+            {
+                ChobFile.FreeMemoryMB = () => freeMb;
+                ChobFile.Trace ??= Console.WriteLine;
+            }
             int frames = 600, report = 60, seed = 360;
             bool live = false, console = false, test64 = false;
             for (int i = 0; i + 1 < a.Length; i += 2)

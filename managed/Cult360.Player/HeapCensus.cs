@@ -71,10 +71,22 @@ namespace Cult360.Player
             return n;
         }
 
+        // Strings, byte arrays and the engine's object records by the field (declaring type.field) or array that first
+        // reached them: what holds the heap's text and bytes.
+        static readonly Dictionary<string, (long bytes, long n)> owners = new Dictionary<string, (long bytes, long n)>();
+        static void Owned(string key, object v)
+        {
+            if (!(v is string || v is byte[] || v is Unity360.Engine.ChobObject || v is int[] || v is float[])) return;
+            key = v.GetType().Name + " <- " + key;
+            owners.TryGetValue(key, out var x);
+            owners[key] = (x.bytes + Size(v), x.n + 1);
+        }
+
         public static void Run(int frame)
         {
             var seen = new HashSet<object>(new RefEq());
             var byRoot = new Dictionary<string, (long bytes, long n)>();
+            var typesByRoot = new Dictionary<string, Dictionary<Type, (long bytes, long n)>>();
             // Destroyed engine objects each root still reaches (what a destroyed scene leaves held), by type
             var deadByRoot = new Dictionary<string, Dictionary<string, long>>();
             var byType = new Dictionary<Type, (long bytes, long n)>();
@@ -98,6 +110,11 @@ namespace Cult360.Player
                 foreach (var t in types)
                 {
                     if (t.ContainsGenericParameters) continue;
+                    // reading a static runs the type's initializer: Yoga's (UIElements) allocates natively, fails, and its
+                    // half-made object's finalizer then ends the process
+                    string ns;
+                    try { ns = t.Namespace; } catch { continue; }   // (com.steamworks.net's OptionValue doesn't load on .NET)
+                    if (ns != null && (ns.StartsWith("UnityEngine.Yoga") || ns.StartsWith("UnityEngine.UIElements"))) continue;
                     FieldInfo[] sf;
                     try { sf = t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); } catch { continue; }
                     foreach (var f in sf)
@@ -115,6 +132,7 @@ namespace Cult360.Player
                         if (v == null || seen.Contains(v)) continue;
                         long rb = 0, rn = 0, rs = 0;
                         Dictionary<string, long> dead = null;
+                        var rootTypes = new Dictionary<Type, (long bytes, long n)>();
                         seen.Add(v); stack.Push(v);
                         while (stack.Count > 0)
                         {
@@ -131,6 +149,8 @@ namespace Cult360.Player
                             }
                             byType.TryGetValue(ot, out var bt);
                             byType[ot] = (bt.bytes + sz, bt.n + 1);
+                            rootTypes.TryGetValue(ot, out var rt);
+                            rootTypes[ot] = (rt.bytes + sz, rt.n + 1);
                             if (o is string) continue;
                             if (o is Array arr)
                             {
@@ -138,7 +158,7 @@ namespace Cult360.Player
                                 if (et.IsPrimitive || et.IsEnum) continue;
                                 if (!et.IsValueType)
                                 {
-                                    foreach (var x in arr) if (x != null && seen.Add(x)) stack.Push(x);
+                                    foreach (var x in arr) if (x != null && seen.Add(x)) { Owned(ot.Name, x); stack.Push(x); }
                                 }
                                 else if (FieldsOf(et).Any(ff => !ff.FieldType.IsPrimitive && !ff.FieldType.IsEnum))
                                 {
@@ -151,6 +171,7 @@ namespace Cult360.Player
                         total += rb; objects += rn;
                         string key = (t.FullName ?? t.Name) + "::" + f.Name;
                         byRoot[key] = (rb, rn);
+                        typesByRoot[key] = rootTypes;
                         if (rs > 0) spritesByRoot[key] = rs;
                         if (dead != null) deadByRoot[key] = dead;
                     }
@@ -159,8 +180,14 @@ namespace Cult360.Player
             Console.WriteLine($"HEAP CENSUS frame {frame}: {objects} objects, ~{total >> 20} MB on a 32-bit heap reached from static fields; GC.GetTotalMemory {GC.GetTotalMemory(true) >> 20} MB (64-bit)");
             foreach (var kv in byRoot.OrderByDescending(k => k.Value.bytes).Take(40))
                 Console.WriteLine($"HEAP root {kv.Value.bytes / 1048576.0,8:0.00} MB {kv.Value.n,9}  {kv.Key}");
+            // the biggest roots' own types (each object counted under the root that reached it first)
+            foreach (var kv in byRoot.OrderByDescending(k => k.Value.bytes).Take(8))
+                foreach (var tv in typesByRoot[kv.Key].OrderByDescending(k => k.Value.bytes).Take(10))
+                    Console.WriteLine($"HEAP in {kv.Key}: {tv.Value.bytes / 1048576.0,7:0.00} MB {tv.Value.n,8}  {tv.Key.Name}");
             foreach (var kv in byType.OrderByDescending(k => k.Value.bytes).Take(50))
                 Console.WriteLine($"HEAP type {kv.Value.bytes / 1048576.0,8:0.00} MB {kv.Value.n,9}  {kv.Key.FullName}");
+            foreach (var kv in owners.OrderByDescending(k => k.Value.bytes).Take(60))
+                Console.WriteLine($"HEAP owner {kv.Value.bytes / 1048576.0,7:0.00} MB {kv.Value.n,8}  {kv.Key}");
             foreach (var kv in spritesByRoot.OrderByDescending(k => k.Value).Take(12))
                 Console.WriteLine($"HEAP sprites {kv.Value,7} reached first from {kv.Key}");
             foreach (var kv in deadByRoot.OrderByDescending(k => k.Value.Values.Sum()).Take(20))
@@ -178,7 +205,7 @@ namespace Cult360.Player
                 try { v = f.GetValue(o); } catch { continue; }
                 if (v == null) continue;
                 if (ft.IsValueType) { Children(v, seen, stack); continue; }   // a struct's references
-                if (seen.Add(v)) stack.Push(v);
+                if (seen.Add(v)) { Owned(o.GetType().Name + "." + f.Name, v); stack.Push(v); }
             }
         }
     }

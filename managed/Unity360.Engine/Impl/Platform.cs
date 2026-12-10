@@ -188,6 +188,53 @@ namespace Unity360.Engine
             return postProcessAssemblies = list.ToArray();
         }
 
+        // PPv2's effect classes: every subclass of PostProcessEffectSettings in the assemblies PostProcessAssemblies gives
+        // (Cult of the Lamb's, from their metadata). GetAllTypesDerivedFrom's one caller, PostProcessManager.
+        // ReloadBaseTypes, keeps those with [PostProcess] that aren't abstract, so these by name are the same answer as
+        // every type of the assemblies: building Assembly-CSharp's ~20,000 types was 8.5 s of the forty-second run's
+        // boot (PostProcessLayer.OnEnable; 27 s to the first frame). U360_PP_VERIFY=1 compares with the whole scan.
+        static readonly string[] postProcessTypeNames =
+        {
+            "UnityEngine.Rendering.PostProcessing.AmbientOcclusion", "UnityEngine.Rendering.PostProcessing.AutoExposure",
+            "UnityEngine.Rendering.PostProcessing.Bloom", "UnityEngine.Rendering.PostProcessing.ChromaticAberration",
+            "UnityEngine.Rendering.PostProcessing.ColorGrading", "UnityEngine.Rendering.PostProcessing.DepthOfField",
+            "UnityEngine.Rendering.PostProcessing.Grain", "UnityEngine.Rendering.PostProcessing.LensDistortion",
+            "UnityEngine.Rendering.PostProcessing.MotionBlur", "UnityEngine.Rendering.PostProcessing.ScreenSpaceReflections",
+            "UnityEngine.Rendering.PostProcessing.Vignette",
+            "ASEPostProcessFilmGrainPPSSettings", "Desaturate_StencilRTMaskPPSSettings", "ImpactFrameBlackPPSSettings",
+            "VFXImpactFramePPSSettings", "WatercolorPPSSettings",   // Assembly-CSharp
+            "AmplifyPostEffect",                                    // Assembly-CSharp-firstpass
+        };
+        static readonly System.Collections.Generic.Dictionary<System.Reflection.Assembly, Type[]> postProcessTypes =
+            new System.Collections.Generic.Dictionary<System.Reflection.Assembly, Type[]>();
+
+        /// <summary>Assembly.GetTypes() in PPv2's RuntimeUtilities: the assembly's effect classes, found by name.</summary>
+        public static Type[] PostProcessTypesOf(System.Reflection.Assembly a)
+        {
+            if (postProcessTypes.TryGetValue(a, out var t)) return t;
+            var list = new System.Collections.Generic.List<Type>();
+            foreach (var n in postProcessTypeNames)
+                if (a.GetType(n, false) is Type x) list.Add(x);
+            postProcessTypes[a] = t = list.ToArray();
+            if (Environment.GetEnvironmentVariable("U360_PP_VERIFY") == "1")
+            {
+                Type settings = null;
+                foreach (var b in AppDomain.CurrentDomain.GetAssemblies())
+                    if ((settings = b.GetType("UnityEngine.Rendering.PostProcessing.PostProcessEffectSettings", false)) != null) break;
+                var all = new System.Collections.Generic.List<string>();
+                foreach (var x in TypesOf(a))
+                    if (settings != null && x.IsSubclassOf(settings)) all.Add(x.FullName);
+                var mine = new System.Collections.Generic.List<string>();
+                foreach (var x in t) mine.Add(x.FullName);
+                all.Sort(StringComparer.Ordinal);
+                mine.Sort(StringComparer.Ordinal);
+                bool same = string.Join(",", all) == string.Join(",", mine);
+                Console.WriteLine($"PP verify {a.GetName().Name}: {mine.Count} by name, {all.Count} by the scan: "
+                    + (same ? "the same" : "DIFFERENT (scan: " + string.Join(", ", all) + ")"));
+            }
+            return t;
+        }
+
         /// <summary>Assembly.GetTypes() in the same scans: worked out once an assembly.</summary>
         public static Type[] TypesOf(System.Reflection.Assembly a)
         {

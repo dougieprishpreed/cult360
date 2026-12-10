@@ -153,6 +153,7 @@ namespace Unity360.Engine
             CustomLoop.Run(CustomLoop.TimeUpdate, true);
             CustomLoop.Run(CustomLoop.Initialization, false);
 
+            ChobFile.Tick();
             P(0); SceneLoader.Pump();
             CustomLoop.Run(CustomLoop.Initialization, true);
             Atlases.Flush();

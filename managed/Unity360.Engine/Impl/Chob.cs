@@ -27,20 +27,24 @@ namespace Unity360.Engine
         /// <summary>U360_TRACE_MEM=1: trees parsed per type (count, raw bytes).</summary>
         public static readonly Dictionary<string, (int n, long bytes)> ParseStats =
             Environment.GetEnvironmentVariable("U360_TRACE_MEM") == "1" ? new Dictionary<string, (int, long)>() : null;
-        internal byte[] Data;          // the file's bytes (small files), or null: read from DiskPath
-        internal string DiskPath;
-        internal string[] Strings;     // non-null until parsed
-        internal int Offset, Length;
-        // A font's m_FontData of 1 MB or more inside the object, found when a
-        // large file is indexed: reads of the object leave it out (it becomes
-        // a ChobBlob), so a font costs its few other bytes until it's drawn.
-        internal long HoleAt;          // file offset of its first byte
-        internal int HoleLen;
+        // Its record in File's index: the offset, length and hole below are read from there. The object held its own
+        // copies of them and of the file's bytes, path and strings (~88 bytes each on the console's 32-bit heap, 146,000
+        // made by the PC's intro, 2026-12-09); now ~56.
+        internal int Rec;
+        byte[] Data => File?.data;                        // the file's bytes (small files), or null: read from the file
+        string[] Strings => unparsed ? File?.strings : null;   // non-null until parsed
+        internal int Offset => File.OffsetOf(Rec);
+        internal int Length => File.LengthOf(Rec);
+        // A font's m_FontData (or another hole value) of 1 MB or more inside the object, found when a large file is
+        // indexed: reads of the object leave it out (it becomes a ChobBlob), so a font costs its few other bytes until
+        // it's drawn.
+        internal long HoleAt => File.HoleOf(Rec, out _);   // file offset of its first byte
+        internal int HoleLen { get { File.HoleOf(Rec, out int n); return n; } }
         object tree;
-        // The parsed-tree cache: over TreeBudget (estimated bytes), the trees
-        // used longest ago are let go and parsed again from the file if asked
-        // for (trees set at run time are kept).
-        string[] table;               // the file's strings, kept to parse again
+        // unparsed: not parsed yet, or its tree let go (parsed again when asked for). kept: parsed from its file under
+        // the tree budget, so its tree can be let go (the parsed-tree cache: over TreeBudget (estimated bytes), the trees
+        // used longest ago are let go; trees set at run time are kept).
+        bool unparsed = true, kept;
         // A small object read from the drive keeps its bytes for the next parse (SmallAgainBytes, up to
         // SmallAgainBudget in all, the first read first: the boot's, title's and slot select's objects, the ones read again
         // most): the slot select's choice read fifteen audio mixer snapshots of under 100 bytes again, a block
@@ -55,7 +59,8 @@ namespace Unity360.Engine
         static int traceStackLeft = Environment.GetEnvironmentVariable("U360_TRACE_READS_STACK")?.Split(':') is string[] tsp && tsp.Length > 1 && int.TryParse(tsp[1], out int tsn) ? tsn : 3;
         public static long SmallAgainBudget = long.TryParse(Environment.GetEnvironmentVariable("U360_SMALL_AGAIN_KB"), out var sa) ? sa << 10 : 2L << 20;
         const int SmallAgainBytes = 4096;
-        long lastUse, cost;
+        long lastUse;
+        int cost;
         static long clock, treeBytes;
         static readonly List<ChobObject> cached = new List<ChobObject>();
         /// <summary>Estimated bytes of parsed trees kept before the oldest are dropped (the console host sets it).</summary>
@@ -93,9 +98,9 @@ namespace Unity360.Engine
             get
             {
                 lastUse = ++clock;
-                if (Strings != null)
+                if (unparsed)
                 {
-                    if (table != null) TreesReparsed++;
+                    if (kept) TreesReparsed++;
                     var buf = Data;
                     int at = Offset, holeAt = -1;
                     if (buf == null && again != null) { buf = again; at = 0; }
@@ -115,7 +120,7 @@ namespace Unity360.Engine
                         ChobFile.ObjectBytes += len;
                         if (ChobFile.TraceReads)
                         {
-                            Console.WriteLine($"READ {File?.Name} {Offset} {Length} {HoleLen} {Type} {PathId} frame {Clock.FrameCount}{(table != null ? " again" : "")} blocks {ChobFile.BlockReads - blocks0}");
+                            Console.WriteLine($"READ {File?.Name} {Offset} {Length} {HoleLen} {Type} {PathId} frame {Clock.FrameCount}{(kept ? " again" : "")} blocks {ChobFile.BlockReads - blocks0}");
                             // U360_TRACE_READS_STACK=Type[:n]: the first n reads of that type with their stacks (who parses them)
                             if (traceStackType != null && Type == traceStackType && traceStackLeft-- > 0) Console.WriteLine("READSTACK " + Environment.StackTrace);
                         }
@@ -140,12 +145,12 @@ namespace Unity360.Engine
                     bool budgeted = File?.SourcePath != null && TreeBudget != long.MaxValue;
                     if (budgeted)
                     {
-                        table = Strings;
-                        cost = 64 + Length * 6L;   // boxed trees run ~6x their encoded size
+                        kept = true;
+                        cost = (int)Math.Min(int.MaxValue, 64 + Length * 6L);   // boxed trees run ~6x their encoded size
                         treeBytes += cost;
                         cached.Add(this);
                     }
-                    Data = null; Strings = null; DiskPath = null;
+                    unparsed = false;
                     if (budgeted && treeBytes > TreeBudget) Trim(this);
                     if (LoadPhase && DropCollectBytes > 0 && droppedSince >= DropCollectBytes)
                     {
@@ -158,7 +163,7 @@ namespace Unity360.Engine
                 }
                 return tree;
             }
-            set { tree = value; Data = null; Strings = null; DiskPath = null; table = null; }
+            set { tree = value; unparsed = false; kept = false; }
         }
 
         /// <summary>AssetUnload's pass, after the files no longer read went: the small objects' kept bytes still held.</summary>
@@ -174,11 +179,9 @@ namespace Unity360.Engine
         {
             foreach (var o in cached)
             {
-                if (o.table == null || o.tree == null) continue;   // set at run time: kept
+                if (!o.kept || o.tree == null) continue;   // set at run time: kept
                 o.tree = null;
-                o.Strings = o.table;
-                o.DiskPath = o.File.SourcePath;
-                o.Data = null;
+                o.unparsed = true;
                 TreesDropped++;
             }
             cached.Clear();
@@ -199,11 +202,9 @@ namespace Unity360.Engine
             {
                 var o = cached[i];
                 if (o == keep) { kept = true; continue; }
-                if (o.table == null || o.tree == null) { treeBytes -= o.cost; continue; }
+                if (!o.kept || o.tree == null) { treeBytes -= o.cost; continue; }
                 o.tree = null;
-                o.Strings = o.table;
-                o.DiskPath = o.File.SourcePath;
-                o.Data = null;
+                o.unparsed = true;
                 treeBytes -= o.cost;
                 droppedSince += o.cost;
                 TreesDropped++;
@@ -226,7 +227,7 @@ namespace Unity360.Engine
         /// </summary>
         public object Head(string key)
         {
-            if (Strings == null) return Unity360.Engine.Tree.Get(tree, key);
+            if (!unparsed) return Unity360.Engine.Tree.Get(tree, key);
             byte[] buf;
             int at, end;
             if (Data != null) { buf = Data; at = Offset; end = Offset + Length; }
@@ -328,7 +329,7 @@ namespace Unity360.Engine
         }
 
         /// <summary>The parsed tree if there is one (nothing is parsed by asking).</summary>
-        internal object Parsed => Strings == null ? tree : null;
+        internal object Parsed => unparsed ? null : tree;
 
         /// <summary>
         /// U360_TRACE_MEM: what the parsed trees and still-held file bytes
@@ -345,21 +346,19 @@ namespace Unity360.Engine
             {
                 nfiles++;
                 indexed += f.Count;
-                made += f.Made.Count;
+                made += f.MadeCount;
                 if (f.data != null) held += f.data.Length;
                 if (f.strings != null && tables.Add(f.strings)) foreach (var x in f.strings) tableChars += x?.Length ?? 0;
                 foreach (var o in f.Made)
                 {
-                    var st0 = o.Strings ?? o.table;
-                    if (st0 != null && tables.Add(st0)) foreach (var x in st0) tableChars += x?.Length ?? 0;
                     var t = o.Parsed;
                     if (t == null) continue;
                     by.TryGetValue(o.Type, out var st);
                     by[o.Type] = (st.n + 1, st.bytes + Size(t));
                 }
             }
-            // An object's index record is 32 bytes; a made ChobObject ~84 more on the console's 32-bit heap, ~28 in its file's map.
-            var sb = new StringBuilder($"TREES file bytes held {held >> 20} MB, small objects' bytes kept {againBytes >> 10} KB; {nfiles} files index {indexed} objects (~{indexed * 32 >> 20} MB), {made} made (~{made * 112 >> 20} MB), "
+            // An object's index entry is 18 bytes and its slot for a made object 4; a made ChobObject ~56 more on the console's 32-bit heap.
+            var sb = new StringBuilder($"TREES file bytes held {held >> 20} MB, small objects' bytes kept {againBytes >> 10} KB; {nfiles} files index {indexed} objects (~{indexed * 22 >> 20} MB), {made} made (~{made * 56 >> 20} MB), "
                 + $"string tables {tables.Count} (~{(tableChars * 2 + tables.Count * 0L) >> 20} MB of characters);");
             long total = 0;
             foreach (var kv in by) total += kv.Value.bytes;
@@ -399,23 +398,46 @@ namespace Unity360.Engine
         public string[] Externals;
         /// <summary>The .chob file on disk (large files' objects are read from it when first parsed).</summary>
         public string SourcePath;
-        // The objects' index: one 32-byte record each in file order (the converter's CHIX layout: PathId, ClassId, type
-        // string, offset, length, a font's m_FontData hole at/length), in ix from ixAt. A ChobObject is made when the
-        // object is first looked up and kept: the menu's 136 files index 324k objects and 41 of them are parsed, and a
-        // ChobObject per object with its map entry and list slot was ~45 MB of the console's heap (~112 B each).
-        byte[] ix;
-        int ixAt, count;
+        // The objects' index in file order, from the converter's 32-byte CHIX records (PathId, ClassId, type string,
+        // offset, length, a hole's at/length) kept as arrays: 18 bytes an object (the class and type as one of the file's
+        // few kinds, the rare holes aside). The PC's intro (2026-12-09) held 174 files' 535,000 records, 17 MB as the
+        // records themselves. A ChobObject is made when the object is first looked up and kept in its record's slot: the
+        // menu's 136 files index 324k objects and 41 of them are parsed, and a ChobObject per object with its map entry
+        // and list slot was ~45 MB of the console's heap (~112 B each).
+        long[] ids;
+        int[] offs, lens;
+        ushort[] kinds;                // each record's (class, type) pair: kindClass, kindType
+        int[] kindClass, kindType;
+        Dictionary<int, (long at, int len)> holes;   // the records with a hole
+        int count;
         int[] byId;                    // record numbers in PathId order, when the records are not
         internal string[] strings;     // the file's string table
         internal byte[] data;          // the whole file's bytes (small files), or null: objects read from SourcePath
-        readonly Dictionary<long, ChobObject> made = new Dictionary<long, ChobObject>();
+        ChobObject[] made;             // by record, made when first looked up
+        int madeCount;
 
         /// <summary>The number of objects in the file.</summary>
         public int Count => count;
         /// <summary>The objects made so far (looked up or enumerated).</summary>
-        internal Dictionary<long, ChobObject>.ValueCollection Made => made.Values;
+        internal IEnumerable<ChobObject> Made
+        {
+            get
+            {
+                if (made == null) yield break;
+                foreach (var o in made) if (o != null) yield return o;
+            }
+        }
+        internal int MadeCount => madeCount;
 
-        long IdAt(int i) { int p = ixAt + i * 32; return (long)(U32At(ix, p) | (ulong)U32At(ix, p + 4) << 32); }
+        long IdAt(int i) => ids[i];
+        internal int OffsetOf(int i) => offs[i];
+        internal int LengthOf(int i) => lens[i];
+        internal long HoleOf(int i, out int len)
+        {
+            if (holes != null && holes.TryGetValue(i, out var h)) { len = h.len; return h.at; }
+            len = 0;
+            return 0;
+        }
 
         int Find(long id)
         {
@@ -430,23 +452,15 @@ namespace Unity360.Engine
             return -1;
         }
 
-        ChobObject At(int i) => made.TryGetValue(IdAt(i), out var o) ? o : Make(i);
+        ChobObject At(int i) => made?[i] ?? Make(i);
 
         ChobObject Make(int i)
         {
-            int p = ixAt + i * 32;
-            var o = new ChobObject { PathId = IdAt(i), ClassId = (int)U32At(ix, p + 8), Type = strings[U32At(ix, p + 12)], File = this };
-            o.Strings = strings;
-            o.Offset = (int)U32At(ix, p + 16);
-            o.Length = (int)U32At(ix, p + 20);
-            if (data != null) o.Data = data;
-            else
-            {
-                o.DiskPath = SourcePath;
-                uint holeLen = U32At(ix, p + 28);
-                if (holeLen > 0) { o.HoleAt = U32At(ix, p + 24); o.HoleLen = (int)holeLen; }
-            }
-            made[o.PathId] = o;
+            int k = kinds[i];
+            var o = new ChobObject { PathId = ids[i], ClassId = kindClass[k], Type = strings[kindType[k]], File = this, Rec = i };
+            made ??= new ChobObject[count];
+            made[i] = o;
+            madeCount++;
             return o;
         }
 
@@ -455,10 +469,9 @@ namespace Unity360.Engine
 
         public bool TryGet(long pathId, out ChobObject o)
         {
-            if (made.TryGetValue(pathId, out o)) return true;
             int i = Find(pathId);
-            if (i < 0) return false;
-            o = Make(i);
+            if (i < 0) { o = null; return false; }
+            o = At(i);
             return true;
         }
 
@@ -471,8 +484,12 @@ namespace Unity360.Engine
         /// <summary>The objects of one type in file order; only those are made.</summary>
         public IEnumerable<ChobObject> OfType(string type)
         {
+            var match = new bool[kindType.Length];
+            bool any = false;
+            for (int k = 0; k < match.Length; k++) any |= match[k] = strings[kindType[k]] == type;
+            if (!any) yield break;
             for (int i = 0; i < count; i++)
-                if (strings[U32At(ix, ixAt + i * 32 + 12)] == type) yield return At(i);
+                if (match[kinds[i]]) yield return At(i);
         }
 
         /// <summary>Every object's PathId in file order (none made).</summary>
@@ -484,7 +501,36 @@ namespace Unity360.Engine
         /// <summary>Takes the index records (n of them from at) and orders lookups by PathId.</summary>
         void SetIndex(byte[] records, int at, int n, string[] table, byte[] whole)
         {
-            ix = records; ixAt = at; count = n; strings = table; data = whole;
+            count = n; strings = table; data = whole;
+            ids = new long[n];
+            offs = new int[n];
+            lens = new int[n];
+            kinds = new ushort[n];
+            var kindOf = new Dictionary<ulong, ushort>();
+            var kc = new List<int>();
+            var kt = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                int p = at + i * 32;
+                ids[i] = (long)(U32At(records, p) | (ulong)U32At(records, p + 4) << 32);
+                uint cls = U32At(records, p + 8), type = U32At(records, p + 12);
+                ulong key = cls | (ulong)type << 32;
+                if (!kindOf.TryGetValue(key, out ushort k))
+                {
+                    if (kc.Count > ushort.MaxValue) throw new InvalidDataException(Name + ": over 65,536 kinds of object");
+                    k = (ushort)kc.Count;
+                    kindOf[key] = k;
+                    kc.Add((int)cls);
+                    kt.Add((int)type);
+                }
+                kinds[i] = k;
+                offs[i] = (int)U32At(records, p + 16);
+                lens[i] = (int)U32At(records, p + 20);
+                uint holeLen = whole == null ? U32At(records, p + 28) : 0;   // (a file held whole is read whole)
+                if (holeLen > 0) (holes ??= new Dictionary<int, (long, int)>())[i] = (U32At(records, p + 24), (int)holeLen);
+            }
+            kindClass = kc.ToArray();
+            kindType = kt.ToArray();
             bool sorted = true;
             for (int i = 1; i < n && sorted; i++) sorted = IdAt(i - 1) < IdAt(i);
             if (sorted) return;
@@ -493,6 +539,9 @@ namespace Unity360.Engine
             for (int i = 0; i < n; i++) { keys[i] = IdAt(i); byId[i] = i; }
             Array.Sort(keys, byId);
         }
+
+        /// <summary>A hole SkipValue found (Load's index of a file without CHIX records).</summary>
+        internal sealed class HoleNote { public long HoleAt; public int HoleLen; }
 
         static void Put32(byte[] b, int p, uint v) { b[p] = (byte)v; b[p + 1] = (byte)(v >> 8); b[p + 2] = (byte)(v >> 16); b[p + 3] = (byte)(v >> 24); }
 
@@ -583,16 +632,85 @@ namespace Unity360.Engine
             parked.Clear();
         }
 
+        // A file read at random through the blocks is read whole once its block reads come to half its size, while the
+        // host has room (FreeMemoryMB): the forty-second run's Splash read the title's UI bundle (14.7 MB, 19,000
+        // objects, a prefab's in no useful order) as 5,640 blocks for 5 MB of its objects, 176 MB from the USB drive and
+        // ~29 s of a 54 s frame; whole, it is one ~15 MB read in 256 KB pieces (~1 s). One file at a time, let go
+        // HotFrames frames after its last read, when free memory falls under HotRoomMB / 2, and at AssetUnload's pass.
+        // HotMinBlocks: small files' few blocks aren't thrashing, and a file read in the last HotKeepFrames frames keeps
+        // its place: with neither, host_native's New Game read files whole 148 times, the UI bundle 7 of them, the
+        // small files and five 5-17 MB bundles taking the place from each other.
+        /// <summary>The host's free memory in MB (the console host sets it; null: no file is read whole).</summary>
+        public static Func<int> FreeMemoryMB;
+        /// <summary>The largest file read whole (MB), and the free memory it must leave (MB).</summary>
+        public static int HotMaxMB = 24, HotRoomMB = 64;
+        const int HotFrames = 120, HotKeepFrames = 30, HotMinBlocks = 64;
+        static ChobFile hot;
+        static byte[] hotBytes;
+        static int hotFrame;
+        /// <summary>Files read whole so far, and their bytes.</summary>
+        public static int HotReads; public static long HotBytes;
+        int blockMisses;
+
+        void TryHold()
+        {
+            blockMisses = 0;   // asked again after as many misses more
+            if (hot != null && Clock.FrameCount - hotFrame < HotKeepFrames) return;
+            int free = FreeMemoryMB();
+            if (free < (int)(length >> 20) + HotRoomMB) return;
+            byte[] b;
+            try { b = new byte[length]; }
+            catch (OutOfMemoryException) { return; }
+            var fs = Stream();
+            fs.Seek(0, SeekOrigin.Begin);
+            for (int at = 0; at < b.Length;)
+            {
+                int n = Math.Min(256 << 10, b.Length - at);   // pieces: one long read holds the drive from the audio's refills
+                ReadFully(fs, b, at, n);
+                at += n;
+            }
+            DropHot();
+            hot = this;
+            hotBytes = b;
+            hotFrame = Clock.FrameCount;
+            HotReads++;
+            HotBytes += b.Length;
+            Trace?.Invoke($"CHOB {Name}: read whole ({b.Length >> 10} KB; {free} MB free)");
+        }
+
+        static void DropHot() { hot = null; hotBytes = null; }
+
+        /// <summary>Each frame (PlayerLoop): the file read whole is let go once unread a while, or when memory runs low.</summary>
+        public static void Tick()
+        {
+            if (hot != null && (Clock.FrameCount - hotFrame > HotFrames || FreeMemoryMB == null || FreeMemoryMB() < HotRoomMB / 2)) DropHot();
+        }
+
         /// <summary>count bytes of the file from off into dst at at (through the blocks; long runs straight).</summary>
         internal void ReadAt(long off, byte[] dst, int at, int count)
         {
             if (count <= 0) return;
+            if (hot == this)
+            {
+                Buffer.BlockCopy(hotBytes, (int)off, dst, at, count);
+                hotFrame = Clock.FrameCount;
+                return;
+            }
             if (count > 4 * BlockBytes || BlockBudget < BlockBytes)
             {
                 var fs = Stream();
                 fs.Seek(off, SeekOrigin.Begin);
                 ReadFully(fs, dst, at, count);
                 return;
+            }
+            if (FreeMemoryMB != null && blockMisses >= HotMinBlocks && (long)blockMisses * BlockBytes * 2 >= length && length <= (long)HotMaxMB << 20)
+            {
+                TryHold();
+                if (hot == this)
+                {
+                    Buffer.BlockCopy(hotBytes, (int)off, dst, at, count);
+                    return;
+                }
             }
             while (count > 0)
             {
@@ -607,6 +725,7 @@ namespace Unity360.Engine
         /// <summary>AssetUnload's pass: the read blocks and open streams go (they would keep every file they came from).</summary>
         internal static void DropBlocks()
         {
+            DropHot();
             blocks.Clear();
             lru.Clear();
             foreach (var f in open)
@@ -642,6 +761,7 @@ namespace Unity360.Engine
             while (got < want && (r = fs.Read(b.Data, got, want - got)) > 0) got += r;
             b.Count = got;
             BlockReads++;
+            blockMisses++;
             lru.AddFirst(node);
             blocks[(this, index)] = node;
             return b;
@@ -695,7 +815,7 @@ namespace Unity360.Engine
                 {
                     t1 = t0;
                     var records = new byte[n * 32];
-                    var probe = new ChobObject();   // SkipValue notes a font's hole in it
+                    var probe = new HoleNote();   // SkipValue notes a font's hole in it
                     for (int i = 0; i < n; i++)
                     {
                         long id = sc.I64();
@@ -830,9 +950,9 @@ namespace Unity360.Engine
             /// <summary>A value kept in the file when it is 1 MB or more (a hole in the object's parse, read when used):
             /// a font's m_FontData, and a script's serialized fields (I2Languages: 12 MB, read twice into arrays of
             /// its size at the console's boot; FieldDecoder streams it from the file).</summary>
-            internal static bool IsHoleKey(string key) => key == "m_FontData" || key == "_raw";
+            internal static bool IsHoleKey(string key) => key == "m_FontData" || key == "_raw" || key == "m_Script";
 
-            public void SkipValue(string[] strings, ChobObject o, bool fontKey)
+            public void SkipValue(string[] strings, HoleNote o, bool fontKey)
             {
                 byte tag = Byte();
                 switch (tag)
@@ -978,9 +1098,10 @@ namespace Unity360.Engine
                         {
                             int n = (int)U32();
                             if (p == HoleAt && n == HoleLen) return new ChobBlob { Path = BlobPath, Offset = HoleFile, Count = n, Raw = true };
-                            // A font's data stays in the file until the font is drawn, and a script's serialized
-                            // fields of 1 MB or more until FieldDecoder streams them (Scan.IsHoleKey); other byte
-                            // values (TextAssets, smaller script fields) are read as bytes.
+                            // A font's data stays in the file until the font is drawn, a script's serialized
+                            // fields of 1 MB or more until FieldDecoder streams them, and a TextAsset's bytes of
+                            // 1 MB or more (Spine skeletons) until asked for (Scan.IsHoleKey); other byte values
+                            // are read as bytes.
                             if (n >= 1 << 20 && BlobPath != null && lazyKey)
                             {
                                 var blob = new ChobBlob { Path = BlobPath, Offset = FileAt(p), Count = n, Raw = true };

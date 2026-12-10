@@ -342,14 +342,19 @@ const VkFormat TARGET_FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
 // night sky (Stars_Night: a mesh of ~14,000 triangles round each star layer's stars) drew ~150,000,
 // and the 87,000 of a 2 MB ring left out everything after it (the twenty-second run: only the sky
 // and the clouds). The glue also drops the off-screen triangles of meshes that large.
-const VkDeviceSize VERTEX_RING = 4 * 1024 * 1024;
+// Cult of the Lamb (2026-12-09): its title drew 832 of these vertices a frame and the PC's intro none (the GPU mesh
+// path takes the sprites), so a frame gets 1 MB (43,690 vertices): 6 of the 8 MB the two frames held go back to the
+// player (the forty-second run died of memory at its first gameplay scene).
+const VkDeviceSize VERTEX_RING = 1 * 1024 * 1024;
 const VkDeviceSize VERTEX3D_RING = 12 * 1024 * 1024;   // 393,216 3D vertices a frame
 // GPU meshes (u360_gpu_meshes, the default): the 3D ring then holds sprites' and canvas meshes' vertices alone; meshes
 // live in MESH_HEAP (36 bytes a vertex, 4 an index), those that change every frame (posed, rebuilt) are copied into
 // the frame's part of DYN_RING, and each draw's constants (256 bytes) and each view's lights (512) go into the frame's
 // part of UBO_RING, where the GPU loads them straight into its constants.
-const VkDeviceSize VERTEX3D_RING_GPU = 3 * 1024 * 1024;
-const VkDeviceSize MESH_HEAP = 24 * 1024 * 1024;
+// Cult of the Lamb: the PC's intro drew 432 3D vertices a frame (1.5 MB: ~32,000), and its title's GPU meshes
+// used under 1 MB of the 24 MB heap (8 MB since: a full heap starts over, meshes_for).
+const VkDeviceSize VERTEX3D_RING_GPU = 3 * 512 * 1024;
+const VkDeviceSize MESH_HEAP = 8 * 1024 * 1024;
 const VkDeviceSize DYN_RING = 2 * 1024 * 1024;
 const VkDeviceSize UBO_RING = 1024 * 1024;
 const unsigned MESH_STRIDE = 36;   // pos 3 floats, normal 3, uv 2, colour 4 bytes
@@ -372,7 +377,9 @@ const size_t TEXTURE_BUDGET = 256u << 20;
 // Uploads go through one staging buffer, run (submitted and waited) when it
 // fills: one buffer per texture until the frame ended doubled a scene's first
 // frame in memory, and the fifth run froze there.
-const size_t STAGING_RING = 8u << 20;
+// 4 MB since Cult of the Lamb (2026-12-09: the player's memory): its pages are 2048x2048 DXT5 at most (4 MB), so
+// each still fits; a larger upload gets a buffer of its own, as before.
+const size_t STAGING_RING = 4u << 20;
 // Free memory kept for the player's linear memory (it grows during scene
 // loads), the kernel and the driver: textures are not loaded into it.
 const unsigned MEMORY_FLOOR_MB = 24;
@@ -4435,6 +4442,12 @@ extern "C" int u360_plat_textures_waited(void) {
     GpuLock lock;
     return g_renderer ? g_renderer->waited() : 0;
 }
+extern "C" int u360_plat_free_mb(void) {
+    unsigned f, tot;
+    memory_mb(&f, &tot);
+    return (int)f;
+}
+
 extern "C" int u360_plat_textures_pending(void) {
     GpuLock lock;
     return g_renderer ? g_renderer->pending() : 0;

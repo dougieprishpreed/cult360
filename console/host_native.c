@@ -558,6 +558,12 @@ void u360_plat_textures_scene(int begin) {
     if (drawn_trace) fprintf(drawn_trace, "S %ld %d\n", frame_no, begin);
 }
 int u360_plat_textures_waited(void) { return 0; }
+/* The PC has room: U360_FREE_MB plays a console's figure (ChobFile's whole reads). */
+int u360_plat_free_mb(void) {
+    static int mb = -1;
+    if (mb < 0) mb = getenv("U360_FREE_MB") ? atoi(getenv("U360_FREE_MB")) : 1024;
+    return mb;
+}
 /* No output playing in real time here (the WAV takes what is mixed): the player mixes each frame's time. */
 int u360_plat_audio_queued(void) { return -1; }
 

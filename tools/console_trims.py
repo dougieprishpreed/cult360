@@ -16,6 +16,10 @@ tools/convert_objects.py runs it on its output; it can run again on converted da
   hole in the CHIX index, as a font's m_FontData of that size is (tools/convert_objects.py writes it so from now on):
   the engine's parse leaves the bytes in the file and FieldDecoder streams them, instead of two arrays of their size
   at the console's boot (the object's bytes, and the value copied out of them).
+- A TextAsset's bytes (m_Script) of 1 MB or more, the same way: the game's Spine skeletons (Follower.skel 20 MB and
+  player-main.skel 8 MB, two copies each; GhostLamb, Yngya Boss). Cult360.Fixes' Spine reader reads them through a
+  window from the file (Blobs.LocateText); the console's ninth run asked for the 20 MB array with 14 MB free, twenty
+  times, and ended in an OutOfMemoryException before the first gameplay scene.
 """
 import argparse
 import os
@@ -75,42 +79,54 @@ def trim_rewired(path, data, dry_run):
 HOLE_MIN = 1 << 20
 
 
+# The byte values that become holes: a script's serialized fields (any class), a TextAsset's bytes (class 49)
+HOLE_VALUES = ((b"_raw", None, "serialized fields"), (b"m_Script", 49, "TextAsset bytes"))
+
+
 def hole_raw(path, data, dry_run):
-    """Each object whose _raw value is 1 MB or more and that has no hole yet: its CHIX record's hole set to those bytes."""
+    """Each object with a HOLE_VALUES byte value of 1 MB or more and no hole yet: its CHIX record's hole set to those
+    bytes."""
     if len(data) < 16 or data[-8:-4] != b"CHIX":
         return 0
     ix_at, n = struct.unpack_from("<II", data, len(data) - 16)
-    # the header's string table: the id of "_raw"
+    # the header's string table: the ids of the keys
     count = struct.unpack_from("<I", data, 8)[0]
-    p, sid = 12, None
+    p, sids = 12, {}
+    wanted = {k for k, _, _ in HOLE_VALUES}
     for i in range(count):
         ln = struct.unpack_from("<I", data, p)[0]
-        if data[p + 4:p + 4 + ln] == b"_raw":
-            sid = i
-            break
+        name = data[p + 4:p + 4 + ln]
+        if name in wanted:
+            sids[name] = i
         p += 4 + ln
-    if sid is None:
+    keys = [(struct.pack("<I", sids[k]) + bytes([7]), cls, what)   # the key, then a byte value (tag 7)
+            for k, cls, what in HOLE_VALUES if k in sids]
+    if not keys:
         return 0
-    key = struct.pack("<I", sid) + bytes([7])   # the key, then a byte value (tag 7)
     edits = []
     for k in range(n):
         r = ix_at + 32 * k
         pid, cid, tid, off, ln, hole_at, hole_len = struct.unpack_from("<qiIIIII", data, r)
         if ln < HOLE_MIN or hole_len:
             continue
-        at = data.find(key, off, off + ln)
-        while at >= 0:
-            m = struct.unpack_from("<I", data, at + 5)[0]
-            if m >= HOLE_MIN and at + 9 + m <= off + ln:
-                edits.append((r, at + 9, m, pid))
-                break
-            at = data.find(key, at + 1, off + ln)
-    for r, at, m, pid in edits:
-        print("console_trims: %s: object %d: its %d KB of serialized fields are a hole (read from the file)"
-              % (os.path.basename(path), pid, m >> 10))
+        done = False
+        for key, cls, what in keys:
+            if done or (cls is not None and cid != cls):
+                continue
+            at = data.find(key, off, off + ln)
+            while at >= 0:
+                m = struct.unpack_from("<I", data, at + 5)[0]
+                if m >= HOLE_MIN and at + 9 + m <= off + ln:
+                    edits.append((r, at + 9, m, pid, what))
+                    done = True
+                    break
+                at = data.find(key, at + 1, off + ln)
+    for r, at, m, pid, what in edits:
+        print("console_trims: %s: object %d: its %d KB of %s are a hole (read from the file)"
+              % (os.path.basename(path), pid, m >> 10, what))
     if edits and not dry_run:
         with open(path, "r+b") as f:
-            for r, at, m, pid in edits:
+            for r, at, m, pid, what in edits:
                 f.seek(r + 24)
                 f.write(struct.pack("<II", at, m))
     return len(edits)

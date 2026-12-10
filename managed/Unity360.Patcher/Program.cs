@@ -613,7 +613,7 @@ internal static class Program
         ("Febucci.UI.Core.TAnimBuilder", "System.Type[] System.Reflection.Assembly::GetTypes()", "TypesOf"),
         // PPv2's effect classes (PostProcessManager.ReloadBaseTypes, at the first PostProcessVolume's OnEnable)
         ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Reflection.Assembly[] System.AppDomain::GetAssemblies()", "PostProcessAssemblies"),
-        ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Type[] System.Reflection.Assembly::GetTypes()", "TypesOf"),
+        ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Type[] System.Reflection.Assembly::GetTypes()", "PostProcessTypesOf"),
         // InputSystem's custom type registration (InputManager.RegisterCustomTypes): NativeAOT keeps no assembly
         // references, and the PlatformNotSupportedException left InputSystem uninitialized (Platform.ReferencedAssemblies)
         ("UnityEngine.InputSystem.InputManager", "System.Reflection.AssemblyName[] System.Reflection.Assembly::GetReferencedAssemblies()", "ReferencedAssemblies"),

@@ -1671,6 +1671,12 @@ U32 i4_u36015_texturesX5Fwaited(wasmModuleInstance* inst) {
     return (U32)u360_plat_textures_waited();
 }
 
+/* The platform's free memory in MB (ChobFile.FreeMemoryMB: a file read at random is read whole while there is room). */
+U32 i4_u3607_freeX5Fmb(wasmModuleInstance* inst) {
+    (void)inst;
+    return (U32)u360_plat_free_mb();
+}
+
 /* The textures still coming (ConsoleHost's boot hold waits for none). */
 U32 i4_u36016_texturesX5Fpending(wasmModuleInstance* inst) {
     (void)inst;

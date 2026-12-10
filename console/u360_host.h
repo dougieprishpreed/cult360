@@ -206,6 +206,8 @@ int u360_plat_textures_pending(void);
 void u360_plat_textures_scene(int begin);
 /* Textures the last frame drew that weren't loaded yet (it waited for them): the level hold's end. */
 int u360_plat_textures_waited(void);
+/* The platform's free memory in MB (ChobFile reads a file whole only while there is room). */
+int u360_plat_free_mb(void);
 /* Texture id's pixels (run-time textures: font atlases), BGRA rows. */
 void u360_plat_texture_pixels(int id, int width, int height, const unsigned char* bgra);
 /* Mixed audio: frames of 48 kHz stereo, interleaved little-endian floats

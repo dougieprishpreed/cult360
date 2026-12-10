@@ -49,8 +49,9 @@ import time
 import UnityPy
 
 OMIT_KEYS = {"image data", "m_StreamData", "m_AudioData", "m_Resource", "m_PlatformBlob"}
-# Values kept in the file when 1 MB or more (the CHIX hole): a font's data, a script's serialized fields (I2Languages)
-HOLE_KEYS = ("m_FontData", "_raw")
+# Values kept in the file when 1 MB or more (the CHIX hole): a font's data, a script's serialized fields (I2Languages),
+# a TextAsset's bytes (the Spine skeletons: Follower.skel is 20 MB)
+HOLE_KEYS = ("m_FontData", "_raw", "m_Script")
 OMIT_CLASSES = {"CGProgram"}             # replaced by the port's own shaders
 NAME_ONLY_CLASSES = {"Shader"}           # kept as {"m_Name"} so references resolve
 

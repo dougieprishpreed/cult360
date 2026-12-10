@@ -37,6 +37,16 @@ namespace Unity360.Engine
             return false;
         }
 
+        /// <summary>
+        /// A TextAsset whose bytes were left in their file (1 MB or more: the CHIX hole, tools/console_trims.py): that
+        /// file, the offset of the first byte and the count, without reading them. False for bytes held in memory.
+        /// </summary>
+        public static bool LocateText(UnityEngine.TextAsset text, out string path, out long offset, out int count)
+        {
+            if (text == null) { path = null; offset = 0; count = 0; return false; }
+            return Icalls.TextAssetFile(text, out path, out offset, out count);
+        }
+
         /// <summary>count bytes of the file at offset into dst at at.</summary>
         public static void ReadAt(string path, long offset, byte[] dst, int at, int count)
         {
