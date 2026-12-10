@@ -43,6 +43,8 @@ namespace Unity360.Engine
         public Mesh Mesh;
         public Transform[] Bones = Array.Empty<Transform>();
         public Transform RootBone;
+        public override object LetGoForUnload() { var h = (RootBone, Bones); RootBone = null; Bones = Array.Empty<Transform>(); return h; }
+        public override void TakeBack(object held) { if (held is ValueTuple<Transform, Transform[]> h) { RootBone = h.Item1; Bones = h.Item2; } }
         /// <summary>m_AABB: the posed mesh's box, in the root bone's space (the renderer's without one), as Unity culls it.</summary>
         public Bounds LocalBounds;
 

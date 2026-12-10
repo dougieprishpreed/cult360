@@ -29,7 +29,11 @@ namespace Unity360.Engine
         // A request's result lives as long as the request: held by id they kept every asset ever loaded
         // asynchronously (atlases, music) alive for good.
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleCreateRequest, NBundle> createRequests = new System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleCreateRequest, NBundle>();
-        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleRequest, UObject[]> assetRequests = new System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleRequest, UObject[]>();
+        // A request's assets: held until the result is first read, then weakly (Unity's request holds no asset alive). Held
+        // strongly for good, each finished request Addressables kept (its operation cache) kept its prefab through every
+        // unload pass: the main menu's Credits, Roadmap, Achievements and Comic menus the game let go (round 7).
+        sealed class Held { public UObject[] Strong; public WeakReference[] Weak; }
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleRequest, Held> assetRequests = new System.Runtime.CompilerServices.ConditionalWeakTable<AssetBundleRequest, Held>();
 
         public static AssetBundle Load(string path)
         {
@@ -165,7 +169,7 @@ namespace Unity360.Engine
                     if (cf == null) continue;
                     if (all)
                         foreach (var id in cf.PathIds())
-                            if (AssetDb.TryBuilt(cf, id, out var obj) && Objects.Of(obj) is NObject rec && !rec.Destroyed && !(rec is NComponent) && !(rec is NGameObject))
+                            if (AssetDb.TryBuilt(cf, id, out var obj) && Objects.Peek(obj) is NObject rec && !rec.Destroyed && !(rec is NComponent) && !(rec is NGameObject))
                                 Lifecycle.DestroyNow(rec);
                     AssetDb.Forget(cf);
                 }
@@ -186,14 +190,27 @@ namespace Unity360.Engine
             var req = new AssetBundleRequest();
             var op = Scenes.NewOperation(new Scenes.Operation { Done = true, Progress = 1 });
             req.m_Ptr = op.m_Ptr;
-            assetRequests.AddOrUpdate(req, assets);
+            assetRequests.AddOrUpdate(req, new Held { Strong = assets });
             return req;
         }
 
         public static AssetBundle RequestBundle(AssetBundleCreateRequest r) =>
             r != null && createRequests.TryGetValue(r, out var b) && b != null && !b.Destroyed ? (AssetBundle)b.Managed : null;
-        public static UObject[] RequestAssets(AssetBundleRequest r) =>
-            r != null && assetRequests.TryGetValue(r, out var a) ? a : new UObject[0];
+        public static UObject[] RequestAssets(AssetBundleRequest r)
+        {
+            if (r == null || !assetRequests.TryGetValue(r, out var h)) return new UObject[0];
+            if (h.Strong != null)
+            {
+                var a = h.Strong;
+                h.Weak = new WeakReference[a.Length];
+                for (int i = 0; i < a.Length; i++) h.Weak[i] = a[i] == null ? null : new WeakReference(a[i]);
+                h.Strong = null;
+                return a;
+            }
+            var o = new UObject[h.Weak.Length];
+            for (int i = 0; i < o.Length; i++) o[i] = h.Weak[i]?.Target as UObject;
+            return o;
+        }
         public static IEnumerable<NBundle> All => loaded.Values;
     }
 

@@ -42,6 +42,11 @@ namespace Unity360.Engine
         public sbyte Filter = -1;
         /// <summary>Icalls.RepeatBits' answer for a texture (-1: not worked out; a wrapMode setter resets it).</summary>
         public sbyte Wrap = -1;
+        /// <summary>
+        /// A prefab asset's root not built yet (AssetDb.Shell): any engine method that looks at it (Objects.Of / At)
+        /// builds the hierarchy first; its name, Instantiate and equality don't.
+        /// </summary>
+        public bool Lazy;
     }
 
     public sealed class NGameObject : NObject
@@ -68,6 +73,10 @@ namespace Unity360.Engine
         public bool DontDestroy;
         /// <summary>The spawn this object is part of, when U360_TRACE_SPAWN names it (SpawnTrace); null otherwise.</summary>
         public object Spawn;
+        /// <summary>A lazy prefab root's data (NObject.Lazy: AssetDb.Materialize builds it from this), null once built.</summary>
+        public ChobObject LazySource;
+        /// <summary>Copies made of it while lazy (Clone.Instantiate: the first is built from the data, a second builds it).</summary>
+        public int LazyCopies;
         /// <summary>Part of a prefab asset: never awake, updated or found as a scene object.</summary>
         public bool IsAsset { get => isAsset; set { if (isAsset != value) { isAsset = value; ActiveVersion++; AssetVersion++; } } }
         /// <summary>Part of a scene still being built over frames (SceneBuild.Building): inactive until it activates.</summary>
@@ -133,6 +142,14 @@ namespace Unity360.Engine
         /// <summary>The component itself turned on or off (Behaviour.enabled) on an active object; Activated by default.</summary>
         public virtual void Toggled(bool on) => Activated(on);
         public virtual void Removed() { }
+        /// <summary>
+        /// AssetUnload's pass: the record lets go of the managed objects it holds that can be its own prefab's (a video
+        /// player's audio source, a skinned mesh's bones, a canvas's camera), returning them for TakeBack if it stays.
+        /// Each member of a prefab keeps the whole prefab alive through the pass, so one such reference from a record the
+        /// engine lists kept a prefab the game let go (the main menu's Achievements Menu and Roadmap Overlay, round 7).
+        /// </summary>
+        public virtual object LetGoForUnload() => null;
+        public virtual void TakeBack(object held) { }
     }
 
     public class NTransform : NComponent
@@ -302,13 +319,24 @@ namespace Unity360.Engine
             ((int*)rec.Block)[0] = slot;
             ((int*)rec.Block)[1] = rec.InstanceId;
             managed.m_CachedPtr = rec.Block;
-            rec.Handle = GCHandle.ToIntPtr(GCHandle.Alloc(managed, GCHandleType.Normal));
+            // Weak: the record's Managed holds the object. A strong handle kept every object alive through AssetUnload's
+            // pass (which drops Managed for its collection), so no asset was ever let go (round 7: "0 of N" every pass).
+            rec.Handle = GCHandle.ToIntPtr(GCHandle.Alloc(managed, GCHandleType.Weak));
             Typed.Add(rec);
             return rec;
         }
 
         /// <summary>The record behind a live object, or null for null / destroyed objects.</summary>
         public static NObject Of(UObject o)
+        {
+            if ((object)o == null || o.m_CachedPtr == IntPtr.Zero) return null;
+            var r = table[((int*)o.m_CachedPtr)[0]];
+            if (r.Lazy) AssetDb.Materialize(r);
+            return r;
+        }
+
+        /// <summary>The record as it is: a prefab asset not built yet (NObject.Lazy) stays so (the engine's own checks).</summary>
+        public static NObject Peek(UObject o)
         {
             if ((object)o == null || o.m_CachedPtr == IntPtr.Zero) return null;
             return table[((int*)o.m_CachedPtr)[0]];
@@ -323,7 +351,15 @@ namespace Unity360.Engine
 
         /// <summary>The record behind a Unity 6 engine method's object argument (an m_CachedPtr), or null.</summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        public static NObject At(IntPtr cachedPtr) => cachedPtr == IntPtr.Zero ? null : table[((int*)cachedPtr)[0]];
+        public static NObject At(IntPtr cachedPtr)
+        {
+            if (cachedPtr == IntPtr.Zero) return null;
+            var r = table[((int*)cachedPtr)[0]];
+            if (r.Lazy) AssetDb.Materialize(r);
+            return r;
+        }
+        /// <summary>At without building a lazy prefab asset (its name, persistence).</summary>
+        public static NObject PeekAt(IntPtr cachedPtr) => cachedPtr == IntPtr.Zero ? null : table[((int*)cachedPtr)[0]];
 
         /// <summary>What a Unity 6 engine method returns for an object: its GCHandle, or 0 for none.</summary>
         public static IntPtr Ret(UObject o)
@@ -339,10 +375,12 @@ namespace Unity360.Engine
 
         public static NObject ByInstanceId(int id)
         {
-            if ((id & 1) != 0) return oddIds != null && oddIds.TryGetValue(id, out var o) ? o : null;
+            if ((id & 1) != 0) { var o = oddIds != null && oddIds.TryGetValue(id, out var od) ? od : null; if (o != null && o.Lazy) AssetDb.Materialize(o); return o; }
             int slot = (int)(((uint)Math.Abs((long)id) >> 1) & (IdSlots - 1));
             var r = slot < table.Count ? table[slot] : null;
-            return r != null && r.InstanceId == id ? r : null;
+            if (r == null || r.InstanceId != id) return null;
+            if (r.Lazy) AssetDb.Materialize(r);
+            return r;
         }
 
         /// <summary>Final release: Unity's managed object becomes "fake null".</summary>

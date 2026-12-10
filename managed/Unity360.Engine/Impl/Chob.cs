@@ -457,13 +457,47 @@ namespace Unity360.Engine
         }
         internal int MadeCount => madeCount;
 
-        long IdAt(int i) => ids[i];
-        internal long IdOf(int i) => ids[i];
-        int KindAt(int i) => kinds8 != null ? kinds8[i] : kinds16[i];
+        // Large files read from the drive keep their index there (U360_LAZY_INDEX_RECORDS, default 2,048 records; 0: in
+        // memory as before): every 256th record's PathId stays (Find's first step), a record's fields are read through the
+        // blocks when asked (the last one decoded kept). Round 7: the 174 open files' index arrays were ~9 MB of the
+        // heap at Game Biome Intro, one file's 98,851 records indexed for 4 objects.
+        public static readonly int LazyIndexRecords =
+            int.TryParse(Environment.GetEnvironmentVariable("U360_LAZY_INDEX_RECORDS"), out var lir) ? lir : 2048;
+        const int FenceShift = 8;
+        long lazyAt = -1;               // the CHIX records' offset in the file, when the index stays on the drive
+        long[] fence;                   // record (k << FenceShift)'s PathId
+        Dictionary<ulong, ushort> kindOf;   // (class, type) -> kind, to decode a record read from the drive
+        int lastRec = -1, lastKind, lastOff, lastLen;
+        long lastId;
+        static readonly byte[] recBuf = new byte[32];
+        /// <summary>Index records read from the drive (lazy files).</summary>
+        public static long LazyRecordReads;
+
+        void Rec(int i)
+        {
+            if (i == lastRec) return;
+            ReadAt(lazyAt + (long)i * 32, recBuf, 0, 32);
+            LazyRecordReads++;
+            lastId = (long)(U32At(recBuf, 0) | (ulong)U32At(recBuf, 4) << 32);
+            ulong key = U32At(recBuf, 8) | (ulong)U32At(recBuf, 12) << 32;
+            lastKind = kindOf[key];
+            lastOff = (int)U32At(recBuf, 16);
+            lastLen = (int)U32At(recBuf, 20);
+            lastRec = i;
+        }
+
+        long IdAt(int i) { if (ids != null) return ids[i]; Rec(i); return lastId; }
+        internal long IdOf(int i) => IdAt(i);
+        int KindAt(int i) { if (kinds8 != null) return kinds8[i]; if (kinds16 != null) return kinds16[i]; Rec(i); return lastKind; }
         internal int ClassOf(int i) => kindClass[KindAt(i)];
         internal string TypeOf(int i) => strings[kindType[KindAt(i)]];
-        internal int OffsetOf(int i) => offs[i];
-        internal int LengthOf(int i) { int n = lens[i]; return n != ushort.MaxValue ? n : bigLens[i]; }
+        internal int OffsetOf(int i) { if (offs != null) return offs[i]; Rec(i); return lastOff; }
+        internal int LengthOf(int i)
+        {
+            if (lens == null) { Rec(i); return lastLen; }
+            int n = lens[i];
+            return n != ushort.MaxValue ? n : bigLens[i];
+        }
         internal long HoleOf(int i, out int len)
         {
             if (holes != null && holes.TryGetValue(i, out var h)) { len = h.len; return h.at; }
@@ -474,6 +508,19 @@ namespace Unity360.Engine
         int Find(long id)
         {
             int lo = 0, hi = count - 1;
+            if (fence != null)
+            {
+                // the last fence at or below id, then its 256 records
+                int flo = 0, fhi = fence.Length - 1, at = -1;
+                while (flo <= fhi)
+                {
+                    int mid = (int)((uint)(flo + fhi) >> 1);
+                    if (fence[mid] <= id) { at = mid; flo = mid + 1; } else fhi = mid - 1;
+                }
+                if (at < 0) return -1;
+                lo = at << FenceShift;
+                hi = Math.Min(count - 1, lo + (1 << FenceShift) - 1);
+            }
             while (lo <= hi)
             {
                 int mid = (int)((uint)(lo + hi) >> 1), r = byId == null ? mid : byId[mid];
@@ -539,7 +586,7 @@ namespace Unity360.Engine
         }
 
         /// <summary>Takes the index records (n of them from at) and orders lookups by PathId.</summary>
-        void SetIndex(byte[] records, int at, int n, string[] table, byte[] whole)
+        void SetIndex(byte[] records, int at, int n, string[] table, byte[] whole, long recordsAt = -1)
         {
             count = n; strings = table; data = whole;
             bigLens = null; kinds8 = null; kinds16 = null;
@@ -582,12 +629,25 @@ namespace Unity360.Engine
             else kinds16 = kinds;
             bool sorted = true;
             for (int i = 1; i < n && sorted; i++) sorted = IdAt(i - 1) < IdAt(i);
+            if (sorted && recordsAt >= 0 && whole == null && LazyIndexRecords > 0 && n >= LazyIndexRecords)
+            {
+                fence = new long[(n + (1 << FenceShift) - 1) >> FenceShift];
+                for (int k = 0; k < fence.Length; k++) fence[k] = ids[k << FenceShift];
+                this.kindOf = kindOf;
+                lazyAt = recordsAt;
+                ids = null; offs = null; lens = null; bigLens = null; kinds8 = null; kinds16 = null;
+                LazyFiles++; LazyRecords += n;
+                return;
+            }
             if (sorted) return;
             var keys = new long[n];
             byId = new int[n];
             for (int i = 0; i < n; i++) { keys[i] = IdAt(i); byId[i] = i; }
             Array.Sort(keys, byId);
         }
+
+        /// <summary>Files whose index stays on the drive, and their records.</summary>
+        public static int LazyFiles; public static long LazyRecords;
 
         /// <summary>A hole SkipValue found (Load's index of a file without CHIX records).</summary>
         internal sealed class HoleNote { public long HoleAt; public int HoleLen; }
@@ -897,10 +957,10 @@ namespace Unity360.Engine
                     data = sc.ReadAll();
                     t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
-                else if (sc.Index(n) is byte[] index)
+                else if (sc.Index(n, out long recordsAt) is byte[] index)
                 {
                     t1 = t0;
-                    f.SetIndex(index, 0, (int)n, strings, null);
+                    f.SetIndex(index, 0, (int)n, strings, null, recordsAt);
                     f.Adopt(sc.Take());   // its objects are read from this file: the open stays (an open is ~110 ms on the console)
                 }
                 else
@@ -1009,8 +1069,9 @@ namespace Unity360.Engine
             }
             /// <summary>The whole file (what was read is kept; the rest read now).</summary>
             /// <summary>The file's object index (n entries), or null: the scan then goes on where it was.</summary>
-            public byte[] Index(uint count)
+            public byte[] Index(uint count, out long recordsAt)
             {
+                recordsAt = -1;
                 if (Length < 16) return null;
                 var t = new byte[16];
                 fs.Seek(Length - 16, SeekOrigin.Begin);
@@ -1020,6 +1081,7 @@ namespace Unity360.Engine
                 if (Trailer(t, 0, Length, count, out long indexAt))
                 {
                     idx = new byte[count * 32];
+                    recordsAt = indexAt;
                     fs.Seek(indexAt, SeekOrigin.Begin);
                     ReadFully(fs, idx, 0, idx.Length);
                     BytesRead += idx.Length;

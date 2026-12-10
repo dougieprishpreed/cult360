@@ -503,7 +503,8 @@ namespace Unity360.Engine
         static string Instantiated(long calls0, long copied0, long tree0, long fields0, long bind0, long objs0, long thunks0) =>
             $"{Clone.Calls - calls0} instantiated, {Clone.Copied - copied0} objects: copies made in {Ms(tree0, Clone.TreeTicks)} ms, "
             + $"their state copied in {Ms(fields0, Clone.FieldTicks)} ms; classes copied so far by generated copies {Serialization.FastClasses}, by reflection {Serialization.SlowClasses}; "
-            + $"messages bound in {Ms(bind0, Behaviours.BindTicks)} ms ({Behaviours.BoundThunks - thunks0} thunks, {Behaviours.BoundObjects - objs0} delegates for single objects)";
+            + $"messages bound in {Ms(bind0, Behaviours.BindTicks)} ms ({Behaviours.BoundThunks - thunks0} thunks, {Behaviours.BoundObjects - objs0} delegates for single objects); "
+            + $"lazy prefabs so far {AssetDb.ShellsMade}, built when looked at {AssetDb.ShellsBuilt}, copies from their data {AssetDb.ShellCopies}";
 
         /// <summary>
         /// With Timing (the console), what the heap holds after a load: its size (no collection

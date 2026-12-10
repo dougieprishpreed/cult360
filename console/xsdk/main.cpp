@@ -112,6 +112,7 @@ volatile bool g_log_loading = false;    // the last frame the game drew was the 
 unsigned g_log_dropped = 0;             // lines left out past LOG_QUEUE_MAX
 // Lines queued at most: past it they are left out (counted) rather than written during play.
 const size_t LOG_QUEUE_MAX = 4u << 20;
+static unsigned game_stack_kb();   // the game thread's deepest stack use (the heartbeat line)
 // The test build (U360_TEST64: rarely-run code -Os, Test64.cs logging every result, then stopping before the
 // saves) keeps its own log beside the play build's, written as each line comes.
 #ifdef U360_TEST64
@@ -213,10 +214,10 @@ void* log_writer(void*) {
             unsigned free_mb, total_mb;
             memory_mb(&free_mb, &total_mb);
             diagf("alive %u s: frame %u, %s; %u MB free, player %u MB, textures %u MB; wasi calls %u; files: %u opens, %u reads, "
-                 "%u MB in %u ms, %u seeks; replay: %s; texture loader: %s; clip reader: %s",
+                 "%u MB in %u ms, %u seeks; replay: %s; texture loader: %s; clip reader: %s; game stack %u KB at most",
                  s, g_frames_seen, (const char*)g_stage, free_mb, u360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20),
                  (unsigned)st.wasi_calls, g_io_opens, g_io_reads, (unsigned)(g_io_bytes >> 20), (unsigned)g_io_ms, g_io_seeks,
-                 (const char*)g_replay_stage, g_texload_what, (const char*)u360_clip_reader_stage);
+                 (const char*)g_replay_stage, g_texload_what, (const char*)u360_clip_reader_stage, game_stack_kb());
         }
 #ifdef U360_TEST64
         // A test build ends itself: one stuck in a probe before its first frame (a heap walk that never ended,
@@ -354,9 +355,12 @@ const VkDeviceSize VERTEX3D_RING = 12 * 1024 * 1024;   // 393,216 3D vertices a 
 // Cult of the Lamb: the PC's intro drew 432 3D vertices a frame (1.5 MB: ~32,000), and its title's GPU meshes
 // used under 1 MB of the 24 MB heap (8 MB since: a full heap starts over, meshes_for).
 const VkDeviceSize VERTEX3D_RING_GPU = 3 * 512 * 1024;
-const VkDeviceSize MESH_HEAP = 8 * 1024 * 1024;
-const VkDeviceSize DYN_RING = 2 * 1024 * 1024;
-const VkDeviceSize UBO_RING = 1024 * 1024;
+// Run 11 (build 43, 2026-12-10): the menus and Game Biome Intro used under 1 MB of the 8 MB heap, copied 23 KB a frame of
+// meshes that change (of 2 MB) and drew ~250 meshes a frame (64 KB of constants of 1 MB), with the textures starved to
+// 3-6 MB: the heap 2 MB (a full heap starts over), 512 KB a frame for changing meshes, 256 KB of constants (1,000 draws).
+const VkDeviceSize MESH_HEAP = 2 * 1024 * 1024;
+const VkDeviceSize DYN_RING = 512 * 1024;
+const VkDeviceSize UBO_RING = 256 * 1024;
 const unsigned MESH_STRIDE = 36;   // pos 3 floats, normal 3, uv 2, colour 4 bytes
 // Evict least recently used textures above this: the XEX image is ~100 MB and
 // the player's linear memory reaches ~220 MB in a level, of 512 MB. A new
@@ -442,7 +446,8 @@ const size_t PAGE_MAX = 4u << 20;
 const size_t STORED_ARENA = 0;
 // The loader's buffers (a job's decoded texture until it's copied to staging) come from one block made at
 // start, not malloc: a malloc of up to 4 MB a texture load left newlib's heap at its highest.
-const size_t LOAD_ARENA = 12u << 20;
+// 8 MB since run 11 (the textures' memory): two 4 MB pages decoded at once.
+const size_t LOAD_ARENA = 8u << 20;
 
 
 // 3D items: modes 40-48, and 50 (opaque or cut out, depth tested, not written: PS1Shader's _ZWrite 0, the alarm siren);
@@ -1893,8 +1898,8 @@ bool Renderer::init_meshes() {
         if (!(pipes_mesh_flat_[k] = make_pipeline3d(fr, kind, true, mesh_flat_vert_))) return false;
         if (!(pipes_mesh_push_[k] = make_pipeline3d(fr, kind, true, mesh_push_vert_))) return false;
     }
-    logf("vk: meshes drawn from GPU copies (a %u MB heap, %u MB a frame for meshes that change, %u KB of constants a frame)",
-         (unsigned)(MESH_HEAP >> 20), (unsigned)(DYN_RING >> 20), (unsigned)(UBO_RING >> 10));
+    logf("vk: meshes drawn from GPU copies (a %u MB heap, %u KB a frame for meshes that change, %u KB of constants a frame)",
+         (unsigned)(MESH_HEAP >> 20), (unsigned)(DYN_RING >> 10), (unsigned)(UBO_RING >> 10));
     return true;
 }
 
@@ -1924,7 +1929,7 @@ int Renderer::mesh_ready(unsigned id) {
     VkDeviceSize off;
     if (r.dynamic) {
         if (dyn_used_ + bytes > DYN_RING) {
-            if (!dyn_full_logged_) logf("vk: the frame's meshes that change wanted over %u MB: some left out", (unsigned)(DYN_RING >> 20));
+            if (!dyn_full_logged_) logf("vk: the frame's meshes that change wanted over %u KB: some left out", (unsigned)(DYN_RING >> 10));
             dyn_full_logged_ = true;
             r.copied = false;
             return -1;
@@ -4894,7 +4899,9 @@ void install_fault_handler() {
 // (the kernel has nowhere to put the exception record). The game thread's 16 MB (less 1 MB) are painted when it starts (the
 // player's start hook, on that thread, a few frames below its top) and the watchdog finds the deepest page written
 // since: a stack running away shows in watch.txt before the console stops. PC boots reach 17-20 KB.
-#define GAME_STACK_MB 16
+// 4 MB since run 11 (2026-12-10: 67 KB at most by frame 300; a thread's stack is committed whole, and the textures had
+// 3-6 MB left): the heartbeat line ("game stack N KB at most") shows the depth in play.
+#define GAME_STACK_MB 4
 extern "C" void (*u360_guest_start_hook)(void);
 static volatile uint32_t g_stack_top = 0, g_stack_floor = 0, g_stack_low = 0;
 static const uint32_t STACK_PAINT = 0xCDCDCDCDu;
@@ -4912,6 +4919,7 @@ static void paint_game_stack() {
 }
 // The deepest page written so far, in KB below the start: pages below the last mark that hold any word not the paint
 // (a frame may leave some of its words unwritten, so a clean page is passed over if any of the 16 below it is used).
+namespace {   // (declared in the namespace above, for the crash line)
 static unsigned game_stack_kb() {
     const uint32_t floor = g_stack_floor, top = g_stack_top;
     uint32_t low = g_stack_low;
@@ -4931,6 +4939,7 @@ static unsigned game_stack_kb() {
     g_stack_low = low;
     return (top - low) >> 10;
 }
+}  // namespace
 
 // ------------------------------------------------------------ the watchdog
 // game:\watch.txt: a line every 250 ms from a thread of its own (hardware thread 1) until frame 300, written with the
@@ -5092,7 +5101,7 @@ int main() {
     logf("memory at start: %u MB free of %u MB", f, t);
     // The second to fourth runs: compares right here, wrong in the game (VERIFICATION rounds 9-10).
     u360_probe64(probe_line, probe_sync, "main thread", 1);
-    probe_on_thread(0, 16u << 20, "new thread like the game's (hw 0, 16 MB stack)");
+    probe_on_thread(0, (unsigned)GAME_STACK_MB << 20, "new thread like the game's (hw 0, its stack size)");
     probe_on_thread(2, 0, "new thread on hw 2");
     flush_log(true);
     // The player's linear memory is reserved first (committed as it grows):

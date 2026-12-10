@@ -14,5 +14,13 @@ namespace Unity360.Engine
         /// <summary>The shared string of this text, or s itself.</summary>
         public static string Get(string s) => s != null && set.TryGetValue(s, out var have) ? have : s;
         public static int Count => set.Count;
+        /// <summary>The one copy of a GameObject's name (SceneBuild: the same names over every prefab, ~1 MB of copies at Game Biome Intro).</summary>
+        public static string Name(string s)
+        {
+            if (s == null) return null;
+            if (set.TryGetValue(s, out var have)) return have;
+            set.Add(s);
+            return s;
+        }
     }
 }

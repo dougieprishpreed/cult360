@@ -333,7 +333,7 @@ namespace Unity360.Engine
             var dead = new List<(ChobFile, long)>();
             foreach (var kv in built)
             {
-                var rec = Engine.Objects.Of(kv.Value);
+                var rec = Engine.Objects.Peek(kv.Value);
                 // Destroyed (the record gone): Resolve builds it anew, so the entry only kept the object and
                 // what it holds (prefabs' UI destroyed with their scene: their text meshes and glyphs, ~700
                 // components a level, the heap after each unload 65 -> 100 MB over a route).
@@ -349,7 +349,7 @@ namespace Unity360.Engine
         public static void RestoreBuilt(List<((ChobFile, long) key, WeakReference obj)> aside)
         {
             foreach (var e in aside)
-                if (e.obj.Target is UObject o && Engine.Objects.Of(o) is NObject rec && !rec.Destroyed && !built.ContainsKey(e.key)) built[e.key] = o;
+                if (e.obj.Target is UObject o && Engine.Objects.Peek(o) is NObject rec && !rec.Destroyed && !built.ContainsKey(e.key)) built[e.key] = o;
         }
 
         /// <summary>The managed object for a PPtr (an asset is built on first use).</summary>
@@ -362,7 +362,7 @@ namespace Unity360.Engine
             if (built.TryGetValue((f, p.PathId), out var o))
             {
                 // A destroyed asset (an unloaded atlas, Resources.UnloadAsset) loads as a new object.
-                if (!(Engine.Objects.Of(o) is NObject rec) || !rec.Destroyed) return o;
+                if (!(Engine.Objects.Peek(o) is NObject rec) || !rec.Destroyed) return o;
                 built.Remove((f, p.PathId));
             }
             if (!f.TryGet(p.PathId, out var co)) { Problem("missing object " + p.PathId + " in " + f.Name); return null; }
@@ -375,6 +375,7 @@ namespace Unity360.Engine
             {
                 case "GameObject":
                     {
+                        if (LazyPrefabs && SceneBuild.IsRoot(co)) return Shell(co);
                         var build = SceneBuild.Prefab(co);
                         return build.Objects.TryGetValue(co.PathId, out var go) ? go : null;
                     }
@@ -385,7 +386,7 @@ namespace Unity360.Engine
                         {
                             // A prefab component: build its hierarchy.
                             var goObj = Lookup(co.File, goPtr);
-                            if (goObj != null) BuildAsset(goObj);
+                            if (goObj != null) BuildWhole(goObj);
                             return built.TryGetValue((co.File, co.PathId), out var c) ? c : null;
                         }
                         var type = ScriptType(co);
@@ -411,7 +412,7 @@ namespace Unity360.Engine
                         if (IsComponentClass(co.Type))
                         {
                             var goObj = Lookup(co.File, co.Head("m_GameObject") is PPtr gp ? gp : default);
-                            if (goObj != null) BuildAsset(goObj);
+                            if (goObj != null) BuildWhole(goObj);
                             return built.TryGetValue((co.File, co.PathId), out var c) ? c : null;
                         }
                         var type = UnityType(co.Type);
@@ -438,6 +439,63 @@ namespace Unity360.Engine
                         return managed;
                     }
             }
+        }
+
+        /// <summary>
+        /// Prefab assets built when first looked at (U360_LAZY_PREFABS=0: built whole when loaded, as before). A prefab root
+        /// loaded as a GameObject (a field's reference, a bundle or Addressables load) is a shell first: its GameObject and
+        /// Transform records, its name, layer, tag and active flag, no children or components. Whatever looks into it
+        /// through the engine (GetComponent, transform, SetActive: Objects.Of / At) builds the hierarchy into the shell's
+        /// own records, so the object stays the same one. Its first Instantiate builds the copy straight from the data
+        /// (Clone.Instantiate, SceneBuild.Instance) and leaves the asset a shell; a second builds the asset and clones it.
+        /// Game Biome Intro held 23,706 prefab GameObjects (54 MB of the heap census at frame 7400), its rooms and boss
+        /// doors' 12,000 of them only ever instantiated, and the console's textures had 3-6 MB left (run 11's white screen).
+        /// </summary>
+        public static readonly bool LazyPrefabs = Environment.GetEnvironmentVariable("U360_LAZY_PREFABS") != "0";
+        /// <summary>Shells made, built when looked at, and copies built straight from the data (the scene timing lines).</summary>
+        public static int ShellsMade, ShellsBuilt, ShellCopies;
+        static readonly string traceLazy = Environment.GetEnvironmentVariable("U360_TRACE_LAZY");
+
+        static UObject Shell(ChobObject co)
+        {
+            var managed = (GameObject)Lifecycle.NewManaged(typeof(GameObject));
+            var go = Lifecycle.CreateGameObject(managed, SharedStrings.Name(Tree.Str(co.Tree, "m_Name")), persistent: true);
+            go.IsAsset = true;
+            go.Scene = 0;
+            go.Layer = (int)Tree.Int(co.Tree, "m_Layer");
+            go.Tag = TagName(Tree.Int(co.Tree, "m_Tag"));
+            go.ActiveSelf = Tree.Bool(co.Tree, "m_IsActive", true);
+            go.LazySource = co;
+            go.Lazy = true;
+            built[(co.File, co.PathId)] = managed;
+            ShellsMade++;
+            return managed;
+        }
+
+        /// <summary>The prefab hierarchy holding a GameObject built whole (a lazy root's shell filled in).</summary>
+        static void BuildWhole(ChobObject goObj)
+        {
+            var root = SceneBuild.RootOf(goObj);
+            if (built.TryGetValue((root.File, root.PathId), out var o) && Engine.Objects.Peek(o) is NGameObject g && !g.Destroyed)
+            {
+                if (g.Lazy) Materialize(g);
+                return;
+            }
+            SceneBuild.Prefab(goObj);
+        }
+
+        /// <summary>A lazy prefab asset looked at: its hierarchy built into the shell's records (Objects.Of / At).</summary>
+        public static void Materialize(NObject r)
+        {
+            var g = (NGameObject)r;
+            var src = g.LazySource;
+            g.Lazy = false;
+            g.LazySource = null;
+            if (src == null || g.Destroyed) return;
+            ShellsBuilt++;
+            if (traceLazy != null && g.Name.Contains(traceLazy))
+                Log.Line($"TRACE lazy prefab {g.Name} built at frame {Clock.FrameCount}\n{Environment.StackTrace}");
+            SceneBuild.Prefab(src, g);
         }
 
         static readonly Dictionary<string, Type> unityTypes = new Dictionary<string, Type>();
@@ -543,9 +601,43 @@ namespace Unity360.Engine
         }
 
         /// <summary>The prefab hierarchy containing a GameObject asset.</summary>
-        public static SceneBuild Prefab(ChobObject goObj)
+        public static SceneBuild Prefab(ChobObject goObj, NGameObject shell = null)
         {
-            // Climb to the root, then take the whole tree.
+            var root = RootOf(goObj);
+            var b = new SceneBuild { File = goObj.File, IsAsset = true, shell = shell, shellPathId = root.PathId };
+            b.Create(Hierarchy(root));
+            b.Finish();
+            return b;
+        }
+
+        /// <summary>
+        /// A copy of a prefab built straight from its data (Clone.Instantiate of a lazy prefab asset): run-time objects
+        /// as Instantiate makes them (not persistent, not the file's built objects, no scene root: the caller places it).
+        /// </summary>
+        public static SceneBuild Instance(ChobObject root)
+        {
+            var b = new SceneBuild { File = root.File, IsCopy = true, SceneHandle = Scenes.ActiveHandle };
+            b.Create(Hierarchy(root));
+            b.Finish();
+            b.Root = b.Objects.TryGetValue(root.PathId, out var r) ? Engine.Objects.Peek(r) as NGameObject : null;
+            return b;
+        }
+
+        /// <summary>A copy built from the data (Instance): no persistent records, nothing registered as the file's.</summary>
+        public bool IsCopy;
+        public NGameObject Root;
+        NGameObject shell;
+        long shellPathId;
+
+        /// <summary>A GameObject with no parent (a prefab's root).</summary>
+        public static bool IsRoot(ChobObject go)
+        {
+            var tr = TransformOf(go);
+            return tr == null || Tree.Ptr(tr.Tree, "m_Father").IsNull;
+        }
+
+        public static ChobObject RootOf(ChobObject goObj)
+        {
             var f = goObj.File;
             var root = goObj;
             for (int guard = 0; guard < 256; guard++)
@@ -557,6 +649,12 @@ namespace Unity360.Engine
                 if (parentGo == null) break;
                 root = parentGo;
             }
+            return root;
+        }
+
+        static List<ChobObject> Hierarchy(ChobObject root)
+        {
+            var f = root.File;
             var list = new List<ChobObject>();
             void Collect(ChobObject g)
             {
@@ -568,10 +666,7 @@ namespace Unity360.Engine
                         Collect(cg);
             }
             Collect(root);
-            var b = new SceneBuild { File = f, IsAsset = true };
-            b.Create(list);
-            b.Finish();
-            return b;
+            return list;
         }
 
         static ChobObject TransformOf(ChobObject go)
@@ -600,8 +695,20 @@ namespace Unity360.Engine
         internal void CreateOne(ChobObject g)
         {
             {
-                var managed = (GameObject)Lifecycle.NewManaged(typeof(GameObject));
-                var go = Lifecycle.CreateGameObject(managed, Tree.Str(g.Tree, "m_Name"), persistent: true);
+                GameObject managed;
+                NGameObject go;
+                if (shell != null && g.PathId == shellPathId)
+                {
+                    // a lazy prefab's root: its shell's records (the object the game holds) get the hierarchy
+                    go = shell;
+                    managed = (GameObject)shell.Managed;
+                    shell = null;
+                }
+                else
+                {
+                    managed = (GameObject)Lifecycle.NewManaged(typeof(GameObject));
+                    go = Lifecycle.CreateGameObject(managed, SharedStrings.Name(Tree.Str(g.Tree, "m_Name")), persistent: !IsCopy);
+                }
                 go.IsAsset = IsAsset;
                 go.Building = Building;
                 go.Scene = IsAsset ? 0 : SceneHandle;
@@ -609,7 +716,7 @@ namespace Unity360.Engine
                 go.Tag = AssetDb.TagName(Tree.Int(g.Tree, "m_Tag"));
                 go.ActiveSelf = Tree.Bool(g.Tree, "m_IsActive", true);
                 Objects[g.PathId] = managed;
-                AssetDb.SetBuilt(File, g.PathId, managed);
+                if (!IsCopy) AssetDb.SetBuilt(File, g.PathId, managed);
                 GameObjects.Add(go);
                 bool firstTransform = true;
                 foreach (var c in Tree.List(g.Tree, "m_Component"))
@@ -620,26 +727,26 @@ namespace Unity360.Engine
                     {
                         firstTransform = false;
                         // CreateGameObject made a plain Transform; a RectTransform replaces it.
-                        if (co.Type == "RectTransform") ReplaceTransform(go, typeof(RectTransform));
+                        if (co.Type == "RectTransform" && !(go.Transform is NRectTransform)) ReplaceTransform(go, typeof(RectTransform), !IsCopy);
                         Objects[co.PathId] = go.Transform.Managed;
-                        AssetDb.SetBuilt(File, co.PathId, go.Transform.Managed);
+                        if (!IsCopy) AssetDb.SetBuilt(File, co.PathId, go.Transform.Managed);
                         Components.Add((go.Transform, co));
                         continue;
                     }
                     var rec = CreateComponent(go, co);
                     if (rec == null) continue;
                     Objects[co.PathId] = rec.Managed;
-                    AssetDb.SetBuilt(File, co.PathId, rec.Managed);
+                    if (!IsCopy) AssetDb.SetBuilt(File, co.PathId, rec.Managed);
                     Components.Add((rec, co));
                 }
             }
         }
 
-        static void ReplaceTransform(NGameObject go, Type t)
+        static void ReplaceTransform(NGameObject go, Type t, bool persistent)
         {
             var old = go.Transform;
             var managed = (Transform)Lifecycle.NewManaged(t);
-            var rec = Engine.Objects.Register(managed, t == typeof(RectTransform) ? new NRectTransform() : new NTransform(), go.Name, persistent: true);
+            var rec = Engine.Objects.Register(managed, t == typeof(RectTransform) ? new NRectTransform() : new NTransform(), go.Name, persistent: persistent);
             rec.GameObject = go;
             go.Components[go.Components.IndexOf(old)] = rec;
             go.Transform = rec;
@@ -658,7 +765,7 @@ namespace Unity360.Engine
                 }
                 var mb = (MonoBehaviour)Lifecycle.NewManaged(type);
                 var b = Behaviours.Attach(mb, go);
-                b.Persistent = true;
+                b.Persistent = !IsCopy;
                 b.Enabled = co.Head("m_Enabled") switch { bool hb => hb, long hl => hl != 0, _ => true };
                 return b;
             }
@@ -669,7 +776,7 @@ namespace Unity360.Engine
                 return null;
             }
             var managed = (Component)Lifecycle.NewManaged(t);
-            var rec = Engine.Objects.Register(managed, Builtins.Create(t), go.Name, persistent: true);
+            var rec = Engine.Objects.Register(managed, Builtins.Create(t), go.Name, persistent: !IsCopy);
             rec.GameObject = go;
             rec.Enabled = Enabled(co);
             rec.Data = co;
@@ -725,7 +832,7 @@ namespace Unity360.Engine
                 if (t is NRectTransform rt0) { rt0.Load(co, this); rects.Add(rt0); }
             }
             foreach (var go in GameObjects)
-                if (go.Transform.Parent == null && !IsAsset) Scenes.AddRoot(go);
+                if (go.Transform.Parent == null && !IsAsset && !IsCopy) Scenes.AddRoot(go);
             // RectTransforms: localPosition follows the saved anchoredPosition, parents first.
             int Depth(NTransform t) { int d = 0; for (var p = t.Parent; p != null; p = p.Parent) d++; return d; }
             rects.Sort((x, y) => Depth(x).CompareTo(Depth(y)));

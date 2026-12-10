@@ -323,8 +323,14 @@ namespace Unity360.Engine
 
         public static UObject Instantiate(UObject original, NTransform parent, bool worldPositionStays, Vector3? pos, Quaternion? rot)
         {
-            var src = Objects.Of(original);
+            var src = Objects.Peek(original);
             if (src == null) throw new ArgumentException("The Object you want to instantiate is null.");
+            // A lazy prefab asset (AssetDb.Shell): its first copy is built from the data, the asset left unbuilt.
+            if (src is NGameObject lazy && lazy.Lazy)
+            {
+                if (lazy.LazyCopies++ == 0 && !lazy.Destroyed) return FromData(lazy, parent, worldPositionStays, pos, rot);
+                AssetDb.Materialize(lazy);
+            }
             var srcGo = src as NGameObject ?? (src as NComponent)?.GameObject;
             if (srcGo == null) return CloneAsset(src);
 
@@ -397,6 +403,54 @@ namespace Unity360.Engine
             }
             var result = map[src];
             return result.Managed;
+        }
+
+        /// <summary>Instantiate of a lazy prefab asset: SceneBuild.Instance makes the copy from the data, placed as a clone is.</summary>
+        static UObject FromData(NGameObject asset, NTransform parent, bool worldPositionStays, Vector3? pos, Quaternion? rot)
+        {
+            Calls++;
+            SceneLoader.HeapCheck(asset.Name);
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            var b = SceneBuild.Instance(asset.LazySource);
+            var go = b.Root;
+            if (go == null) throw new ArgumentException("The prefab " + asset.Name + " could not be built.");
+            AssetDb.ShellCopies++;
+            var rt = go.Transform;
+            go.Name = asset.Name + "(Clone)";
+            foreach (var c in go.Components) c.Name = go.Name;
+            var layout = NRectTransform.Snapshot(rt);
+            Vector3 srcPos = rt.Position; Quaternion srcRot = rt.Rotation;   // the asset's root pose (it has no parent)
+            Copied += b.GameObjects.Count + b.Components.Count;
+            TreeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            if (parent != null) { rt.Parent = parent; parent.Children.Add(rt); }
+            else Scenes.AddRoot(go);
+            if (pos.HasValue)
+            {
+                Vector3 p = pos.Value; Quaternion q = rot ?? Quaternion.identity;
+                if (parent != null)
+                {
+                    MathX.Invert(parent.LocalToWorld, out var inv);
+                    rt.LocalPosition = inv.MultiplyPoint3x4(p);
+                    rt.LocalRotation = MathX.Inverse(parent.Rotation) * q;
+                }
+                else { rt.LocalPosition = p; rt.LocalRotation = q; }
+            }
+            else if (parent != null && worldPositionStays)
+            {
+                MathX.Invert(parent.LocalToWorld, out var inv);
+                rt.LocalPosition = inv.MultiplyPoint3x4(srcPos);
+                rt.LocalRotation = MathX.Inverse(parent.Rotation) * srcRot;
+            }
+            bool rootPlaced = pos.HasValue || (parent != null && worldPositionStays);
+            foreach (var (t, ap, _) in layout)
+            {
+                if (rootPlaced && t == rt) continue;
+                t.AnchoredPosition = ap;
+            }
+            rt.Invalidate();
+            if (SpawnTrace.On) SpawnTrace.Made(asset, go);
+            if (go.ActiveInHierarchy) Lifecycle.ActivateTreeNew(rt);
+            return go.Managed;
         }
 
         static NTransform CloneTree(NTransform st, Dictionary<NObject, NObject> map)

@@ -50,7 +50,9 @@ namespace Unity360.Engine
             TrackEnabled = tracks.Count == 0 || !(tracks[0] is bool e) || e;
             var targets = Tree.List(t, "m_TargetAudioSources");
             TargetAudio = targets.Count > 0 && targets[0] is PPtr tp ? b.Resolve(tp) as AudioSource : null;
-            if (!All.Contains(this)) All.Add(this);
+            // A prefab asset's player isn't stepped (Activated registers its copies): listed, its TargetAudio kept the
+            // whole prefab through AssetUnload's pass (the Achievements Menu and Roadmap Overlay the game let go, round 7)
+            if (!(GameObject?.IsAsset ?? false) && !All.Contains(this)) All.Add(this);
         }
 
         public override void CopyFrom(NComponent src, Dictionary<NObject, NObject> map)
@@ -62,7 +64,7 @@ namespace Unity360.Engine
             TargetAudio = s.TargetAudio != null && map.TryGetValue(Objects.Of(s.TargetAudio), out var to) ? to.Managed as AudioSource : s.TargetAudio;
         }
 
-        public override void Added() { if (!All.Contains(this)) All.Add(this); }
+        public override void Added() { if (!(GameObject?.IsAsset ?? false) && !All.Contains(this)) All.Add(this); }
         public override void Removed() { All.Remove(this); }
 
         public override void Activated(bool on)
@@ -118,6 +120,8 @@ namespace Unity360.Engine
         public int AudioOutputMode = 2;
         public bool DirectMute, TrackEnabled = true;
         public AudioSource TargetAudio;
+        public override object LetGoForUnload() { var a = TargetAudio; TargetAudio = null; return a; }
+        public override void TakeBack(object held) { if (TargetAudio == null) TargetAudio = held as AudioSource; }
         NAudioSource soundSource, playingOn;
         string playingKey;
 

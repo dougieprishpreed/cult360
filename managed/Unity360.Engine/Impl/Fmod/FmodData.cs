@@ -261,7 +261,7 @@ namespace Unity360.Engine.Fmod
                 "scatterer" => NodeKind.Scatterer, "silence" => NodeKind.Silence, _ => NodeKind.Other,
             };
             n.Volume = (float)FJson.Num(o, "volume"); n.Pitch = (float)FJson.Num(o, "pitch");
-            n.Bus = FJson.Str(o, "bus");
+            n.Bus = SharedStrings.Name(FJson.Str(o, "bus"));
             n.Loops = (int)FJson.Num(o, "loops"); n.Flags = (int)FJson.Num(o, "flags");
             n.Chance = (float)FJson.Num(o, "chance", 100);
             var delay = FJson.Arr(o, "delay");
@@ -273,16 +273,16 @@ namespace Unity360.Engine.Fmod
             if (s != null)
                 n.Sample = new FSample
                 {
-                    Clip = FJson.Str(s, "path"), Frames = (long)FJson.Num(s, "frames"), Rate = (int)FJson.Num(s, "rate", 48000),
+                    Clip = SharedStrings.Name(FJson.Str(s, "path")), Frames = (long)FJson.Num(s, "frames"), Rate = (int)FJson.Num(s, "rate", 48000),
                     Channels = (int)FJson.Num(s, "channels", 1), LoopStart = (long)FJson.Num(s, "loop_start"), LoopEnd = (long)FJson.Num(s, "loop_end"),
                     Stream = FJson.Bool(s, "stream"),
                 };
-            n.Mode = FJson.Str(o, "mode");
+            n.Mode = SharedStrings.Name(FJson.Str(o, "mode"));
             var es = FJson.Arr(o, "entries");
             if (es != null)
             {
                 n.Entries = new FEntry[es.Count];
-                for (int i = 0; i < es.Count; i++) n.Entries[i] = new FEntry { Guid = FJson.Str(es[i], "guid"), Weight = (float)FJson.Num(es[i], "weight", 1) };
+                for (int i = 0; i < es.Count; i++) n.Entries[i] = new FEntry { Guid = SharedStrings.Name(FJson.Str(es[i], "guid")), Weight = (float)FJson.Num(es[i], "weight", 1) };
             }
             var spawn = FJson.Arr(o, "spawn");
             if (spawn != null) { n.SpawnMin = (float)FJson.N(spawn[0]); n.SpawnMax = (float)FJson.N(spawn[1]); }
@@ -323,7 +323,7 @@ namespace Unity360.Engine.Fmod
 
         public static FBus Read(string id, object o)
         {
-            var b = new FBus { Id = id, Parent = FJson.Str(o, "parent"), Volume = (float)FJson.Num(o, "volume"), Pitch = (float)FJson.Num(o, "pitch") };
+            var b = new FBus { Id = id, Parent = SharedStrings.Name(FJson.Str(o, "parent")), Volume = (float)FJson.Num(o, "volume"), Pitch = (float)FJson.Num(o, "pitch") };
             b.ReadProps(o);
             return b;
         }
@@ -362,7 +362,7 @@ namespace Unity360.Engine.Fmod
 
         public static FEvent Read(string id, object o, FBank bank)
         {
-            var e = new FEvent { Id = id, Bank = bank, Bus = FJson.Str(o, "bus"), Master = FJson.Str(o, "master") };
+            var e = new FEvent { Id = id, Bank = bank, Bus = SharedStrings.Name(FJson.Str(o, "bus")), Master = SharedStrings.Name(FJson.Str(o, "master")) };
             e.Triggered = Strings(FJson.Arr(o, "triggered"));
             e.Parameters = Strings(FJson.Arr(o, "parameters"));
             e.ParameterInstruments = Strings(FJson.Arr(o, "parameter_instruments"));

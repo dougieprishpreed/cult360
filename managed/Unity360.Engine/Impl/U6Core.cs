@@ -15,7 +15,7 @@ namespace Unity360.Engine
     {
         // ------------------------------------------------------------ Object
 
-        public static void UnityEngine_Object__GetName_Injected(IntPtr self, out ManagedSpanWrapper ret) => Bind.OutStr(Objects.At(self)?.Name ?? "", out ret);
+        public static void UnityEngine_Object__GetName_Injected(IntPtr self, out ManagedSpanWrapper ret) => Bind.OutStr(Objects.PeekAt(self)?.Name ?? "", out ret);
         public static void UnityEngine_Object__SetName_Injected(IntPtr self, ref ManagedSpanWrapper name)
         {
             var o = Objects.At(self);
@@ -30,9 +30,9 @@ namespace Unity360.Engine
             var o = Objects.At(obj);
             Bind.OutStr(o == null ? "null" : o.Name + " (" + o.Managed.GetType().FullName + ")", out ret);
         }
-        public static HideFlags UnityEngine_Object__get_hideFlags_Injected(IntPtr self) => Objects.At(self)?.Flags ?? 0;
+        public static HideFlags UnityEngine_Object__get_hideFlags_Injected(IntPtr self) => Objects.PeekAt(self)?.Flags ?? 0;
         public static void UnityEngine_Object__set_hideFlags_Injected(IntPtr self, HideFlags value) { var o = Objects.At(self); if (o != null) o.Flags = value; }
-        public static bool UnityEngine_Object__IsPersistent_Injected(IntPtr obj) => Objects.At(obj)?.Persistent ?? false;
+        public static bool UnityEngine_Object__IsPersistent_Injected(IntPtr obj) => Objects.PeekAt(obj)?.Persistent ?? false;
         public static void UnityEngine_Object__MarkDirty_Injected(IntPtr self) { }
         public static bool UnityEngine_Object__CurrentThreadIsMainThread() => true;
         public static IntPtr UnityEngine_Object__FindObjectFromInstanceID_Injected(int instanceID) => Objects.Ret(Objects.ByInstanceId(instanceID));
@@ -67,17 +67,17 @@ namespace Unity360.Engine
             => Find.ObjectsOfType(type, false, findObjectsInactive == FindObjectsInactive.Include);
 
         public static IntPtr UnityEngine_Object__Internal_CloneSingle_Injected(IntPtr data)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), null, false, null, null));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), null, false, null, null));
         public static IntPtr UnityEngine_Object__Internal_CloneSingleWithParent_Injected(IntPtr data, IntPtr parent, bool worldPositionStays)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), Objects.At(parent) as NTransform, worldPositionStays, null, null));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), Objects.At(parent) as NTransform, worldPositionStays, null, null));
         public static IntPtr U6_UnityEngine_Object__Internal_InstantiateSingle_Injected(IntPtr data, ref Vector3 pos, ref Quaternion rot)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), null, false, pos, rot));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), null, false, pos, rot));
         public static IntPtr U6_UnityEngine_Object__Internal_InstantiateSingleWithParent_Injected(IntPtr data, IntPtr parent, ref Vector3 pos, ref Quaternion rot)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), Objects.At(parent) as NTransform, false, pos, rot));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), Objects.At(parent) as NTransform, false, pos, rot));
         public static IntPtr U6_UnityEngine_Object__Internal_CloneSingleWithParams_Injected(IntPtr data, ref InstantiateParameters parameters)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), Objects.Tr(parameters.parent), parameters.worldSpace, null, null));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), Objects.Tr(parameters.parent), parameters.worldSpace, null, null));
         public static IntPtr U6_UnityEngine_Object__Internal_InstantiateSingleWithParams_Injected(IntPtr data, ref Vector3 position, ref Quaternion rotation, ref InstantiateParameters parameters)
-            => Objects.Ret(Clone.Instantiate(Bind.Obj<UObject>(data), Objects.Tr(parameters.parent), false, position, rotation));
+            => Objects.Ret(Clone.Instantiate(Bind.Source(data), Objects.Tr(parameters.parent), false, position, rotation));
 
         // ------------------------------------------------------------ GameObject
 

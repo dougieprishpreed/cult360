@@ -65,6 +65,8 @@ namespace Unity360.Engine
         /// <summary>The managed object behind an object argument (null for none or destroyed).</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static T Obj<T>(IntPtr p) where T : UObject => (T)Objects.At(p)?.Managed;
+        /// <summary>Obj without building a lazy prefab asset (Instantiate's source: Clone.Instantiate decides).</summary>
+        public static UObject Source(IntPtr p) => Objects.PeekAt(p)?.Managed;
 
         public static Type TypeByName(ReadOnlySpan<char> name) => Find.TypeByName(name.ToString());
     }

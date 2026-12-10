@@ -283,6 +283,127 @@ namespace Cult360.Player
                     + string.Join(", ", kv.Value.OrderByDescending(x => x.Value).Take(8).Select(x => $"{x.Key} {x.Value}")));
         }
 
+        /// <summary>
+        /// U360_CENSUS_PATH=name[;name]: what holds each prefab asset of that root name, as AssetUnload's pass sees it: a
+        /// breadth-first walk from the static fields but the tables the pass weakens (AssetDb.built and files, Objects'
+        /// table, Typed's lists), loaded records' Managed left out (the pass drops it), up to 4 chains to the asset's
+        /// managed objects (round 7: unload let go of nothing; main menu templates the game released stayed).
+        /// </summary>
+        public static void Paths(string names)
+        {
+            var want = names.Split(';', StringSplitOptions.RemoveEmptyEntries);
+            var targets = new HashSet<object>(new RefEq());
+            foreach (var r in Unity360.Engine.Objects.Live())
+            {
+                if (r.Managed == null) continue;
+                var go = r as Unity360.Engine.NGameObject ?? (r as Unity360.Engine.NComponent)?.GameObject;
+                if (go == null || !go.IsAsset) continue;
+                var t = go.Transform;
+                while (t?.Parent != null) t = t.Parent;
+                string rn = t?.GameObject?.Name ?? "";
+                if (want.Any(w => rn.Contains(w))) targets.Add(r.Managed);
+            }
+            Console.WriteLine($"PATH {targets.Count} managed objects of prefab assets named {names}");
+            var parent = new Dictionary<object, (object from, string via)>(new RefEq());
+            var queue = new Queue<object>();
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                string an = asm.GetName().Name;
+                if (an.StartsWith("System") || an.StartsWith("Microsoft") || an == "netstandard" || an == "mscorlib") continue;
+                Type[] types;
+                try { types = asm.GetTypes(); } catch (ReflectionTypeLoadException e) { types = e.Types.Where(x => x != null).ToArray(); }
+                foreach (var t in types)
+                {
+                    if (t.ContainsGenericParameters) continue;
+                    string ns; try { ns = t.Namespace; } catch { continue; }
+                    if (ns != null && (ns.StartsWith("UnityEngine.Yoga") || ns.StartsWith("UnityEngine.UIElements"))) continue;
+                    if (t.FullName == "Cult360.Player.HeapCensus") continue;
+                    FieldInfo[] sf;
+                    try { sf = t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); } catch { continue; }
+                    foreach (var f in sf)
+                    {
+                        if (f.IsLiteral || f.FieldType.IsPrimitive) continue;
+                        if ((t.FullName == "Unity360.Engine.AssetDb" && (f.Name == "built" || f.Name == "files"))
+                            || (t.FullName == "Unity360.Engine.Objects" && (f.Name == "table" || f.Name == "generation"))) continue;
+                        object v; try { v = f.GetValue(null); } catch { continue; }
+                        if (v == null || parent.ContainsKey(v)) continue;
+                        parent[v] = (null, t.FullName + "::" + f.Name);
+                        queue.Enqueue(v);
+                    }
+                }
+            }
+            int found = 0;
+            var shown = new HashSet<string>();
+            void Edge(object from, string via, object v)
+            {
+                if (v == null || parent.ContainsKey(v)) return;
+                parent[v] = (from, via);
+                if (targets.Contains(v) && found < 4)
+                {
+                    var chain = new List<string>();
+                    for (object c = v; c != null; c = parent[c].from) chain.Add(parent[c].via + " (" + c.GetType().Name + (c is UnityEngine.Object uo && Unity360.Engine.Objects.Peek(uo) is Unity360.Engine.NObject nr ? " " + nr.Name : "") + ")");
+                    chain.Reverse();
+                    string text = string.Join(" -> ", chain);
+                    if (shown.Add(text)) { found++; Console.WriteLine("PATH " + text); }
+                }
+                queue.Enqueue(v);
+            }
+            while (queue.Count > 0 && found < 4)
+            {
+                var o = queue.Dequeue();
+                if (o is string) continue;
+                var ot = o.GetType();
+                if (o is Array arr)
+                {
+                    var et = ot.GetElementType();
+                    if (et.IsPrimitive || et.IsEnum || et.IsPointer) continue;
+                    int i = 0;
+                    if (!et.IsValueType) { foreach (var x in arr) { Edge(o, "[" + i + "]", x); i++; } }
+                    else foreach (var x in arr)
+                    {
+                        foreach (var f in FieldsOf(et))
+                        {
+                            if (f.FieldType == typeof(System.Runtime.DependentHandle))
+                            {
+                                object key = null, dep = null;
+                                try { var dh = (System.Runtime.DependentHandle)f.GetValue(x); if (dh.IsAllocated) { key = dh.Target; dep = dh.Dependent; } } catch { }
+                                if (key != null && dep != null) Edge(o, "[" + i + "] value (key " + key.GetType().Name + (key is UnityEngine.Object ko && Unity360.Engine.Objects.Peek(ko) is Unity360.Engine.NObject kr ? " " + kr.Name : "") + ")", dep);
+                                continue;
+                            }
+                            if (!f.FieldType.IsPrimitive && !f.FieldType.IsEnum && !f.FieldType.IsValueType) { object v; try { v = f.GetValue(x); } catch { continue; } Edge(o, "[" + i + "]." + f.Name, v); }
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+                bool loadedRecord = o is Unity360.Engine.NObject rec && rec.Persistent;
+                foreach (var f in FieldsOf(ot))
+                {
+                    var ft = f.FieldType;
+                    if (ft.IsPrimitive || ft.IsEnum || ft == typeof(IntPtr) || ft.IsPointer) continue;
+                    if (loadedRecord && (f.Name == "Managed" || f.Name == "TargetAudio" || f.Name == "RootBone" || f.Name == "Bones" || f.Name == "WorldCamera")) continue;   // the pass drops these (LetGoForUnload)
+                    object v; try { v = f.GetValue(o); } catch { continue; }
+                    if (v == null) continue;
+                    if (v is System.Runtime.DependentHandle dh)
+                    {
+                        // a ConditionalWeakTable's entry: its value lives while its key does
+                        object key = null, dep = null;
+                        try { key = dh.Target; dep = dh.Dependent; } catch { }
+                        if (key != null && dep != null) Edge(o, f.Name + " value (key " + key.GetType().Name + (key is UnityEngine.Object ko && Unity360.Engine.Objects.Peek(ko) is Unity360.Engine.NObject kr ? " " + kr.Name : "") + ")", dep);
+                        continue;
+                    }
+                    if (ft.IsValueType)
+                    {
+                        foreach (var g in FieldsOf(ft))
+                            if (!g.FieldType.IsPrimitive && !g.FieldType.IsEnum && !g.FieldType.IsValueType && g.FieldType != typeof(IntPtr)) { object w; try { w = g.GetValue(v); } catch { continue; } Edge(o, f.Name + "." + g.Name, w); }
+                        continue;
+                    }
+                    Edge(o, f.Name, v);
+                }
+            }
+            if (found == 0) Console.WriteLine("PATH none found");
+        }
+
         static void Children(object o, HashSet<object> seen, Stack<object> stack)
         {
             foreach (var f in FieldsOf(o.GetType()))

@@ -12,7 +12,7 @@ namespace Unity360.Engine
     {
         public static void L_UnityEngine_Object__EnsureRunningOnMainThread(UObject self) { }
 
-        public static string L_UnityEngine_Object__get_name(UObject self) => Objects.Of(self)?.Name ?? "";
+        public static string L_UnityEngine_Object__get_name(UObject self) => Objects.Peek(self)?.Name ?? "";
 
         public static void L_UnityEngine_Object__set_name(UObject self, string value)
         {

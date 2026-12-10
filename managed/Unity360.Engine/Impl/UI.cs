@@ -137,6 +137,8 @@ namespace Unity360.Engine
     {
         public RenderMode Mode;
         public Camera WorldCamera;
+        public override object LetGoForUnload() { var c = WorldCamera; WorldCamera = null; return c; }
+        public override void TakeBack(object held) { if (WorldCamera == null) WorldCamera = held as Camera; }
         public float PlaneDistance = 100f, ScaleFactor = 1f, ReferencePixelsPerUnit = 100f;
         public bool PixelPerfect, OverridePixelPerfect;
         bool overrideSorting;

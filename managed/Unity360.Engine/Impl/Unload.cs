@@ -135,6 +135,37 @@ namespace Unity360.Engine
                 && !(r is NGameObject) && !(r is NComponent);
         }
 
+        static readonly string traceUnload = Environment.GetEnvironmentVariable("U360_TRACE_UNLOAD");
+
+        /// <summary>U360_TRACE_UNLOAD=name: the pass's candidates and survivors in hierarchies of that root name, and its records that weren't candidates.</summary>
+        static void TraceKept(List<NObject> cands, bool[] alive)
+        {
+            static string RootName(NObject r)
+            {
+                var go = r as NGameObject ?? (r as NComponent)?.GameObject;
+                var t = go?.Transform;
+                while (t?.Parent != null) t = t.Parent;
+                return t?.GameObject?.Name ?? "";
+            }
+            int n = 0, kept = 0;
+            string first = null;
+            var inPass = new HashSet<NObject>();
+            for (int i = 0; i < cands.Count; i++)
+            {
+                if (cands[i] == null || !RootName(cands[i]).Contains(traceUnload)) continue;
+                n++; inPass.Add(cands[i]);
+                if (alive[i]) { kept++; first ??= cands[i].GetType().Name + " " + cands[i].Name; }
+            }
+            int other = 0; string why = null;
+            foreach (var r in Objects.Live())
+            {
+                if (inPass.Contains(r) || !(r is NGameObject || r is NComponent) || !RootName(r).Contains(traceUnload)) continue;
+                other++;
+                why ??= $"{r.GetType().Name} {r.Name}: destroyed {r.Destroyed} pending {r.PendingDestroy} managed {(r.Managed != null)} flags {r.Flags} persistent {r.Persistent}";
+            }
+            Log.Line($"UNLOAD trace {traceUnload}: {n} candidates still in the pass's list, {kept} kept (first {first}); {other} records not candidates (first {why})");
+        }
+
         public static void Run(string why)
         {
             if (off) return;
@@ -160,6 +191,7 @@ namespace Unity360.Engine
             for (int i = 0; i < cands.Count; i++) { cands[i].UnloadCandidate = true; weak[i] = new WeakReference(cands[i].Managed); }
             var aside = AssetDb.WeakenBuilt();
             var weakFiles = AssetDb.WeakenFiles();
+            var held = LetGo(cands, weak);
             for (int i = 0; i < cands.Count; i++) cands[i].Managed = null;
 
             // Full collections: weak references clear as soon as their objects are unreachable. A released record still
@@ -190,13 +222,14 @@ namespace Unity360.Engine
                 if (now > 0) { Typed.CleanAll(); Physics.ForgetScene(); Physics3D.ForgetScene(); }
                 if (now == 0) break;
             }
+            if (traceUnload != null) TraceKept(cands, alive);
             int files = AssetDb.RestoreFiles(weakFiles);   // first: nothing may load a file while the table is empty
             for (int i = 0; i < cands.Count; i++)
             {
                 if (!alive[i]) continue;
                 var r = cands[i];
                 r.UnloadCandidate = false;
-                if (weak[i].Target is UObject o) r.Managed = o;
+                if (weak[i].Target is UObject o) { r.Managed = o; if (held.TryGetValue(o, out var h)) ((NComponent)r).TakeBack(h); }
                 else { Objects.Unloaded(r); released++; }
             }
             AssetDb.RestoreBuilt(aside);
@@ -208,6 +241,20 @@ namespace Unity360.Engine
             HeapAfterPass = GC.GetTotalMemory(false);
             Log.Line($"UNLOAD {why}: {released} of {cands.Count} assets let go ({rounds} collections) in {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; "
                 + $"heap {heap0 >> 20} -> {heap1 >> 20} MB, live objects {Objects.LiveCount}; {files} converted files no longer read let go");
+        }
+
+        /// <summary>
+        /// What the candidates' records hold that can be their own prefab's (NComponent.LetGoForUnload), kept with each
+        /// component's managed object as the key: alive only while that object is (in a method of its own, so no local
+        /// holds one through the collections).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ConditionalWeakTable<UObject, object> LetGo(List<NObject> cands, WeakReference[] weak)
+        {
+            var held = new ConditionalWeakTable<UObject, object>();
+            for (int i = 0; i < cands.Count; i++)
+                if (cands[i] is NComponent c && weak[i].Target is UObject key && c.LetGoForUnload() is object h) held.AddOrUpdate(key, h);
+            return held;
         }
 
         /// <summary>Prefabs: each member keeps the whole hierarchy alive (in a method of its own, so no local holds one).</summary>
