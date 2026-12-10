@@ -249,6 +249,36 @@ namespace Unity360.Engine
         public NCanvasGroup() => UiAlpha.ResetVersion++;
         public override void Removed() => UiAlpha.ResetVersion++;
 
+        /// <summary>
+        /// CanvasGroup.interactable, ignoreParentGroups or enabled changed at run time: Unity sends OnCanvasGroupChanged
+        /// to the behaviours under the group. A Selectable works out whether its groups let it interact in OnEnable and
+        /// again only there; without the message, the save slots enabled while their menu's group faded in (not
+        /// interactable) stayed Disabled for good, and their animators held the Disabled clip (black text, so the
+        /// selected slot's text vanished on its black ribbon).
+        /// </summary>
+        public void SetInteractable(bool value) { if (Interactable == value) return; Interactable = value; Changed(); }
+        public void SetIgnoreParentGroups(bool value) { if (IgnoreParentGroups == value) return; IgnoreParentGroups = value; Changed(); }
+        public override void Toggled(bool on) => Changed();
+
+        void Changed()
+        {
+            if (GameObject == null || !GameObject.ActiveInHierarchy) return;   // inactive: each Selectable's OnEnable asks again
+            var list = new List<NBehaviour>();
+            void Walk(NTransform t)
+            {
+                if (!t.GameObject.ActiveSelf) return;
+                foreach (var c in t.GameObject.Components) if (c is NBehaviour b && b.Managed != null) list.Add(b);
+                for (int i = 0; i < t.Children.Count; i++) Walk(t.Children[i]);
+            }
+            Walk(GameObject.Transform);
+            foreach (var b in list)
+            {
+                if (!Behaviours.ActiveAndEnabled(b)) continue;
+                var m = MessageSet.Find(b.Managed.GetType(), "OnCanvasGroupChanged");
+                if (m != null) Behaviours.Send(b, m);
+            }
+        }
+
         public override void Load(ChobObject co, SceneBuild b)
         {
             Alpha = Tree.Float(co.Tree, "m_Alpha", 1f);

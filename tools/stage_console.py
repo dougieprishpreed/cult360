@@ -431,6 +431,12 @@ def main():
             f.write(text)
     plans["objects"].append((index, "FILES.TXT"))
     plans["objects"].append((names, "LONGNAME.TXT"))
+    # the shaders' queues and blend states (tools/convert_shaders.py), which the engine reads at boot (ShaderFacts)
+    shaders = os.path.join(a.data, "objects", "SHADERS.TXT")
+    if os.path.exists(shaders):
+        plans["objects"].append((shaders, "SHADERS.TXT"))
+    else:
+        print("warning: no objects/SHADERS.TXT (tools/convert_shaders.py): the console guesses queues and blending from shader names", flush=True)
     print("long names: %d object files shortened for the console's hard drive; FILES.TXT lists %d"
           % (len(long_names), text.count("\n")), flush=True)
     # Which atlases are shipped smaller and which copies there are to try (console/u360_imports.c, art_scale).

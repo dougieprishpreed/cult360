@@ -42,7 +42,7 @@ TAG = 'python%d%d' % sys.version_info[:2]
 
 # The converter: 360convert.py and the steps it runs (each imported by name)
 APP = [os.path.join(HERE, '360convert.py')] + [os.path.join(TOOLS, m + '.py') for m in
-       ('convert_objects', 'convert_textures', 'convert_console', 'convert_audio', 'convert_video', 'stage_console',
+       ('convert_objects', 'convert_shaders', 'convert_textures', 'convert_console', 'convert_audio', 'convert_video', 'stage_console',
         'chob')]
 # The packages the steps import; what they require is added (requirements without an extra, markers that hold here)
 PACKAGES = ['UnityPy', 'numpy', 'Pillow', 'texture2ddecoder', 'lz4']
@@ -200,7 +200,7 @@ def main():
              'assert all(p.lower().startswith(sys.argv[1].lower()) for p in sys.path), sys.path;'
              'import ctypes, multiprocessing, concurrent.futures, zlib, struct, subprocess, tempfile;'
              'import numpy, PIL.Image, texture2ddecoder, lz4.block, UnityPy, UnityPy.export.AudioClipConverter;'
-             'import convert_objects, convert_textures, convert_console, convert_audio, convert_video, stage_console, chob;'
+             'import convert_objects, convert_shaders, convert_textures, convert_console, convert_audio, convert_video, stage_console, chob;'
              'import fmod_toolkit.importer as fi; fi.import_pyfmodex();'
              'assert os.environ["PYFMODEX_DLL_PATH"].lower().startswith(sys.argv[1].lower()), os.environ["PYFMODEX_DLL_PATH"];'
              'import pyfmodex; pyfmodex.System().init(2);'

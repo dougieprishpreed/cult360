@@ -94,7 +94,12 @@ namespace Unity360.Engine
 
         public static bool L_UnityEngine_Animator__get_isInitialized(Animator self) => Anim(self)?.Initialized ?? false;
 
-        public static bool L_UnityEngine_Animator__get_hasBoundPlayables(Animator self) => false;
+        /// <summary>
+        /// A controller is bound (Unity builds the playable graph as the animator is enabled with one). Selectable's
+        /// TriggerAnimation asks this before every Normal/Selected/Pressed trigger: false left every animated UI button
+        /// in its default state (the selected save slot's text stayed black on the black ribbon).
+        /// </summary>
+        public static bool L_UnityEngine_Animator__get_hasBoundPlayables(Animator self) => Anim(self)?.Controller != null;
 
         public static float L_UnityEngine_Animator__get_speed(Animator self) => Anim(self)?.Speed ?? 1f;
 

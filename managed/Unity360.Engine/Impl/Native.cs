@@ -58,7 +58,9 @@ namespace Unity360.Engine
         /// <summary>A 3D collider sits here: its moves change the 3D queries (Physics3D.Moved).</summary>
         public bool HasColliders3D;
         public int Layer;
-        public string Tag = "Untagged";
+        string tag = "Untagged";
+        /// <summary>Its tag; a tag other than Untagged puts it in that tag's list (Tags: FindWithTag without a scan).</summary>
+        public string Tag { get => tag; set { value ??= "Untagged"; if (tag == value) return; Tags.Moved(this, tag, value); tag = value; } }
         bool activeSelf = true, isAsset, building;
         public bool ActiveSelf { get => activeSelf; set { if (activeSelf != value) { activeSelf = value; ActiveVersion++; Transform?.CanvasDirty(); } } }
         /// <summary>Scene handle; 0 after DontDestroyOnLoad.</summary>
@@ -177,8 +179,11 @@ namespace Unity360.Engine
             return has;
         }
         public bool HasChanged = true;
-        // Cached local-to-world matrix; invalidated down the hierarchy.
-        Matrix4x4 world;
+        // Cached local-to-world matrix and its inverse; invalidated down the hierarchy. Kept in an object of their own,
+        // made when first asked for: the 47,000 transforms of the first gameplay scene's PC census (prefab assets'
+        // hierarchies, the object pool's copies) were 3,400 active, and the two matrices were 128 of each one's ~244 bytes.
+        sealed class Mats { public Matrix4x4 World, Inverse; public int InverseVersion = -1; }
+        Mats mats;
         bool worldValid;
 
         /// <summary>Changes each time the cached world matrix is let go (colliders keep their shapes while it holds).</summary>
@@ -207,11 +212,12 @@ namespace Unity360.Engine
                 if (!worldValid)
                 {
                     var local = MathX.TRS(LocalPosition, LocalRotation, LocalScale);
-                    if (Parent == null) world = local;
-                    else MathX.MulAffine(in Parent.WorldRef, in local, out world);
+                    var m = mats ??= new Mats();
+                    if (Parent == null) m.World = local;
+                    else MathX.MulAffine(in Parent.WorldRef, in local, out m.World);
                     worldValid = true;
                 }
-                return world;
+                return mats.World;
             }
         }
 
@@ -219,16 +225,13 @@ namespace Unity360.Engine
         // run-and-gun parallax layer, every frame), InverseTransformPoint and the like inverted the whole 4x4 at each
         // ask, float work that is slow on the console (each float load and store a stall). The same arithmetic: the
         // same bits as before.
-        Matrix4x4 inverse;
-        int inverseVersion = -1;
-
         /// <summary>The world matrix in place (LocalToWorld without the copy of its 16 floats).</summary>
         public ref readonly Matrix4x4 WorldRef
         {
             get
             {
                 if (!worldValid) { var _ = LocalToWorld; }
-                return ref world;
+                return ref mats.World;
             }
         }
 
@@ -237,8 +240,9 @@ namespace Unity360.Engine
             get
             {
                 var m = LocalToWorld;
-                if (inverseVersion != WorldVersion) { MathX.Invert(m, out inverse); inverseVersion = WorldVersion; }
-                return inverse;
+                var c = mats;
+                if (c.InverseVersion != WorldVersion) { MathX.Invert(m, out c.Inverse); c.InverseVersion = WorldVersion; }
+                return c.Inverse;
             }
         }
 
@@ -260,32 +264,48 @@ namespace Unity360.Engine
         // Sized for the room (35,000 objects): growing by doubling through a scene load made large arrays that set off
         // full collections (rp13: the room's build spent 6% of its time in the table's growth).
         static readonly List<NObject> table = new List<NObject>(65536) { null };   // slot 0 = null
-        static readonly Stack<int> freeSlots = new Stack<int>();
-        static int nextRuntimeId = -2;          // run-time objects: negative ids, as Unity
-        static int nextAssetId = 2;             // loaded objects: positive ids
+        // Free slots taken oldest first: a slot's generation (below) then turns slowly.
+        static readonly Queue<int> freeSlots = new Queue<int>();
+        // An instance id names its slot: 2 * (slot + generation * IdSlots), positive for loaded objects and negative for
+        // run-time ones as Unity's, the slot's generation counted up at each reuse so an id is not given again (2,046
+        // generations a slot; slots are reused oldest first). A map from id to object was ~5 MB of the console's heap
+        // at the first gameplay scene (2026-12-10). Slots from IdSlots on (never seen) take odd ids from a counter and a map.
+        const int IdSlots = 1 << 19, IdGenerations = 2046;
+        static ushort[] generation = new ushort[65536];
+        static int nextOddId = 1;
+        static Dictionary<int, NObject> oddIds;
 
         public const int InstanceIdOffset = 4;
 
         public static T Register<T>(UObject managed, T rec, string name, bool persistent = false) where T : NObject
         {
-            int slot = freeSlots.Count > 0 ? freeSlots.Pop() : table.Count;
+            int slot = freeSlots.Count > 0 ? freeSlots.Dequeue() : table.Count;
             if (slot == table.Count) table.Add(rec); else table[slot] = rec;
             rec.Managed = managed;
             rec.Slot = slot;
             rec.Name = name ?? "";
             rec.Persistent = persistent;
-            rec.InstanceId = persistent ? (nextAssetId += 2) : (nextRuntimeId -= 2);
+            if (slot < IdSlots)
+            {
+                if (slot >= generation.Length) Array.Resize(ref generation, Math.Min(IdSlots, generation.Length * 2));
+                int g = generation[slot] = (ushort)(generation[slot] >= IdGenerations ? 1 : generation[slot] + 1);
+                int id = 2 * (slot + g * IdSlots);
+                rec.InstanceId = persistent ? id : -id;
+            }
+            else
+            {
+                nextOddId = nextOddId >= int.MaxValue - 2 ? 1 : nextOddId + 2;
+                rec.InstanceId = persistent ? nextOddId : -nextOddId;
+                (oddIds ??= new Dictionary<int, NObject>())[rec.InstanceId] = rec;
+            }
             rec.Block = (IntPtr)NativeMemory.AllocZeroed(8);
             ((int*)rec.Block)[0] = slot;
             ((int*)rec.Block)[1] = rec.InstanceId;
             managed.m_CachedPtr = rec.Block;
             rec.Handle = GCHandle.ToIntPtr(GCHandle.Alloc(managed, GCHandleType.Normal));
-            byId[rec.InstanceId] = rec;
             Typed.Add(rec);
             return rec;
         }
-
-        static readonly Dictionary<int, NObject> byId = new Dictionary<int, NObject>(65536);
 
         /// <summary>The record behind a live object, or null for null / destroyed objects.</summary>
         public static NObject Of(UObject o)
@@ -317,7 +337,13 @@ namespace Unity360.Engine
         public static NComponent Comp(UObject o) => Of(o) as NComponent;
         public static NTransform Tr(UObject o) => Of(o) as NTransform;
 
-        public static NObject ByInstanceId(int id) => byId.TryGetValue(id, out var r) ? r : null;
+        public static NObject ByInstanceId(int id)
+        {
+            if ((id & 1) != 0) return oddIds != null && oddIds.TryGetValue(id, out var o) ? o : null;
+            int slot = (int)(((uint)Math.Abs((long)id) >> 1) & (IdSlots - 1));
+            var r = slot < table.Count ? table[slot] : null;
+            return r != null && r.InstanceId == id ? r : null;
+        }
 
         /// <summary>Final release: Unity's managed object becomes "fake null".</summary>
         static readonly string traceRelease = Environment.GetEnvironmentVariable("U360_TRACE_RELEASE");
@@ -337,8 +363,8 @@ namespace Unity360.Engine
             rec.Block = IntPtr.Zero;
             FreeHandle(rec);
             table[rec.Slot] = null;
-            freeSlots.Push(rec.Slot);
-            byId.Remove(rec.InstanceId);
+            freeSlots.Enqueue(rec.Slot);
+            if ((rec.InstanceId & 1) != 0) oddIds?.Remove(rec.InstanceId);
             Typed.Remove(rec);
         }
 
@@ -352,8 +378,8 @@ namespace Unity360.Engine
             if (rec.Block != IntPtr.Zero) { NativeMemory.Free((void*)rec.Block); rec.Block = IntPtr.Zero; }
             FreeHandle(rec);
             table[rec.Slot] = null;
-            freeSlots.Push(rec.Slot);
-            byId.Remove(rec.InstanceId);
+            freeSlots.Enqueue(rec.Slot);
+            if ((rec.InstanceId & 1) != 0) oddIds?.Remove(rec.InstanceId);
             Typed.Remove(rec);
         }
 
@@ -622,6 +648,7 @@ namespace Unity360.Engine
         /// </summary>
         public static void Sweep()
         {
+            Tags.Sweep();
             if (dirty == 0) return;
             SweepList(colliders, 1);
             SweepList(spriteRenderers, 2);
@@ -641,6 +668,7 @@ namespace Unity360.Engine
         /// </summary>
         public static void CleanAll()
         {
+            Tags.CleanAll();
             dirty = 0xFF;
             Clean(colliders, 1);
             Clean(spriteRenderers, 2);
@@ -686,7 +714,7 @@ namespace Unity360.Engine
                 case NCanvas: dirty |= 4; dead[2]++; break;
                 case NCamera: dirty |= 8; dead[3]++; break;
                 case NBehaviour: dirty |= 16; dead[4]++; break;
-                case NGameObject: dirty |= 32; dead[5]++; break;
+                case NGameObject g: dirty |= 32; dead[5]++; Tags.Released(g); break;
                 case NSpriteMask: dirty |= 64; dead[6]++; break;
                 case NMeshRenderer: dirty |= 128; dead[7]++; break;
                 case NRigidbody2D: NTransform.HierarchyVersion++; break;

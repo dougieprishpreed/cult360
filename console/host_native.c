@@ -558,10 +558,20 @@ void u360_plat_textures_scene(int begin) {
     if (drawn_trace) fprintf(drawn_trace, "S %ld %d\n", frame_no, begin);
 }
 int u360_plat_textures_waited(void) { return 0; }
-/* The PC has room: U360_FREE_MB plays a console's figure (ChobFile's whole reads). */
+/* The PC has room: U360_FREE_MB plays a console's figure (ChobFile's whole reads). U360_CONSOLE_MB=n plays the
+ * console's as it changes: n MB for the player (the console's free memory when the player starts, less what the
+ * textures keep), less the player's linear memory in use (the collector's pages given back left out), so the
+ * engine's low-memory cuts (ChobFile.LowMemory) come as they would there. */
 int u360_plat_free_mb(void) {
-    static int mb = -1;
-    if (mb < 0) mb = getenv("U360_FREE_MB") ? atoi(getenv("U360_FREE_MB")) : 1024;
+    static int mb = -1, console_mb = -1;
+    if (mb < 0) {
+        mb = getenv("U360_FREE_MB") ? atoi(getenv("U360_FREE_MB")) : 1024;
+        console_mb = getenv("U360_CONSOLE_MB") ? atoi(getenv("U360_CONSOLE_MB")) : 0;
+    }
+    if (console_mb > 0) {
+        int used = (int)((u360_memory_kb() - u360_gc_memory(NULL, NULL)) / 1024u);
+        return console_mb - used > 0 ? console_mb - used : 0;
+    }
     return mb;
 }
 /* No output playing in real time here (the WAV takes what is mixed): the player mixes each frame's time. */

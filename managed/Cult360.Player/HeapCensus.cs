@@ -77,9 +77,22 @@ namespace Cult360.Player
         static void Owned(string key, object v)
         {
             if (!(v is string || v is byte[] || v is Unity360.Engine.ChobObject || v is int[] || v is float[])) return;
+            if (v is string str) Copy(key, str);
             key = v.GetType().Name + " <- " + key;
             owners.TryGetValue(key, out var x);
             owners[key] = (x.bytes + Size(v), x.n + 1);
+        }
+
+        // Strings by their text: how much a shared copy of each text would save, and which fields hold the copies.
+        static readonly Dictionary<string, (long copies, long bytes)> byText = new Dictionary<string, (long, long)>(StringComparer.Ordinal);
+        static readonly Dictionary<string, (long bytes, long n)> copiesBy = new Dictionary<string, (long bytes, long n)>();
+        static void Copy(string key, string s)
+        {
+            byText.TryGetValue(s, out var x);
+            byText[s] = (x.copies + 1, x.bytes + Size(s));
+            if (x.copies == 0) return;
+            copiesBy.TryGetValue(key, out var c);
+            copiesBy[key] = (c.bytes + Size(s), c.n + 1);
         }
 
         public static void Run(int frame)
@@ -118,17 +131,44 @@ namespace Cult360.Player
                     FieldInfo[] sf;
                     try { sf = t.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly); } catch { continue; }
                     foreach (var f in sf)
-                        ((t.FullName == "Unity360.Engine.AssetDb" && f.Name == "built") || (t.FullName == "Unity360.Engine.Objects" && (f.Name == "table" || f.Name == "byId")) ? late : roots).Add((t, f));
+                        ((t.FullName == "Unity360.Engine.AssetDb" && f.Name == "built") || (t.FullName == "Unity360.Engine.Objects" && (f.Name == "table" || f.Name == "generation")) ? late : roots).Add((t, f));
                 }
             }
             roots.AddRange(late);
+            // U360_CENSUS_FIRST=Type::field;...: those roots walked first, in that order (a subsystem's own share: what
+            // it reaches before anything else does)
+            if (Environment.GetEnvironmentVariable("U360_CENSUS_FIRST") is string firstList)
+            {
+                var first = new List<(Type t, FieldInfo f)>();
+                foreach (var want in firstList.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                    foreach (var r in roots.ToList())
+                        if (((r.t.FullName ?? r.t.Name) + "::" + r.f.Name).Contains(want)) { first.Add(r); roots.Remove(r); }
+                roots.InsertRange(0, first);
+            }
+            // U360_CENSUS_GOS=1: the GameObjects walked first, in three groups (prefab assets' own, inactive, active): what
+            // each kind of object holds before the static fields reach it
+            var walk = new List<(string key, Func<object> get)>();
+            if (Environment.GetEnvironmentVariable("U360_CENSUS_GOS") == "1")
+            {
+                var assets = new List<object>(); var inactive = new List<object>(); var active = new List<object>();
+                foreach (var go in Unity360.Engine.Typed.GameObjects)
+                    if (go != null && !go.Destroyed) (go.IsAsset ? assets : go.ActiveInHierarchy ? active : inactive).Add(go);
+                walk.Add(("<GameObjects of prefab assets>", () => assets));
+                walk.Add(("<inactive GameObjects>", () => inactive));
+                walk.Add(("<active GameObjects>", () => active));
+            }
+            foreach (var (t, f) in roots)
+            {
+                if (f.IsLiteral || f.FieldType.IsPrimitive) continue;
+                var ff = f;
+                walk.Add(((t.FullName ?? t.Name) + "::" + f.Name, () => ff.GetValue(null)));
+            }
             {
                 {
-                    foreach (var (t, f) in roots)
+                    foreach (var (key, get) in walk)
                     {
-                        if (f.IsLiteral || f.FieldType.IsPrimitive) continue;
                         object v;
-                        try { v = f.GetValue(null); } catch { continue; }
+                        try { v = get(); } catch { continue; }
                         if (v == null || seen.Contains(v)) continue;
                         long rb = 0, rn = 0, rs = 0;
                         Dictionary<string, long> dead = null;
@@ -169,7 +209,6 @@ namespace Cult360.Player
                             Children(o, seen, stack);
                         }
                         total += rb; objects += rn;
-                        string key = (t.FullName ?? t.Name) + "::" + f.Name;
                         byRoot[key] = (rb, rn);
                         typesByRoot[key] = rootTypes;
                         if (rs > 0) spritesByRoot[key] = rs;
@@ -177,17 +216,66 @@ namespace Cult360.Player
                     }
                 }
             }
+            foreach (var line in Unity360.Engine.ChobObject.FileLines(Unity360.Engine.AssetDb.LoadedFiles))
+                Console.WriteLine("HEAP file " + line);
             Console.WriteLine($"HEAP CENSUS frame {frame}: {objects} objects, ~{total >> 20} MB on a 32-bit heap reached from static fields; GC.GetTotalMemory {GC.GetTotalMemory(true) >> 20} MB (64-bit)");
             foreach (var kv in byRoot.OrderByDescending(k => k.Value.bytes).Take(40))
                 Console.WriteLine($"HEAP root {kv.Value.bytes / 1048576.0,8:0.00} MB {kv.Value.n,9}  {kv.Key}");
             // the biggest roots' own types (each object counted under the root that reached it first)
             foreach (var kv in byRoot.OrderByDescending(k => k.Value.bytes).Take(8))
-                foreach (var tv in typesByRoot[kv.Key].OrderByDescending(k => k.Value.bytes).Take(10))
+                foreach (var tv in typesByRoot[kv.Key].OrderByDescending(k => k.Value.bytes).Take(kv.Key.StartsWith("<") ? 45 : 10))
                     Console.WriteLine($"HEAP in {kv.Key}: {tv.Value.bytes / 1048576.0,7:0.00} MB {tv.Value.n,8}  {tv.Key.Name}");
             foreach (var kv in byType.OrderByDescending(k => k.Value.bytes).Take(50))
                 Console.WriteLine($"HEAP type {kv.Value.bytes / 1048576.0,8:0.00} MB {kv.Value.n,9}  {kv.Key.FullName}");
             foreach (var kv in owners.OrderByDescending(k => k.Value.bytes).Take(60))
                 Console.WriteLine($"HEAP owner {kv.Value.bytes / 1048576.0,7:0.00} MB {kv.Value.n,8}  {kv.Key}");
+            {
+                long all = byText.Values.Sum(v => v.bytes), copies = byText.Values.Sum(v => v.copies), once = 0;
+                foreach (var kv in byText) once += Size(kv.Key);
+                Console.WriteLine($"HEAP strings {copies} ({all / 1048576.0:0.00} MB), {byText.Count} texts ({once / 1048576.0:0.00} MB): "
+                    + $"one copy of each would save {(all - once) / 1048576.0:0.00} MB");
+                foreach (var kv in copiesBy.OrderByDescending(k => k.Value.bytes).Take(25))
+                    Console.WriteLine($"HEAP copies {kv.Value.bytes / 1048576.0,7:0.00} MB {kv.Value.n,8}  held by {kv.Key}");
+                foreach (var kv in byText.OrderByDescending(k => k.Value.bytes - Size(k.Key)).Take(15))
+                    Console.WriteLine($"HEAP text {(kv.Value.bytes - Size(kv.Key)) / 1048576.0,7:0.00} MB {kv.Value.copies,8} copies  \"{(kv.Key.Length > 60 ? kv.Key.Substring(0, 60) + "..." : kv.Key)}\"");
+            }
+            // The live GameObjects by the name of their hierarchy's root: what the scene, the prefab assets loaded and
+            // the objects the game made come to (asset: a prefab's own objects; active: active in the hierarchy)
+            {
+                var gos = new Dictionary<string, (int n, int active, int asset, int roots)>();
+                foreach (var go in Unity360.Engine.Typed.GameObjects)
+                {
+                    if (go == null || go.Destroyed) continue;
+                    var t = go.Transform;
+                    while (t?.Parent != null) t = t.Parent;
+                    string rn = (t?.GameObject?.Name ?? "?") + (go.IsAsset ? " [asset]" : go.DontDestroy ? " [kept]" : "");
+                    gos.TryGetValue(rn, out var c);
+                    gos[rn] = (c.n + 1, c.active + (go.ActiveInHierarchy ? 1 : 0), c.asset + (go.IsAsset ? 1 : 0), c.roots + (ReferenceEquals(t?.GameObject, go) ? 1 : 0));
+                }
+                Console.WriteLine($"HEAP gameobjects {gos.Values.Sum(v => v.n)} live: {gos.Values.Sum(v => v.active)} active, {gos.Values.Sum(v => v.asset)} in prefab assets");
+                foreach (var kv in gos.OrderByDescending(k => k.Value.n).Take(40))
+                    Console.WriteLine($"HEAP gos {kv.Value.n,7} ({kv.Value.active} active) in {kv.Value.roots} hierarchies named {kv.Key}");
+                // the biggest non-asset roots' children by name: what a pool or the game's prefab holds
+                var below = new Dictionary<string, Dictionary<string, (int copies, int gos)>>();
+                foreach (var go in Unity360.Engine.Typed.GameObjects)
+                {
+                    if (go == null || go.Destroyed || go.IsAsset) continue;
+                    var t = go.Transform;
+                    if (t == null) continue;
+                    var child = t; var top = t.Parent;
+                    if (top == null) continue;
+                    while (top.Parent != null) { child = top; top = top.Parent; }
+                    string rn = top.GameObject?.Name ?? "?";
+                    if (rn != "ObjectPool" && rn != "Game Prefab" && rn != "Death Scene") continue;
+                    string cn = (child.GameObject?.Name ?? "?").Replace("(Clone)", "").Trim();
+                    if (!below.TryGetValue(rn, out var m)) below[rn] = m = new Dictionary<string, (int, int)>();
+                    m.TryGetValue(cn, out var c);
+                    m[cn] = (c.copies + (ReferenceEquals(child, t) ? 1 : 0), c.gos + 1);
+                }
+                foreach (var kv in below)
+                    foreach (var cv in kv.Value.OrderByDescending(x => x.Value.gos).Take(25))
+                        Console.WriteLine($"HEAP under {kv.Key}: {cv.Value.gos,6} GameObjects in {cv.Value.copies,4} copies of {cv.Key}");
+            }
             foreach (var kv in spritesByRoot.OrderByDescending(k => k.Value).Take(12))
                 Console.WriteLine($"HEAP sprites {kv.Value,7} reached first from {kv.Key}");
             foreach (var kv in deadByRoot.OrderByDescending(k => k.Value.Values.Sum()).Take(20))

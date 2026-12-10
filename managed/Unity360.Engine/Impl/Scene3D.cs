@@ -437,8 +437,11 @@ namespace Unity360.Engine
             if (ms == null) return 2000;
             if (ms.RenderQueue >= 0) return ms.RenderQueue;
             if (ms.QueueKeyVersion == ms.Version && ReferenceEquals(ms.QueueKeyShader, ms.Shader)) return ms.QueueCached;
+            // the shader's own Queue tag (ShaderFacts); without it a guess from the name: Spine's skeletons
+            // (Transparent) were drawn opaque, their atlases' clear texels black boxes (run 10's menu)
+            var facts = ShaderFacts.Of(ms.Shader);
             var shader = ms.Shader != null ? Objects.Of(ms.Shader)?.Name ?? "" : "";
-            int q = ms.Keywords.Contains("TRANSPARENT") || shader.StartsWith("Particles", StringComparison.Ordinal) || shader.StartsWith("Sprites", StringComparison.Ordinal)
+            int q = facts != null ? facts.Queue : ms.Keywords.Contains("TRANSPARENT") || shader.StartsWith("Particles", StringComparison.Ordinal) || shader.StartsWith("Sprites", StringComparison.Ordinal)
                 || shader.StartsWith("UI/", StringComparison.Ordinal) || shader.StartsWith("TextMeshPro", StringComparison.Ordinal) || shader.Contains("Transparent")
                 ? 3000 : 2000;
             ms.QueueCached = q; ms.QueueKeyVersion = ms.Version; ms.QueueKeyShader = ms.Shader;

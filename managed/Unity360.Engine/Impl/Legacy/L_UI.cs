@@ -150,7 +150,7 @@ namespace Unity360.Engine
 
         public static bool L_UnityEngine_CanvasGroup__get_interactable(CanvasGroup self) => CG(self)?.Interactable ?? true;
 
-        public static void L_UnityEngine_CanvasGroup__set_interactable(CanvasGroup self, bool value) { var g = CG(self); if (g != null) g.Interactable = value; }
+        public static void L_UnityEngine_CanvasGroup__set_interactable(CanvasGroup self, bool value) { var g = CG(self); g?.SetInteractable(value); }
 
         public static bool L_UnityEngine_CanvasGroup__get_blocksRaycasts(CanvasGroup self) => CG(self)?.BlocksRaycasts ?? true;
 
@@ -158,7 +158,7 @@ namespace Unity360.Engine
 
         public static bool L_UnityEngine_CanvasGroup__get_ignoreParentGroups(CanvasGroup self) => CG(self)?.IgnoreParentGroups ?? false;
 
-        public static void L_UnityEngine_CanvasGroup__set_ignoreParentGroups(CanvasGroup self, bool value) { var g = CG(self); if (g != null) g.IgnoreParentGroups = value; }
+        public static void L_UnityEngine_CanvasGroup__set_ignoreParentGroups(CanvasGroup self, bool value) { var g = CG(self); g?.SetIgnoreParentGroups(value); }
 
         public static void L_UnityEngine_CanvasRenderer__INTERNAL_CALL_SetColor(CanvasRenderer self, ref Color color) { var r = CR(self); if (r != null) r.Color = color; }
 

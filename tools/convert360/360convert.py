@@ -148,6 +148,7 @@ def main():
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
         try:
             run_step(log, "[1/6] Scenes and objects", "convert_objects", ["--game", game, "--out", data])
+            run_step(log, "[1/6] Shaders' render states", "convert_shaders", ["--game", game, "--out", data, "--workers", str(workers)])
             run_step(log, "[2/6] Textures", "convert_textures", ["--game", game, "--out", data])
             run_step(log, "[3/6] Textures for the console", "convert_console", ["--data", data, "--workers", str(workers)])
             run_step(log, "[4/6] Sounds", "convert_audio", ["--game", game, "--out", data])

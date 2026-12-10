@@ -86,6 +86,7 @@ namespace Unity360.Engine
                     paths[name] = f;
                 }
             ReadLongNames(objects);
+            ShaderFacts.Load(objects);
             var ggm = File("globalgamemanagers");
             foreach (var o in ggm.All())
             {

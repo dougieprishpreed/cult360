@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using Unity360.Engine;
 using UnityEngine;
@@ -83,6 +84,10 @@ namespace Cult360.Player
         /// pose was made again and its bones' matrices' translations (the trapdoor's leaves stayed shut on the console, rp16).</summary>
         static readonly string traceSkin = Environment.GetEnvironmentVariable("U360_TRACE_SKIN");
         static int traceDrawFrame = -1;
+        /// <summary>U360_TRACE_MODES=1: with each DRAW3D line, the draws of those 300 frames by shader, kind, queue and flags
+        /// (what ShaderFacts made of each shader: 4 blended, 8 additive, 1024 premultiplied, 2 cutout, 512 depth written).</summary>
+        static readonly bool traceModes = Environment.GetEnvironmentVariable("U360_TRACE_MODES") == "1";
+        static readonly Dictionary<(Shader, int, int, int), int> modeCounts = new Dictionary<(Shader, int, int, int), int>();
         static readonly float offsetOverride = float.TryParse(Environment.GetEnvironmentVariable("U360_PS1_OFFSET"), System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out float oo) ? oo : -1f;
         static readonly Dictionary<Shader, bool> ps1Offset = new Dictionary<Shader, bool>();
@@ -289,6 +294,48 @@ namespace Cult360.Player
             return k;
         }
 
+        /// <summary>
+        /// Flags from the shader's own render state (ShaderFacts, tools/convert_shaders.py): RenderType TransparentCutout
+        /// clips by alpha at the material's _Cutoff (2: Cult of the Lamb's UberShader, its props and sprites drawn as
+        /// meshes, opaque in the Geometry queue); a pass that blends (4), adding (8: One or SrcAlpha onto One) or
+        /// premultiplied (1024: One, OneMinusSrcAlpha: Spine's skeletons, unless _STRAIGHT_ALPHA_INPUT); a blended pass
+        /// writing depth (512). Run 10's menu without them: the Lamb's parts, the candles and the sigil behind the Lamb
+        /// drew their atlases' clear texels as black boxes, the floating motes as black squares.
+        /// </summary>
+        static int FactFlags(MaterialState ms)
+        {
+            var sf = ShaderFacts.Of(ms.Shader);
+            if (sf == null) return 0;
+            int k = sf.Cutout ? 2 : 0;
+            int src = sf.SrcBlend(ms), dst = sf.DstBlend(ms);
+            if (src < 0 || dst < 0 || (src == 1 && dst == 0)) return k;   // not known, or opaque
+            k |= 4;
+            if (dst == 1) k |= 8;
+            else if (src == 1 && dst == 10 && PremultipliedTextures(ms)) k |= 1024;
+            if (sf.ZWrite(ms) == 1) k |= 512;
+            return k;
+        }
+
+        /// <summary>
+        /// One, OneMinusSrcAlpha with textures premultiplied already: Spine's skeleton shaders (unless the material's
+        /// _STRAIGHT_ALPHA_INPUT) and Particles/Alpha Blended Premultiply. Most of the game's 87 One/OneMinusSrcAlpha
+        /// shaders premultiply in their own fragment code (UI/Default, Sprites/Default, TextMesh Pro, Amplify's sprite
+        /// shaders): their textures are straight, so mode 46 would add their clear texels' colour (a soft glow drawn as
+        /// a solid rectangle).
+        /// </summary>
+        static bool PremultipliedTextures(MaterialState ms)
+        {
+            if (!premulShaders.TryGetValue(ms.Shader, out bool pm))
+            {
+                string n = Objects.Of(ms.Shader)?.Name ?? "";
+                pm = n.StartsWith("Spine/", StringComparison.Ordinal) || n.Contains("Skeleton", StringComparison.Ordinal)
+                    || n == "Legacy Shaders/Particles/Alpha Blended Premultiply";
+                premulShaders[ms.Shader] = pm;
+            }
+            return pm && !ms.Keywords.Contains("_STRAIGHT_ALPHA_INPUT");
+        }
+        static readonly Dictionary<Shader, bool> premulShaders = new Dictionary<Shader, bool>();
+
         static void Env(Scene3D.View v, float* e)
         {
             var amb = Scene3D.AmbientLinear;   // linear, as the lights (u360_draw3d.inc)
@@ -348,6 +395,7 @@ namespace Cult360.Player
             {
                 flags = ShaderFlags(ms.Shader);
                 if (ms.Keywords.Contains("CUTOUT") || ms.Keywords.Contains("_ALPHATEST_ON")) flags |= 2;
+                flags |= FactFlags(ms);
                 ms.HostFlags = flags; ms.HostFlagsVersion = ms.Version; ms.HostFlagsShader = ms.Shader;
             }
             if (d.Queue >= 2500) flags |= 4;
@@ -388,12 +436,18 @@ namespace Cult360.Player
             // hid its light behind its own back faces (rp07)
             if ((d.Kind == 0 || d.Kind == 3) && d.Pass == 0 && ms != null && ms.Keywords.Contains("BFC") && ms.Floats.TryGetValue(culId, out var cul))
                 a[39] = cul >= 1.5f ? 1 : cul >= 0.5f ? 2 : 0;
-            if (traceDraw != null && d.Name != null && d.Name.Contains(traceDraw, StringComparison.Ordinal) && Unity360.Engine.Clock.FrameCount != traceDrawFrame)
+            if (traceDraw != null && d.Name != null && d.Name.Contains(traceDraw, StringComparison.Ordinal) && (Unity360.Engine.Clock.FrameCount >= traceDrawFrame + 60 || Unity360.Engine.Clock.FrameCount < traceDrawFrame))
             {
                 traceDrawFrame = Unity360.Engine.Clock.FrameCount;
                 Unity360.Engine.Log.Line($"TRACE draw frame {traceDrawFrame} {d.Name}: kind {d.Kind} pass {d.Pass} queue {d.Queue} flags {flags} tex {tex} ({d.Texture?.name} {d.Texture?.width}x{d.Texture?.height}) "
                     + $"colour {f[34]:0.00},{f[35]:0.00},{f[36]:0.00},{f[37]:0.00} cutoff {f[5]:0.000} mesh {(d.Mesh != null ? d.Mesh.Vertices.Length + " verts v" + d.Mesh.Version : "own " + (d.Vertices?.Length ?? 0))} "
                     + $"distance {Math.Sqrt(d.Distance):0.00} order {d.SortLayer}/{d.SortOrder}/{d.Sequence} snap {f[38]} offset {f[43]}");
+            }
+            if (traceModes)
+            {
+                var mk = (ms?.Shader, d.Kind, d.Queue, flags);
+                modeCounts.TryGetValue(mk, out int mc);
+                modeCounts[mk] = mc + 1;
             }
             if (d.Mesh != null)
             {
@@ -551,6 +605,12 @@ namespace Cult360.Player
             Console.WriteLine($"DRAW3D last {partsFrames} frames: {parts[6] * k:0.0} ms/frame: views {parts[0] * k:0.0}, opaque {parts[1] * k:0.0}, transparent {parts[2] * k:0.0} "
                 + $"(skinned poses {parts[3] * k:0.0}), ui items {parts[4] * k:0.0}, end {parts[5] * k:0.0}; a frame {kinds[0] / (double)partsFrames:0} meshes, {kinds[3] / (double)partsFrames:0} skinned, "
                 + $"{kinds[2] / (double)partsFrames:0} canvas, {kinds[1] / (double)partsFrames:0} sprites, {kinds[5] / (double)partsFrames:0} lines/particles, {uiItems / (double)partsFrames:0} ui items");
+            if (traceModes)
+            {
+                foreach (var kv in modeCounts.OrderByDescending(x => x.Value).Take(40))
+                    Console.WriteLine($"DRAW3D mode {kv.Value / (double)partsFrames,7:0.0} a frame: {(Objects.Of(kv.Key.Item1)?.Name ?? "(no shader)")} kind {kv.Key.Item2} queue {kv.Key.Item3} flags {kv.Key.Item4}");
+                modeCounts.Clear();
+            }
             Array.Clear(parts); Array.Clear(kinds); uiItems = 0; partsFrames = 0;
         }
     }

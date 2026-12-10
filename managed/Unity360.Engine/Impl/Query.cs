@@ -159,12 +159,40 @@ namespace Unity360.Engine
             }
         }
 
+        /// <summary>
+        /// GameObject.FindWithTag / FindGameObjectsWithTag: the tag's own list (Tags), not a walk of every object.
+        /// IntroRoomMusicController.Update asks FindGameObjectWithTag every frame: the walk of ~48k objects was 38% of
+        /// the first gameplay scene's frame on the host (hn57), most of it memory misses on the console.
+        /// </summary>
         public static GameObject[] WithTag(string tag, bool first)
         {
             var r = new List<GameObject>();
-            foreach (var g in Typed.GameObjects)
-                if (g.Tag == tag && g.ActiveInHierarchy) { r.Add((GameObject)g.Managed); if (first) break; }
+            if (tag == null || tag == "Untagged")
+            {
+                foreach (var g in Typed.GameObjects)
+                    if (g.Tag == "Untagged" && g.ActiveInHierarchy) { r.Add((GameObject)g.Managed); if (first) break; }
+                return r.ToArray();
+            }
+            var list = Tags.Of(tag);
+            if (list != null)
+                foreach (var g in list)
+                    if (!g.Destroyed && g.ActiveInHierarchy) { r.Add((GameObject)g.Managed); if (first) break; }
+            if (checkTags) CheckTag(tag, first, r);
             return r.ToArray();
+        }
+
+        // U360_CHECK_TAGS=1: every tag lookup against the walk of every object (the same objects found, any order)
+        static readonly bool checkTags = Environment.GetEnvironmentVariable("U360_CHECK_TAGS") == "1";
+        static int tagChecks, tagMismatches;
+        static void CheckTag(string tag, bool first, List<GameObject> got)
+        {
+            var all = new List<GameObject>();
+            foreach (var g in Typed.GameObjects) if (g.Tag == tag && g.ActiveInHierarchy) all.Add((GameObject)g.Managed);
+            bool ok = first ? (got.Count == 0) == (all.Count == 0) && (got.Count == 0 || all.Contains(got[0]))
+                            : got.Count == all.Count && all.TrueForAll(got.Contains);
+            tagChecks++;
+            if (!ok && tagMismatches++ < 20) Log.Line($"TAGS mismatch: {tag} first={first}: index {got.Count}, walk {all.Count}");
+            if (tagChecks % 2000 == 0) Log.Line($"TAGS {tagChecks} lookups checked, {tagMismatches} differ");
         }
 
         /// <summary>GameObject.Find: a name, or a path from a root ("/A/B" or "A/B").</summary>
@@ -173,10 +201,11 @@ namespace Unity360.Engine
             if (string.IsNullOrEmpty(path)) return null;
             bool rooted = path.StartsWith("/");
             string[] parts = path.Trim('/').Split('/');
+            string last = parts[parts.Length - 1];
             foreach (var g in Typed.GameObjects)
             {
-                if (!g.ActiveInHierarchy) continue;
-                if (g.Name != parts[parts.Length - 1]) continue;
+                // The name first: a cheap compare, where the active check can walk the parents of each of ~48k objects
+                if (g.Name != last || !g.ActiveInHierarchy) continue;
                 var t = g.Transform;
                 bool ok = true;
                 for (int i = parts.Length - 2; i >= 0; i--)
@@ -202,6 +231,58 @@ namespace Unity360.Engine
                 t = next;
             }
             return (Transform)t.Managed;
+        }
+    }
+
+    /// <summary>
+    /// The GameObjects of each tag but Untagged, in the order they took it. A tag change moves the object between lists;
+    /// a destroyed one stays until its list is next read or swept (Typed's way: one pass for a batch of destroys).
+    /// </summary>
+    public static class Tags
+    {
+        static readonly Dictionary<string, List<NGameObject>> byTag = new Dictionary<string, List<NGameObject>>(StringComparer.Ordinal);
+        static readonly Dictionary<string, int> dead = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        internal static void Moved(NGameObject g, string from, string to)
+        {
+            if (from != "Untagged" && byTag.TryGetValue(from, out var l)) l.Remove(g);
+            if (to != "Untagged")
+            {
+                if (!byTag.TryGetValue(to, out l)) byTag[to] = l = new List<NGameObject>();
+                l.Add(g);
+            }
+        }
+
+        internal static void Released(NGameObject g)
+        {
+            if (g.Tag == "Untagged") return;
+            dead.TryGetValue(g.Tag, out int n);
+            dead[g.Tag] = n + 1;
+        }
+
+        /// <summary>The tag's list, destroyed objects dropped; null when no object took the tag.</summary>
+        public static List<NGameObject> Of(string tag)
+        {
+            bool hadDead = dead.Count > 0 && dead.Remove(tag);
+            if (!byTag.TryGetValue(tag, out var l)) return null;
+            if (hadDead) l.RemoveAll(x => x.Destroyed);
+            return l;
+        }
+
+        /// <summary>At a frame's start: lists that gathered many destroyed objects drop them (none is read then).</summary>
+        internal static void Sweep()
+        {
+            if (dead.Count == 0) return;
+            List<string> drop = null;
+            foreach (var kv in dead)
+                if (!byTag.TryGetValue(kv.Key, out var l) || kv.Value >= 256 || kv.Value * 2 >= l.Count) (drop ??= new List<string>()).Add(kv.Key);
+            if (drop != null) foreach (var t in drop) Of(t);
+        }
+
+        internal static void CleanAll()
+        {
+            foreach (var kv in byTag) if (dead.ContainsKey(kv.Key)) kv.Value.RemoveAll(x => x.Destroyed);
+            dead.Clear();
         }
     }
 

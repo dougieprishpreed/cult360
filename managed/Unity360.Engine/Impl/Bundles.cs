@@ -54,7 +54,7 @@ namespace Unity360.Engine
             var rec = Objects.Register(managed, new NBundle { BundleName = name, Main = main, Manifest = manifest }, Tree.Str(manifest.Tree, "m_Name"), persistent: true);
             foreach (var e in Tree.List(manifest.Tree, "m_Container"))
                 if (e is List<object> pair && pair.Count == 2 && pair[0] is string p)
-                    rec.Container.Add((p, Tree.Ptr(pair[1], "asset")));
+                    rec.Container.Add((SharedStrings.Get(p), Tree.Ptr(pair[1], "asset")));
             rec.SceneBundle = Tree.Bool(manifest.Tree, "m_IsStreamedSceneAssetBundle");
             if (rec.SceneBundle)
             {
