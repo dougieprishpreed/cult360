@@ -49,7 +49,7 @@ void u360_plat_host_stats(unsigned* out, int n);
 int u360_plat_pad(int index, u360_pad* out);
 /* U360_STORE_CHECK (console/w2c2/w2c2_base.h): the guest stored count bytes at address, outside its linear memory of
  * memory bytes, from the generated code at caller. The platform logs it and does not return (the store is not made). */
-void u360_plat_wild_store(unsigned address, unsigned count, unsigned memory, void* caller);
+void u360_plat_wild_store(unsigned address, unsigned count, unsigned memory, void* caller);   /* count 0: not known */
 /* A vertex as the GPU reads it (24 bytes): position in screen pixels from
  * the bottom left, uv, the vertex colour and the item's blend colour, 8 bits
  * each by address (r g b a). The shaders take texel * colour * blend for

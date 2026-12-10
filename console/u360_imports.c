@@ -1761,6 +1761,18 @@ __attribute__((noinline, cold)) void u360_store_out_of_range(U32 address, U32 co
     if (count <= u360_store_limit && address <= u360_store_limit - count) return;
     u360_plat_wild_store(address, count, u360_store_limit, caller);
 }
+#ifdef U360_MEMORY_MB
+/* The console's form (w2c2_base.h): a store past the reservation's end. Its count isn't passed (0), so the stores of
+ * one function share the call; the caller names the function. */
+__attribute__((noinline, cold, noreturn)) void u360_wild_store(U32 address) {
+    void* caller = __builtin_return_address(0);
+    srt_stats st;
+    srt_get_stats(&st);
+    u360_plat_wild_store(address, 0, st.memory_bytes > 0xFFFFFFFFu ? 0xFFFFFFFFu : (U32)st.memory_bytes, caller);
+    for (;;) {
+    }
+}
+#endif
 #endif
 
 /* Called on the guest's thread before the player starts (host_native: U360_STACK_REPORT paints the stack here, so

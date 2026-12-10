@@ -159,6 +159,7 @@ static unsigned fold_items_now() {
     return n;
 }   // the collector's pages: calls, and times textures made room
 extern "C" void srt_get_stats(void* out);
+extern "C" uint8_t* srt_mem_ptr(uint32_t ptr);
 
 // The boot trace: until BOOT_TRACE_FRAMES frames have been presented the log is written and synced every 100 ms (it
 // was every 2 s), and the boot's file opens, its first images and frames and any sharp change of free memory are
@@ -4875,6 +4876,49 @@ void install_fault_handler() {
 }
 }  // namespace
 
+// ------------------------------------------------------------ the game thread's stack
+// xsdk docs/HARDWARE.md (milestone 40): a stack overflow hangs the whole console, with a fault handler or without
+// (the kernel has nowhere to put the exception record). The game thread's 16 MB (less 1 MB) are painted when it starts (the
+// player's start hook, on that thread, a few frames below its top) and the watchdog finds the deepest page written
+// since: a stack running away shows in watch.txt before the console stops. PC boots reach 17-20 KB.
+#define GAME_STACK_MB 16
+extern "C" void (*u360_guest_start_hook)(void);
+static volatile uint32_t g_stack_top = 0, g_stack_floor = 0, g_stack_low = 0;
+static const uint32_t STACK_PAINT = 0xCDCDCDCDu;
+static void paint_game_stack() {
+    volatile char here = 0;
+    const uint32_t top = (uint32_t)(uintptr_t)&here;
+    // 1 MB short of the bottom: whatever the thread keeps above its first frame (its TLS) stays outside the paint
+    const uint32_t floor = (top - (GAME_STACK_MB << 20) + (1u << 20)) & ~4095u;
+    const uint32_t low = (top - (64u << 10)) & ~4095u;
+    memset((void*)(uintptr_t)floor, 0xCD, low - floor);
+    __sync_synchronize();   // the paint before the marks the watchdog reads
+    g_stack_top = top;
+    g_stack_floor = floor;
+    g_stack_low = low;
+}
+// The deepest page written so far, in KB below the start: pages below the last mark that hold any word not the paint
+// (a frame may leave some of its words unwritten, so a clean page is passed over if any of the 16 below it is used).
+static unsigned game_stack_kb() {
+    const uint32_t floor = g_stack_floor, top = g_stack_top;
+    uint32_t low = g_stack_low;
+    if (!floor) return 0;
+    for (;;) {
+        uint32_t used = 0;
+        for (uint32_t page = low - 4096; page >= floor && page + 16 * 4096 >= low; page -= 4096) {
+            const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)page;
+            for (int i = 0; i < 1024; i += 8)
+                if (w[i] != STACK_PAINT) { used = page; break; }
+            if (used) break;
+            if (page - 4096 < floor) break;
+        }
+        if (!used) break;
+        low = used;
+    }
+    g_stack_low = low;
+    return (top - low) >> 10;
+}
+
 // ------------------------------------------------------------ the watchdog
 // game:\watch.txt: a line every 250 ms from a thread of its own (hardware thread 1) until frame 300, written with the
 // kernel's own file calls: no lock, no malloc, no stdio of the log's. The fourth console run's log stopped 2 s after
@@ -4915,10 +4959,11 @@ static void* watchdog(void*) {
         srt_get_stats(&st);
         int n = snprintf(line, sizeof(line),
                          "%u ms: frame %u; game thread: %s; log writer: %s (tick %u); %u MB free; collector commits %u, "
-                         "decommits %u; wasi calls %u, output %u KB; reads %u, opens %u; log lock %s, renderer lock %s\r\n",
+                         "decommits %u; wasi calls %u, output %u KB; reads %u, opens %u; log lock %s, renderer lock %s; "
+                         "game stack %u KB\r\n",
                          ms, g_frames_seen, (const char*)g_stage, (const char*)g_logw_stage, g_logw_ticks, free_mb,
                          g_gc_commits, g_gc_decommits, (unsigned)st.wasi_calls, (unsigned)(st.stdout_bytes >> 10), g_io_reads,
-                         g_io_opens, log_free ? "free" : "held", gpu_free ? "free" : "held");
+                         g_io_opens, log_free ? "free" : "held", gpu_free ? "free" : "held", game_stack_kb());
         if (n > 0) watch_write(line, (unsigned)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
         if (g_frames_seen >= 300) {
             static const char done[] = "frame 300: the watchdog stops\r\n";
@@ -4939,9 +4984,9 @@ static void* watchdog(void*) {
 // address (default.map names the function), then the game thread waits for the power button.
 extern "C" void u360_plat_wild_store(unsigned address, unsigned count, unsigned memory, void* caller) {
     g_stage = "stopped: a store outside the wasm memory";
-    logf("WILD STORE: the guest stored %u bytes at 0x%08x, outside its %u KB linear memory, from 0x%08x (default.map "
-         "names it); the game thread stops here, before the store", count, address, memory >> 10,
-         (unsigned)(uintptr_t)caller);
+    logf("WILD STORE: the guest stored at 0x%08x (%u bytes; 0: not known), past the %u MB reservation (memory %u KB), "
+         "from 0x%08x (default.map names its function); the game thread stops here, before the store", address, count,
+         (unsigned)U360_MEMORY_MB, memory >> 10, (unsigned)(uintptr_t)caller);
     flush_log(true);
     if (g_watch_file) {
         char line[200];
@@ -5055,10 +5100,30 @@ int main() {
     // Its own data segments file, so a test build from another wasm build sits beside the play build.
     u360_player_data_at("game:/GameData/PLAYER_TEST.DAT");
 #endif
-    if (u360_prepare("game:/", argc, argv, 448) != 0) {
+    if (u360_prepare("game:/", argc, argv, U360_MEMORY_MB) != 0) {
         logf("player set-up failed");
         flush_log();
         return 1;
+    }
+    {
+        // The store check (w2c2_base.h) masks each store's address to 512 MB, so a wild one lands in the linear
+        // memory's reservation or in this guard behind it: reserved pages, never committed, which fault. Without the
+        // guard (its range taken), the masked store may land in whatever lies there (the title's own memory).
+        struct { unsigned long long memory, capacity, stdout_bytes, wasi_calls; } st;
+        srt_get_stats(&st);
+        const uint32_t base = (uint32_t)(uintptr_t)srt_mem_ptr(0), end = 512u << 20;
+        const uint32_t reserved = (uint32_t)st.capacity;
+        uint32_t guard = 0;
+        if (reserved < end) {
+            void* p = (void*)(uintptr_t)(base + reserved);
+            uint32_t size = end - reserved;
+            const NTSTATUS s = NtAllocateVirtualMemory(&p, &size, MEM_RESERVE, PAGE_READWRITE, 0);
+            if (NT_SUCCESS(s) && (uint32_t)(uintptr_t)p == base + reserved) guard = size;
+            else logf("linear memory: no guard at 0x%08X (0x%08X): a masked wild store may land there",
+                      (unsigned)(base + reserved), (unsigned)s);
+        }
+        logf("linear memory at 0x%08X: %u MB reserved, a %u MB guard behind it; stores masked to 512 MB",
+             (unsigned)base, (unsigned)(reserved >> 20), (unsigned)(guard >> 20));
     }
     memory_mb(&f, &t);
     logf("player module ready: %u MB free", f);
@@ -5117,7 +5182,8 @@ int main() {
     g_stage = "game";
     u360_frame_drain = 0;   // the log thread drains the player's output instead
     g_player_started = true;
-    int code = u360_start(16, 0);
+    u360_guest_start_hook = paint_game_stack;
+    int code = u360_start(GAME_STACK_MB, 0);
     save_drain();
     memory_mb(&f, &t);
     logf("player exit %d after %u frames; memory %u MB free, player %u MB", code, g_frames, f, u360_memory_kb() / 1024);

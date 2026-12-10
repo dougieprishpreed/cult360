@@ -46,8 +46,10 @@ add_library(u360_player STATIC ${PLAYER_SOURCES}
 target_include_directories(u360_player PRIVATE "${CONSOLE}/w2c2"
     "${U360_RUNTIME}/runtime/include" "${U360_RUNTIME}/runtime/src" "${U360_RUNTIME}/third_party/w2c2/w2c2"
     "${U360_PLAYER_C}" "${CONSOLE}")
-# U360_STORE_CHECK: every guest store's address checked against the linear memory's size (console/w2c2/w2c2_base.h)
-target_compile_definitions(u360_player PRIVATE W2C2_HOST_MEMORY U360_STORE_CHECK)
+# U360_STORE_CHECK: every guest store's address masked to 512 MB, the linear memory's reservation, U360_MEMORY_MB
+# (main.cpp reserves that much), and a guard behind it (console/w2c2/w2c2_base.h).
+set(U360_MEMORY_MB 448 CACHE STRING "the linear memory's reservation in MB (main.cpp, the store check)")
+target_compile_definitions(u360_player PRIVATE W2C2_HOST_MEMORY U360_STORE_CHECK U360_MEMORY_MB=${U360_MEMORY_MB})
 # No unwind tables for the C: nothing unwinds through it (the runtime traps with longjmp; an uncaught
 # exception ends the title either way), and they were 10 MB of the image the console keeps in memory.
 target_compile_options(u360_player PRIVATE ${COMMON_FLAGS} -std=gnu99 -w -fno-asynchronous-unwind-tables -fno-unwind-tables)
@@ -56,11 +58,26 @@ target_compile_options(u360_player PRIVATE ${COMMON_FLAGS} -std=gnu99 -w -fno-as
 # resident. Off by default: the first build with it stopped at start-up on the console (hw31).
 file(GLOB PLAYER_COLD "${U360_PLAYER_C}/*_cold.c")
 set(U360_COLD_OPTIONS "-Os" CACHE STRING "the rarely-run files' options (build.sh: U360_COLD_OPTIONS)")
-set_source_files_properties(${PLAYER_COLD} PROPERTIES COMPILE_OPTIONS "${U360_COLD_OPTIONS}")
+# Each translated file one .text section (U360_FILE_SECTIONS, default ON). .text is over 150 MB and a branch reaches
+# 32 MB, so ld sends far calls through trampolines of its own (lis, addi, mtctr, bctr) at the end of the calling
+# input section, one per section and target. With a section per function build 39 had 1,008,319 far calls through
+# ~805,000 trampolines (13 MB); its files hold 224,405 file-and-target pairs.
+option(U360_FILE_SECTIONS "the translated player's files each one .text section" ON)
+set(PLAYER_WARM ${PLAYER_SOURCES})
+if(PLAYER_COLD)
+    list(REMOVE_ITEM PLAYER_WARM ${PLAYER_COLD})
+endif()
+set(PLAYER_COLD_OPTIONS ${U360_COLD_OPTIONS})
+if(U360_FILE_SECTIONS)
+    list(APPEND PLAYER_COLD_OPTIONS -fno-function-sections)
+    set_source_files_properties(${PLAYER_WARM} PROPERTIES COMPILE_OPTIONS "-fno-function-sections")
+endif()
+set_source_files_properties(${PLAYER_COLD} PROPERTIES COMPILE_OPTIONS "${PLAYER_COLD_OPTIONS}")
 
 add_executable(cult360 "${CONSOLE}/xsdk/main.cpp" "${CONSOLE}/xsdk/big_alloc.c" "${CONSOLE}/xsdk/probe64.c"
     "${CONSOLE}/xsdk/probe64_raw.S" "${U360_SHADERS}/u360_shaders.c")
 target_include_directories(cult360 PRIVATE "${CONSOLE}" "${U360_SHADERS}")
+target_compile_definitions(cult360 PRIVATE U360_MEMORY_MB=${U360_MEMORY_MB})
 target_include_directories(cult360 SYSTEM PRIVATE
     "${VULKAN4XENON}/include" "${VULKAN4XENON}/third_party/vulkan-headers/include")
 target_compile_options(cult360 PRIVATE ${COMMON_FLAGS})

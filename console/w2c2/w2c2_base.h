@@ -1188,13 +1188,35 @@ wasmAtomicCheckAccess(
 #define wasmAtomicCheckAccess(memory, address, size) ((void)0)
 #endif
 
-/* cult360 (U360_STORE_CHECK): every store's address against the linear memory's size. The console runs titles in
+/* cult360 (U360_STORE_CHECK): every store's address against the linear memory. The console runs titles in
  * supervisor mode and adds the guest address to the memory's base unchecked, so a store outside the memory wrote into
- * whatever lies there (the kernel's memory included: a whole-console freeze, nothing logged) where the PC faults. The
- * size is cached (u360_store_limit, never below 8); a store past it calls u360_store_out_of_range, which re-reads the
- * size (the memory grew) and, if the store is still outside, has the platform log it with its caller and stop the
- * thread before it writes. */
-#ifdef U360_STORE_CHECK
+ * whatever lies there (the kernel's memory included: a whole-console freeze, nothing logged) where the PC faults.
+ *
+ * The console (U360_MEMORY_MB, the reservation's size in MB, main.cpp's u360_prepare; at most 512): each store's
+ * address masked to 512 MB (U360_STORE_ADDR, one rlwinm a store). A wild address then lands in the linear memory's
+ * reservation or the guard main.cpp reserves behind it: uncommitted pages, so the store faults and main.cpp's handler
+ * logs the function and the address, or committed memory (the guest's own, silently). Nothing outside them. The
+ * console's image can't hold more: an image past 0x8C000000 doesn't start ("could not be started": build 40's call a
+ * store, +19.7 MB), a compare and branch a store is 1.87 million sites x 8 bytes (+15 MB, build 41's estimate), and
+ * a trap (tw) never reaches the handler (xsdk docs/HARDWARE.md, milestone 40). memory.copy and memory.fill compare
+ * exactly (U360_STORE_RANGE_N): u360_wild_store logs and stops the thread.
+ *
+ * Elsewhere (host_native): the size is cached (u360_store_limit, never below 8); a store past it calls
+ * u360_store_out_of_range, which re-reads the size (the memory grew) and, if the store is still outside, has the
+ * platform log it with its caller and stop the thread before it writes. */
+#if defined(U360_STORE_CHECK) && defined(U360_MEMORY_MB)
+#if U360_MEMORY_MB > 512
+#error "U360_MEMORY_MB over 512: U360_STORE_ADDR's mask would cut legal addresses"
+#endif
+__attribute__((noreturn, cold)) void u360_wild_store(U32 address);
+#define U360_STORE_END ((U32)U360_MEMORY_MB * 1048576u)
+#define U360_STORE_ADDR(address) ((U32)(address) & 0x1FFFFFFFu)
+#define U360_STORE_INLINE __inline__ __attribute__((always_inline))
+#define U360_STORE_RANGE(address, count) ((void)0)
+#define U360_STORE_RANGE_N(address, count) \
+    do { if (__builtin_expect((U32)(count) > U360_STORE_END || (U32)(address) > U360_STORE_END - (U32)(count), 0)) \
+             u360_wild_store((U32)(address)); } while (0)
+#elif defined(U360_STORE_CHECK)
 extern U32 u360_store_limit;
 void u360_store_out_of_range(U32 address, U32 count);
 #define U360_STORE_RANGE(address, count) \
@@ -1205,6 +1227,10 @@ void u360_store_out_of_range(U32 address, U32 count);
 #else
 #define U360_STORE_RANGE(address, count) ((void)0)
 #define U360_STORE_RANGE_N(address, count) ((void)0)
+#endif
+#ifndef U360_STORE_ADDR
+#define U360_STORE_ADDR(address) (address)
+#define U360_STORE_INLINE W2C2_INLINE
 #endif
 
 static
@@ -1428,10 +1454,10 @@ static W2C2_INLINE void writeSwapU64(void* address, WasmMemoryAddress offset, U6
 /* DEFINE_STORE */
 
 #define DEFINE_STORE(name, t1, t2)                                          \
-    static W2C2_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
+    static U360_STORE_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
         t1 wrapped = (t1)value;                                             \
         U360_STORE_RANGE(addr, sizeof(t1));                                 \
-        memcpy(&data[addr], &wrapped, sizeof(t1));                          \
+        memcpy(&data[U360_STORE_ADDR(addr)], &wrapped, sizeof(t1));         \
     }                                                                       \
     static W2C2_INLINE void name(wasmMemory* mem, WasmMemoryAddress addr, t2 value) { \
         wasmMemoryCheckRange(mem, addr, sizeof(t1));                        \
@@ -1453,12 +1479,12 @@ static W2C2_INLINE void writeSwapU64(void* address, WasmMemoryAddress offset, U6
 #elif WASM_ENDIAN == WASM_BIG_ENDIAN
 
 #define DEFINE_STORE_SWAP(name, t1, t2, n)                                  \
-    static W2C2_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
+    static U360_STORE_INLINE void name##_b(U8* data, WasmMemoryAddress addr, t2 value) { \
         t1 wrapped = (t1)value;                                             \
         U##n v;                                                             \
         U360_STORE_RANGE(addr, sizeof(t1));                                 \
         memcpy(&v, &wrapped, sizeof(U##n));                                 \
-        writeSwapU##n(data, addr, v);                                       \
+        writeSwapU##n(data, U360_STORE_ADDR(addr), v);                      \
     }                                                                       \
     static W2C2_INLINE void name(wasmMemory* mem, WasmMemoryAddress addr, t2 value) { \
         wasmMemoryCheckRange(mem, addr, sizeof(t1));                        \
