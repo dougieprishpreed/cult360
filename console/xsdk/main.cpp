@@ -4784,6 +4784,8 @@ extern "C" void u360_plat_log(const char* text, size_t len) {
     flush_log(true);   // on the drive before the next check, which may stop the console
 #endif
 }
+// The log on the drive now (paging.c, before it stops the title).
+extern "C" void u360_plat_log_flush(void) { flush_log(true); }
 
 // The wasm runtime's waits (poll_oneoff, wasi clocks) and sleeps, marked for
 // the heartbeat; a sleep over two seconds is logged (in hex).

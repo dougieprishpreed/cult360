@@ -52,7 +52,7 @@ static page_loaded* loaded;         /* in address order */
 static int nloaded, cap_loaded;
 static uint32_t region_lo, region_hi, next_at;
 static srt_file* pak;
-static unsigned char* meta;
+static unsigned char* meta;         /* a group's bytes as read (code, fixups, functions), copied into the region */
 static uint32_t meta_cap;
 static uint32_t groups, slots_n;
 static char pak_path[256];
@@ -75,9 +75,11 @@ static void page_log(const char* fmt, ...) {
     u360_plat_log(buf, (size_t)n);
 }
 
+void u360_plat_log_flush(void);   /* main.cpp: the log on the drive now */
+
 static void page_fatal(const char* what, uint32_t group) {
-    page_log("paging: %s (group %u, %s): the XEX and GameData/CODE.PAK must come from the same build", what,
-             (unsigned)group, pak_path);
+    page_log("paging: %s (group %u, %s)", what, (unsigned)group, pak_path);
+    u360_plat_log_flush();
     abort();
 }
 
@@ -234,16 +236,27 @@ uint32_t u360_page_in(uint32_t g, uint32_t* slot, uint32_t ra) {
     at = place(d.size, ra);
     if (at == 0) page_fatal("no room in the region (every group in the way is on the stack)", g);
     need = d.nfix * 8 + d.nfunc * 8;
-    if (need > meta_cap) {
+    if (d.size + need > meta_cap) {
         free(meta);
-        meta_cap = need + 4096;
+        meta_cap = d.size + need + 4096;
         meta = (unsigned char*)malloc(meta_cap);
-        if (meta == NULL) page_fatal("no memory for a group's fixups", g);
+        if (meta == NULL) page_fatal("no memory for a group's bytes", g);
     }
-    if (read_at(d.at, (void*)(uintptr_t)at, d.size) != 0 || (need && read_at(d.at + d.size, meta, need) != 0))
-        page_fatal("the group didn't read", g);
+    /* Read into ordinary memory, then copy into the region with the CPU's own stores. Run 13 (build 47) read straight
+     * into the region with the kernel's file read and its first call ran garbage (C000001D at the function, a word
+     * that was neither the code nor zero): the image's code pages take the CPU's stores (xsdk's probe_exec,
+     * azahar360's JIT) but not, it seems, the drive's. */
+    if (read_at(d.at, meta, d.size + need) != 0) page_fatal("the group didn't read", g);
+    {
+        const uint32_t* src = (const uint32_t*)meta;
+        uint32_t* dst = (uint32_t*)(uintptr_t)at;
+        uint32_t n = d.size >> 2;
+        for (i = 0; i < n; i++) dst[i] = src[i];
+        for (i = n * 4; i < d.size; i++) ((unsigned char*)dst)[i] = meta[i];
+    }
     for (i = 0; i < d.nfix; i++) {
-        uint32_t w = rd32(meta + 8 * i), v = at + rd32(meta + 8 * i + 4);
+        const unsigned char* m = meta + d.size + 8 * i;
+        uint32_t w = rd32(m), v = at + rd32(m + 4);
         unsigned char* p = (unsigned char*)(uintptr_t)(at + (w & 0x0FFFFFFFu));
         switch (w >> 28) {
             case 0: *(uint32_t*)p = v; break;
@@ -253,6 +266,28 @@ uint32_t u360_page_in(uint32_t g, uint32_t* slot, uint32_t ra) {
         }
     }
     xsdk_code_flush((void*)(uintptr_t)at, d.size);
+    /* what the region reads back, against what was read (fixed-up words left out): a region that didn't take the
+     * stores stops here with its reason instead of running what it holds */
+    {
+        const uint32_t* src = (const uint32_t*)meta;
+        const volatile uint32_t* back = (const volatile uint32_t*)(uintptr_t)at;
+        uint32_t n = d.size >> 2, bad = 0, first = 0, f, k;
+        for (i = 0; i < n; i++)
+            if (back[i] != src[i]) {
+                int fixed = 0;
+                for (k = 0; k < d.nfix && !fixed; k++) {
+                    f = rd32(meta + d.size + 8 * k) & 0x0FFFFFFFu;
+                    fixed = (f & ~3u) == i * 4;
+                }
+                if (!fixed && bad++ == 0) first = i * 4;
+            }
+        if (bad) {
+            page_log("paging: group %u at %08x: %u words read back wrong, the first at +%x (%08x, wrote %08x)",
+                     (unsigned)g, (unsigned)at, (unsigned)bad, (unsigned)first, (unsigned)back[first >> 2],
+                     (unsigned)src[first >> 2]);
+            page_fatal("the region doesn't hold what was written", g);
+        }
+    }
     l.group = g;
     l.base = at;
     l.size = d.size;
@@ -260,7 +295,7 @@ uint32_t u360_page_in(uint32_t g, uint32_t* slot, uint32_t ra) {
     l.slots = (uint32_t*)malloc((d.nfunc ? d.nfunc : 1) * sizeof(uint32_t));
     if (l.slots == NULL) page_fatal("no memory for a group's slots", g);
     for (i = 0; i < d.nfunc; i++) {
-        uint32_t s = rd32(meta + 8 * d.nfix + 8 * i), off = rd32(meta + 8 * d.nfix + 8 * i + 4);
+        uint32_t s = rd32(meta + d.size + 8 * d.nfix + 8 * i), off = rd32(meta + d.size + 8 * d.nfix + 8 * i + 4);
         if (s >= slots_n || off >= d.size) page_fatal("a function out of range", g);
         l.slots[i] = s;
         u360_page_slots[s] = at + off;
@@ -284,6 +319,9 @@ uint32_t u360_page_in(uint32_t g, uint32_t* slot, uint32_t ra) {
     st_us += t0;
     ms = t0 / 1000u;
     if (ms > st_ms_max) st_ms_max = ms;
+    if (st_loads <= 4)   /* the first few, to place a fault in the region */
+        page_log("paging: group %u (%u KB) at %08x in %u ms", (unsigned)g, (unsigned)(d.size >> 10), (unsigned)at,
+                 (unsigned)ms);
     if (*slot == (uint32_t)(uintptr_t)(u360_page_thunks + 8 * g)) page_fatal("the called function isn't in its group", g);
     return *slot;
 }
