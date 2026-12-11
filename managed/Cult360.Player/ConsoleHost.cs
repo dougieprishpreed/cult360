@@ -587,11 +587,12 @@ namespace Cult360.Player
                 }
                 Array.Clear(PlayerLoop.PhaseMs);
                 Array.Clear(PlayerLoop.PhaseBytes);
+                PressureGc.Frame(n);
                 if (Diag && n % 600 == 0)
                     Console.WriteLine($"CONSOLE frame {n} scene={Unity360.Engine.Scenes.Active?.Name} heap {GC.GetTotalMemory(false) >> 20} MB exceptions {Exceptions.Count}; texts paused {PlayerLoop.TextsPaused / 600.0:0.#} a frame; rays {(Physics3D.Rays - raysAt) / 600.0:0.#} a frame ({(Physics3D.RaysCached - raysCachedAt) / 600.0:0.#} cached); animators culled {Animators.CulledLast / 600.0:0.#} a frame (updated {Animators.Updated / 600.0:0.#}, curves {Animators.Sampled / 600.0:0}, writes {Animators.Written / 600.0:0}); "
                         + $"GCs {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} (gen0/1/2), paused {(long)GC.GetTotalPauseDuration().TotalMilliseconds} ms in all; "
-                        + $"converted files {ChobFile.LoadedFiles} ({ChobFile.LoadedBytes >> 20} MB, objects read {ChobFile.ObjectReads} ({ChobFile.ObjectBytes >> 20} MB) in {ChobFile.BlockReads} block reads)"
-                        + $", trees dropped {ChobObject.TreesDropped}, parsed again {ChobObject.TreesReparsed}; low on memory {ChobFile.LowMemoryTimes} times (caches cut)");
+                        + $"converted files {ChobFile.LoadedFiles} ({ChobFile.LoadedBytes >> 20} MB, objects read {ChobFile.ObjectReads} ({ChobFile.ObjectBytes >> 20} MB) in {ChobFile.BlockReads} block reads; {PackFiles.SliceOpens} opened from {PackFiles.PackOpens} packs)"
+                        + $", trees dropped {ChobObject.TreesDropped}, parsed again {ChobObject.TreesReparsed}; low on memory {ChobFile.LowMemoryTimes} times (caches cut); pressure collections {PressureGc.Count} ({PressureGc.Ms} ms)");
                 if (n % 600 == 0) { raysAt = Physics3D.Rays; raysCachedAt = Physics3D.RaysCached; }
                 if (n % 600 == 0) { Animators.CulledLast = Animators.Updated = Animators.Sampled = Animators.Written = 0; PlayerLoop.TextsPaused = 0; }
             }
@@ -1116,7 +1117,7 @@ namespace Cult360.Player
         static Material lastMaterial;
         static MaterialState lastState;
         static uint lastMode;
-        static readonly float[] effectParams = new float[Effects.ParamCount];
+        static readonly float[] effectParams = new float[Effects.ParamCountMax];
 
         // draw_item's arguments, 32-bit slots (console/u360_imports.c reads the same):
         //  0 texture  1 mode  2-5 blend colour (the tint)  6 flags (1 vertex colours as they are, 2 the affine map, 4 clip)
@@ -1126,7 +1127,47 @@ namespace Cult360.Player
         //  31 sprite masks' stencil (RenderList.Item.SpriteStencil: 1 add, 2 remove for a mask, mode 7; 3 inside, 4 outside), | 256 point-filtered
         //  32-43 an effect's values (modes 8-17, Effects.cs); 26 mode 17's overlay texture
         //  44 the item's key (RenderList.Item.Key: the frame drawn in between matches items by it)
-        const int ItemSlots = 45;
+        /// <summary>
+        /// A full compacting collection when the heap has grown U360_PRESSURE_GC_MB (32; 0: never) since the last full
+        /// one and free memory is under ChobFile.LowFreeMB, at most once in 600 frames and not during a scene load. The collector sets its own
+        /// full collections by what survives, not by the console's memory: after Game Biome Intro's load (hn64) the
+        /// last full one left 122 MB and the heap stood at 164 MB from then on, ~50 MB of it dead (the census: 115 live),
+        /// the collector's blocks held whole: 220 MB of linear memory where the console has ~205 for it beside the
+        /// textures' ~50 (run 11: free + player + textures came to 230-239 MB, build 44 gave ~26 back). Compacting
+        /// lets the collector give its emptied pages back, which go to the textures.
+        /// </summary>
+        static class PressureGc
+        {
+            static readonly long growBytes = (long)(int.TryParse(Environment.GetEnvironmentVariable("U360_PRESSURE_GC_MB"), out var mb) ? mb : 32) << 20;
+            static long baseHeap = -1, gen2At = -1;
+            static int lastFrame = int.MinValue / 2;
+            public static int Count;
+            public static long Ms;
+
+            public static void Frame(int n)
+            {
+                if (growBytes <= 0 || Unity360.Engine.ChobFile.FreeMemoryMB == null) return;
+                long g2 = GC.CollectionCount(2);
+                long heap = GC.GetTotalMemory(false);
+                if (g2 != gen2At) { gen2At = g2; baseHeap = heap; return; }
+                if (heap - baseHeap < growBytes || n - lastFrame < 600) return;
+                // (not while a scene load is pending: its unload pass collects, compacting, as it ends; hn65 had two
+                // pressure collections three frames before those)
+                if (Unity360.Engine.SceneLoader.Loading) return;
+                int free = Unity360.Engine.ChobFile.FreeMemoryMB();
+                if (free >= Unity360.Engine.ChobFile.LowFreeMB) return;
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                long after = GC.GetTotalMemory(false);
+                Count++; Ms += ms; lastFrame = n;
+                Console.WriteLine($"PRESSURE GC frame {n}: heap {heap >> 20} -> {after >> 20} MB ({baseHeap >> 20} after the last full one + {(heap - baseHeap) >> 20}), {free} MB free before, {Unity360.Engine.ChobFile.FreeMemoryMB()} after, {ms} ms");
+                gen2At = GC.CollectionCount(2); baseHeap = after;
+            }
+        }
+
+        const int ItemSlots = 46;   // 45: the logo effect's sixteenth value (u360_imports.c)
         static readonly int shadowTex = ShaderProps.Id("_ShadowTex"), skyGlowTex = ShaderProps.Id("_SkyGlowTex");
         static readonly int rayT = ShaderProps.Id("t"), rayWidth = ShaderProps.Id("textureWidth"), raySpeed = ShaderProps.Id("textureSpeed");
 
@@ -1168,6 +1209,7 @@ namespace Cult360.Player
             var f = (float*)a;
             a[26] = a[27] = -1;
             f[28] = f[29] = f[30] = 0f;
+            f[45] = 0f;
             if (mode == 6)
             {
                 a[26] = ms.Textures.TryGetValue(shadowTex, out var st) && st != null ? TextureId(st) : -1;
@@ -1181,6 +1223,7 @@ namespace Cult360.Player
                 var p = it.Effect >= 0 ? it.P : effectParams;
                 if (it.Effect < 0) Effects.Params(it, (int)mode, p);
                 for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = p[k];
+                if (mode == Effects.Logo && p.Length >= Effects.ParamCountMax) { f[28] = p[12]; f[29] = p[13]; f[30] = p[14]; f[45] = p[15]; }
                 if (it.Tex2 != null) a[26] = TextureId(it.Tex2);
             }
             else for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = 0f;

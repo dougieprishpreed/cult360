@@ -77,6 +77,18 @@ namespace Unity360.Engine
         public const int Honey = 36, IceCubes = 37, BlendModeOverlay = 38;
         public static bool NeedsGrab(int mode) => mode >= Honey && mode <= BlendModeOverlay;
         public const int ParamCount = 12;
+        /// <summary>
+        /// Cult of the Lamb's LogoDesaturate_ScreenSpace (the Massive Monster logo, from the game's own pixel program,
+        /// console/xsdk/shaders/logo.frag): the colour from the material, not the texture: _Color0 toward a rainbow hue
+        /// (uv.x + _Time.y) by _RainbowLerp, _UnderColor through a simplex-noise band over the screen, alpha the texel's
+        /// red times its alpha. Sixteen values (ParamCountMax): P0-2 _Color0, P3 _RainbowLerp (times _UseRainbow; below
+        /// zero, -1 - that: _UseGrayscale off), P4-6 _UnderColor, P7 _Time.y, P8 _Size.x * _NoiseScale / screen width,
+        /// P9 _Size.y * _NoiseScale, P10 the noise's time offset times _NoiseScale, P11 _MoveUV, P12 _PowerExp,
+        /// P13 _SmoothStepMin, P14 one over the smooth step's range, P15 one over the screen height. (The program's
+        /// doodle wobble, _Size1 * 0.0005 of the uvs, a quarter of a texel, is left out.)
+        /// </summary>
+        public const int Logo = 51;
+        public const int ParamCountMax = 16;
 
         static readonly Dictionary<string, int> passModes = new Dictionary<string, int>
         {
@@ -116,6 +128,7 @@ namespace Unity360.Engine
             else if (shader == "Sprites/BishopDarkness") mode = Darkness;
             else if (shader == "Cuphead/Sprites/FastBlurSprites") mode = BlurSprite;
             else if (passModes.TryGetValue(shader, out int pm)) mode = pm;
+            else if (shader == "LogoDesaturate_ScreenSpace") mode = Logo;
             modes[sh] = mode;
             return mode;
         }
@@ -136,6 +149,37 @@ namespace Unity360.Engine
             blendValueId = ShaderProps.Id("_BlendValue"), parameterId = ShaderProps.Id("_Parameter"), redId = ShaderProps.Id("_Red"),
             greenId = ShaderProps.Id("_Green"), blueId = ShaderProps.Id("_Blue"), screenId = ShaderProps.Id("_Screen"), uvTransformId = ShaderProps.Id("_UV_Transform"),
             overlayId = ShaderProps.Id("_Overlay");
+        static readonly int color0Id = ShaderProps.Id("_Color0"), underColorId = ShaderProps.Id("_UnderColor"), rainbowLerpId = ShaderProps.Id("_RainbowLerp"),
+            useRainbowId = ShaderProps.Id("_UseRainbow"), useGrayscaleId = ShaderProps.Id("_UseGrayscale"), useUnscaledId = ShaderProps.Id("_UseUnscaledTime"),
+            globalUnscaledId = ShaderProps.Id("_GlobalTimeUnscaled"), noiseSpeedId = ShaderProps.Id("_NoiseSpeed"), noiseScaleId = ShaderProps.Id("_NoiseScale"),
+            sizeId = ShaderProps.Id("_Size"), moveUvId = ShaderProps.Id("_MoveUV"), powerExpId = ShaderProps.Id("_PowerExp"),
+            smoothMinId = ShaderProps.Id("_SmoothStepMin"), smoothMaxId = ShaderProps.Id("_SmoothStepMax");
+
+        static void LogoParams(MaterialState ms, float[] p)
+        {
+            var c0 = V(ms, color0Id, new Vector4(1, 0, 0, 0));
+            var uc = V(ms, underColorId, new Vector4(1, 1, 1, 0));
+            float lerp = F(ms, rainbowLerpId, 0f) * (F(ms, useRainbowId, 1f) != 0f ? 1f : 0f);
+            p[0] = c0.x; p[1] = c0.y; p[2] = c0.z;
+            p[3] = F(ms, useGrayscaleId, 1f) != 0f ? lerp : -1f - lerp;
+            p[4] = uc.x; p[5] = uc.y; p[6] = uc.z;
+            float levelTime = Clock.Time - Clock.TimeSinceLevelLoadBase;
+            p[7] = levelTime;
+            // (the program takes _Time.y when _UseUnscaledTime is on, the game's _GlobalTimeUnscaled when it is off)
+            float t = F(ms, useUnscaledId, 1f) != 0f ? levelTime
+                : ShaderProps.Globals.Floats.TryGetValue(globalUnscaledId, out var g) ? g : Clock.UnscaledTime;
+            float ns = F(ms, noiseScaleId, 1.3f);
+            var size = V(ms, sizeId, new Vector4(1, 1, 0, 0));
+            float sw = Math.Max(1, Icalls.ScreenWidth), sh = Math.Max(1, Icalls.ScreenHeight);
+            p[8] = size.x * ns / sw; p[9] = size.y * ns;
+            p[10] = F(ms, noiseSpeedId, 0f) * t * ns;
+            p[11] = F(ms, moveUvId, 0.5f);
+            p[12] = F(ms, powerExpId, 23f);
+            float lo = F(ms, smoothMinId, 0f), hi = F(ms, smoothMaxId, 0f);
+            p[13] = lo;
+            p[14] = Math.Abs(hi - lo) > 1e-6f ? 1f / (hi - lo) : 1e6f;
+            p[15] = 1f / sh;
+        }
 
         static float F(MaterialState ms, int id, float def) => ms != null && ms.Floats.TryGetValue(id, out float v) ? v : def;
         static Vector4 V(MaterialState ms, int id, Vector4 def) => ms != null && ms.Vectors.TryGetValue(id, out var v) ? v : def;
@@ -169,6 +213,7 @@ namespace Unity360.Engine
                 p[0] = F(ms, amountId, 0.01f); p[1] = F(ms, cutoffMaxId, 1f); p[2] = F(ms, cutoffMinId, 0f);
                 p[3] = F(ms, cutoffGreenId, 0f); p[4] = F(ms, cutoffBlueId, 0f); p[5] = F(ms, blendValueId, 0f);
             }
+            else if (mode == Logo && p.Length >= ParamCountMax) LogoParams(ms, p);
             else if (mode == MonochromeNoBlack)
             {
                 var b = V(ms, monoBaseId, Vector4.one);

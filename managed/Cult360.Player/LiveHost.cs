@@ -154,7 +154,7 @@ namespace Cult360.Player
         static readonly HashSet<KeyCode> keys = new HashSet<KeyCode>();
         static readonly InputFrame input = new InputFrame();
         static uint program;
-        static int uScreen, uMode, uTint, uTex, uTex2, uP0, uP1, uP2;
+        static int uScreen, uMode, uTint, uTex, uTex2, uP0, uP1, uP2, uP3;
         static BindFn glBindFramebuffer; static GenFn glGenFramebuffers, glGenRenderbuffers; static BindFn glBindRenderbuffer;
         static RenderbufferStorageFn glRenderbufferStorage; static FramebufferRenderbufferFn glFramebufferRenderbuffer;
         static FramebufferTexture2DFn glFramebufferTexture2D; static BlendFuncSeparateFn glBlendFuncSeparate; static ActiveTextureFn glActiveTexture;
@@ -164,7 +164,7 @@ namespace Cult360.Player
         static uint screenFb;
         /// <summary>Render textures by the engine's number: a framebuffer with a colour texture and depth/stencil.</summary>
         static readonly Dictionary<int, (uint fb, uint tex, int w, int h)> targets = new Dictionary<int, (uint, uint, int, int)>();
-        static readonly float[] effectParams = new float[Effects.ParamCount];
+        static readonly float[] effectParams = new float[Effects.ParamCountMax];
         static readonly Dictionary<string, (uint id, int version)> textures = new Dictionary<string, (uint, int)>();
         static string textureDir;
         static readonly HashSet<string> missingTex = new HashSet<string>();
@@ -416,7 +416,7 @@ void main() { vUv = aUv; vCol = aCol; gl_Position = vec4(aPos / uScreen * 2.0 - 
         // Modes: 0 sprite/UI (tex*col), 1 screen blend, 2 multiply, 3 overlay, 4 alpha-only texture (fonts), 5 SDF text, 6 untextured,
         // 7 sprite mask; the effects as Effects.cs numbers them (8-10 premultiplied, 11-18 blits), as the console's shaders.
         const string FS = @"#version 120
-uniform sampler2D uTex; uniform sampler2D uTex2; uniform int uMode; uniform vec4 uTint; uniform vec4 uP0; uniform vec4 uP1; uniform vec4 uP2;
+uniform sampler2D uTex; uniform sampler2D uTex2; uniform int uMode; uniform vec4 uTint; uniform vec4 uP0; uniform vec4 uP1; uniform vec4 uP2; uniform vec4 uP3;
 varying vec2 vUv; varying vec4 vCol;
 float outside(vec2 uv) { return 1.0 - step(0.1, texture2D(uTex, uv).a); }
 vec3 blur7(vec2 d) {
@@ -433,9 +433,38 @@ vec4 blur7s(vec2 d, vec4 c, float t) {
   return vec4(b.rgb * a, a);
 }
 vec3 powc(vec3 x, float g) { return exp2(log2(max(x, vec3(1e-6))) * g); }
+vec3 m289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec3 perm(vec3 x) { return m289((x * 34.0 + 1.0) * x); }
+float snoise(vec2 v) {
+  vec2 i = floor(v + dot(v, vec2(0.366025403784439)));
+  vec2 x0 = v - i + dot(i, vec2(0.211324865405187));
+  vec2 i1 = mix(vec2(0.0, 1.0), vec2(1.0, 0.0), float(x0.y < x0.x));
+  vec2 x1 = x0 + vec2(0.211324865405187) - i1; vec2 x2 = x0 - vec2(0.577350269189626);
+  i = i - floor(i * (1.0 / 289.0)) * 289.0;
+  vec3 p = perm(perm(i.y + vec3(0.0, i1.y, 1.0)) + i.x + vec3(0.0, i1.x, 1.0));
+  vec3 m = max(vec3(0.5) - vec3(dot(x0, x0), dot(x1, x1), dot(x2, x2)), 0.0); m = m * m; m = m * m;
+  vec3 x = 2.0 * fract(p * 0.024390243902439) - 1.0; vec3 h = abs(x) - 0.5; vec3 a0 = x - floor(x + 0.5);
+  m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+  return 130.0 * dot(m, vec3(a0.x * x0.x + h.x * x0.y, a0.y * x1.x + h.y * x1.y, a0.z * x2.x + h.z * x2.y));
+}
 void main() {
   vec4 t = texture2D(uTex, vUv);
   vec4 c = vCol * uTint;
+  if (uMode == 60) {
+    // LogoDesaturate_ScreenSpace (console/xsdk/shaders/logo.frag; GL's window y is up already)
+    float sy = gl_FragCoord.y * uP3.w;
+    float n = snoise(vec2(gl_FragCoord.x * uP2.x, sy * uP2.y) + uP2.z) * 0.5 + 0.5;
+    float pw = exp2(log2(max(sy + uP2.w, 1e-6)) * uP3.x);
+    float s = clamp((pw * (1.0 - n) - uP3.y) * uP3.z, 0.0, 1.0); s = s * s * (3.0 - 2.0 * s);
+    float gray = step(0.0, uP0.w); float lerpv = mix(-1.0 - uP0.w, uP0.w, gray);
+    vec3 hue = clamp(abs(fract(vUv.x + uP1.w + vec3(1.0, 0.666667, 0.333333)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    vec3 top = clamp((1.0 - pw * s) * mix(uP0.rgb, hue, lerpv), 0.0, 1.0);
+    vec3 low = mix(uP1.rgb, min(hue + vec3(1.0, 0.0, 0.0), 1.0), lerpv);
+    vec3 grey = vec3(dot(hue * t.rgb, vec3(0.299, 0.587, 0.114)));
+    vec4 o = vec4(clamp(min(s * pw, 1.0) * mix(grey, low, gray) + top, 0.0, 1.0), t.r * t.a) * c;
+    gl_FragColor = vec4(o.rgb * o.a, o.a);
+    return;
+  }
   if (uMode == 8) {
     vec2 d = vec2(clamp(vUv.x * 4.0 - 2.0, -0.5, 0.5) * uP2.x * uP1.z, uP2.y * uP1.w);
     float n = outside(vUv + d) + outside(vUv + 2.0 * d) + outside(vUv + 3.0 * d) + outside(vUv + 4.0 * d) + outside(vUv + 5.0 * d);
@@ -574,7 +603,7 @@ void main() {
             uScreen = glGetUniformLocation(program, "uScreen"); uMode = glGetUniformLocation(program, "uMode");
             uTint = glGetUniformLocation(program, "uTint"); uTex = glGetUniformLocation(program, "uTex");
             uTex2 = glGetUniformLocation(program, "uTex2"); uP0 = glGetUniformLocation(program, "uP0");
-            uP1 = glGetUniformLocation(program, "uP1"); uP2 = glGetUniformLocation(program, "uP2");
+            uP1 = glGetUniformLocation(program, "uP1"); uP2 = glGetUniformLocation(program, "uP2"); uP3 = glGetUniformLocation(program, "uP3");
             glUniform1i(uTex, 0);
             glUniform1i(uTex2, 1);
             glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
@@ -902,6 +931,7 @@ void main() {
                 var p = it.Effect >= 0 ? it.P : effectParams;
                 if (it.Effect < 0) Effects.Params(it, mode, p);
                 glUniform4f(uP0, p[0], p[1], p[2], p[3]); glUniform4f(uP1, p[4], p[5], p[6], p[7]); glUniform4f(uP2, p[8], p[9], p[10], p[11]);
+                if (p.Length >= Effects.ParamCountMax) glUniform4f(uP3, p[12], p[13], p[14], p[15]);
                 glActiveTexture(0x84C1);   // TEXTURE1: the film grain's overlay
                 glBindTexture(GL_TEXTURE_2D, it.Tex2 != null ? Texture(it.Tex2, out _) : 0);
                 glActiveTexture(0x84C0);
@@ -914,7 +944,7 @@ void main() {
                 for (int i = 0; i < n; i++) col[i * 4 + 3] = (byte)(col[i * 4 + 3] * Mathf.Clamp01(tint.a));
             if (mode == 1 || mode == 2 || mode == 3) glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
             else glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
-            glUniform1i(uMode, mode);
+            glUniform1i(uMode, mode == Effects.Logo ? 60 : mode);
             glBindTexture(GL_TEXTURE_2D, tex);
             var st = it.Stencil;
             int ss = it.SpriteStencil;

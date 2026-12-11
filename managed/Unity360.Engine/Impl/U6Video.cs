@@ -26,6 +26,15 @@ namespace Unity360.Engine
         public double Time;
         public float Speed = 1f;
         public VideoRenderMode RenderMode;
+        /// <summary>
+        /// The camera plane modes (CameraFarPlane, CameraNearPlane): the camera the frames are drawn on, behind everything it
+        /// draws or in front, at CameraAlpha, fitted by Aspect (RenderList.VideoPlanes). Cult of the Lamb's MMVideoPlayer
+        /// plays its videos (the Devolver logo) on its own camera's far plane: drawn only into a render texture before, the
+        /// screen stayed the camera's black (round 8).
+        /// </summary>
+        public Camera TargetCamera;
+        public float CameraAlpha = 1f;
+        public VideoAspectRatio Aspect = VideoAspectRatio.FitHorizontally;
         public VideoTimeUpdateMode TimeMode = VideoTimeUpdateMode.GameTime;
         public VideoSource Source = VideoSource.VideoClip;
         public string Url = "";
@@ -40,6 +49,9 @@ namespace Unity360.Engine
             Looping = Tree.Bool(t, "m_Looping");
             Speed = Tree.Float(t, "m_PlaybackSpeed", 1f);
             RenderMode = (VideoRenderMode)Tree.Int(t, "m_RenderMode", 2);
+            TargetCamera = b.Resolve(Tree.Ptr(t, "m_TargetCamera")) as Camera;
+            CameraAlpha = Tree.Float(t, "m_TargetCameraAlpha", 1f);
+            Aspect = (VideoAspectRatio)Tree.Int(t, "m_AspectRatio", 2);
             TimeMode = (VideoTimeUpdateMode)Tree.Int(t, "m_TimeUpdateMode", 2);
             Source = (VideoSource)Tree.Int(t, "m_DataSource", 0);
             Url = Tree.Str(t, "m_Url");
@@ -62,6 +74,8 @@ namespace Unity360.Engine
             Source = s.Source; Url = s.Url;
             AudioOutputMode = s.AudioOutputMode; DirectMute = s.DirectMute; TrackEnabled = s.TrackEnabled; AudioVolume = s.AudioVolume;
             TargetAudio = s.TargetAudio != null && map.TryGetValue(Objects.Of(s.TargetAudio), out var to) ? to.Managed as AudioSource : s.TargetAudio;
+            TargetCamera = s.TargetCamera != null && map.TryGetValue(Objects.Of(s.TargetCamera), out var tc) ? tc.Managed as Camera : s.TargetCamera;
+            CameraAlpha = s.CameraAlpha; Aspect = s.Aspect;
         }
 
         public override void Added() { if (!(GameObject?.IsAsset ?? false) && !All.Contains(this)) All.Add(this); }
@@ -120,8 +134,21 @@ namespace Unity360.Engine
         public int AudioOutputMode = 2;
         public bool DirectMute, TrackEnabled = true;
         public AudioSource TargetAudio;
-        public override object LetGoForUnload() { var a = TargetAudio; TargetAudio = null; return a; }
-        public override void TakeBack(object held) { if (TargetAudio == null) TargetAudio = held as AudioSource; }
+        public override object LetGoForUnload()
+        {
+            if (TargetAudio == null && TargetCamera == null) return null;
+            var held = new object[] { TargetAudio, TargetCamera };
+            TargetAudio = null; TargetCamera = null;
+            return held;
+        }
+        public override void TakeBack(object held)
+        {
+            if (!(held is object[] h)) return;
+            if (TargetAudio == null) TargetAudio = h[0] as AudioSource;
+            if (TargetCamera == null) TargetCamera = h[1] as Camera;
+        }
+        /// <summary>The frame texture shown now (a camera plane mode's), or null.</summary>
+        public Texture FrameTexture => frames != null && frames.Shown >= 0 ? frames.Tex : null;
         NAudioSource soundSource, playingOn;
         string playingKey;
 

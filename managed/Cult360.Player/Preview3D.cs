@@ -142,6 +142,11 @@ namespace Cult360.Player
                 }
                 Begin(target, tw, th, v);
                 drawnPixels = 0;
+                float planeW = v.Target != null ? Icalls.RtWidth(v.Target) : Icalls.ScreenWidth, planeH = v.Target != null ? Icalls.RtHeight(v.Target) : Icalls.ScreenHeight;
+                // a video on the camera's far plane, behind what it draws (RenderList.VideoPlanes)
+                foreach (var rv in uiViews)
+                    if (ReferenceEquals(rv.Camera, v.Camera))
+                        foreach (var it in rv.Items) if (it.Kind == "videofar") RasterItem(it, planeW, planeH);
                 foreach (var d in v.Opaque) Raster(v, d, false);
                 foreach (var d in v.Transparent)
                 {
@@ -168,6 +173,9 @@ namespace Cult360.Player
                         if (ReferenceEquals(rv.Camera, v.Camera))
                             foreach (var it in rv.Items)
                                 if (it.Kind == "ui" && it.ZDepth <= v.OverUiDepth) RasterItem(it, fullW, fullH);
+                foreach (var rv in uiViews)
+                    if (ReferenceEquals(rv.Camera, v.Camera))
+                        foreach (var it in rv.Items) if (it.Kind == "videonear") RasterItem(it, fullW, fullH);
                 if (traceCam != null && v.Camera.Name == traceCam)
                     foreach (var d in v.Opaque.Concat(v.Transparent))
                         Console.WriteLine($"PREVIEW    draw {d.Name} kind={d.Kind} indices={(d.Triangles != null ? d.Triangles.Length : d.Mesh != null && d.SubMesh < d.Mesh.SubMeshes.Count ? d.Mesh.SubMeshes[d.SubMesh].Length : 0)} queue={d.Queue} shader={(d.Mat?.Shader != null ? Objects.Of(d.Mat.Shader)?.Name : "-")} tex={d.Texture?.name} color={d.Color} kw={string.Join(" ", d.Mat?.Keywords ?? new List<string>())} at={(Vector3)d.World.GetColumn(3)} seq={d.Sequence}");

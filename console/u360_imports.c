@@ -1011,6 +1011,8 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     it->textures[0] = draw_texture((int)le32(a + 104));
     it->textures[1] = draw_texture((int)le32(a + 108));
     for (k = 0; k < 12; k++) it->params[k] = mode == 6 ? (k < 3 ? lef(a + 112 + 4 * k) : 0.0f) : lef(a + 128 + 4 * k);
+    /* mode 51 (LogoDesaturate_ScreenSpace): its last four values in slots 28-30 and 45 (ConsoleHost.HostItem) */
+    for (k = 12; k < 16; k++) it->params[k] = mode == 51 ? lef(a + (k < 15 ? 112 + 4 * (k - 12) : 180)) : 0.0f;
     it->stencil = le32(a + 124) & 0xFFu;
     it->filter = (le32(a + 124) >> 8) & 1u;   /* the stencil word's bit 8: FilterMode.Point */
     if (u360_cover_path != NULL) cover_mesh(it, tri, ntri, uv, nuv < npos ? nuv : npos);
@@ -1927,9 +1929,13 @@ int u360_prepare(const char* root_dir, int argc, const char* const* argv, unsign
      * frame (which the level hold covers); loads read 18% more objects. The
      * heap census (2026-11-09) had 24-29 MB of file bytes and index and 7.5-8.5
      * MB of blocks on the map, of a 64-76 MB heap. */
-    static const char* const env[9] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
+    /* U360_HOT_ROOM_MB=24 (round 8): a file read at random is held whole with 24 MB free beside it, not 64. Free
+     * memory here is what the textures leave above their floor, so 64 held nothing once a scene's textures were in;
+     * with the console's real budget (host_native U360_CONSOLE_MB=205) block reads by the main menu went 13,906 ->
+     * 2,059 (hn66 -> hn67), 67,843 -> 55,947 by Game Biome Intro. */
+    static const char* const env[10] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
                                         "U360_TREE_BUDGET_MB=4", "DOTNET_GCgen0size=100000", "DOTNET_GCLOHCompact=1",
-                                        "U360_WHOLE_FILE_KB=0", "U360_BLOCK_BUDGET_MB=4",
+                                        "U360_WHOLE_FILE_KB=0", "U360_BLOCK_BUDGET_MB=4", "U360_HOT_ROOM_MB=24",
                                         "U360_PROFILE=1" };   /* the last: 0 in a quiet run, 2 in a profile run */
     srt_config cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1941,9 +1947,9 @@ int u360_prepare(const char* root_dir, int argc, const char* const* argv, unsign
     cfg.envc = (int)(sizeof(env) / sizeof(env[0]));
     cfg.envp = env;
     if (u360_quiet || u360_verbose) {   /* (set after env: the twenty-ninth build set it before, and env won) */
-        static const char* list[9];
+        static const char* list[sizeof(env) / sizeof(env[0])];
         memcpy(list, env, sizeof(env));
-        list[8] = u360_quiet ? "U360_PROFILE=0" : "U360_PROFILE=2";
+        list[sizeof(env) / sizeof(env[0]) - 1] = u360_quiet ? "U360_PROFILE=0" : "U360_PROFILE=2";   /* (the last entry) */
         cfg.envp = list;
     }
 #ifndef __XSDK__

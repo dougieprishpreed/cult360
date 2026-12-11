@@ -192,10 +192,20 @@ namespace Unity360.Engine
             string fn = Path.Combine(objects, "FILES.TXT");
             if (!System.IO.File.Exists(fn)) return false;
             var index = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var line in System.IO.File.ReadAllLines(fn))
+            foreach (var text in System.IO.File.ReadAllLines(fn))
             {
-                if (line.Length == 0) continue;
+                if (text.Length == 0) continue;
+                // "path" or, packed (PackFiles), "path\tpack\toffset\tlength"
+                string line = text;
+                int tab = text.IndexOf('\t');
+                if (tab > 0) line = text.Substring(0, tab);
                 string full = DirKey(Path.Combine(objects, line));
+                if (tab > 0)
+                {
+                    var f = text.Split('\t');
+                    if (f.Length >= 4 && long.TryParse(f[2], out long at) && long.TryParse(f[3], out long len))
+                        PackFiles.Add(full, PackFiles.PackOf(objects, f[1]), at, len);
+                }
                 int slash = full.LastIndexOf('/');
                 string name = Path.GetFileNameWithoutExtension(full.Substring(slash + 1));
                 paths[name] = full;
@@ -204,7 +214,7 @@ namespace Unity360.Engine
                 list.Add(name);
             }
             dirFiles = index;
-            Log.Line($"AssetDb: {paths.Count} files in {index.Count} folders from FILES.TXT");
+            Log.Line($"AssetDb: {paths.Count} files in {index.Count} folders from FILES.TXT" + (PackFiles.Count > 0 ? $", {PackFiles.Count} of them packed" : ""));
             return true;
         }
 

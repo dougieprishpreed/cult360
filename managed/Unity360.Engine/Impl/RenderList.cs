@@ -959,6 +959,7 @@ namespace Unity360.Engine
             {
                 var v = NewView(cam, cam.PixelRect, target ?? screenTarget);
                 ViewItems(cam, CamXform.Of(cam), v.Items);
+                VideoPlanes(cam, v.Items);
                 views.Add(v);
                 return;
             }
@@ -975,6 +976,7 @@ namespace Unity360.Engine
             if (target == null) screenTarget = null;
             var cv = NewView(cam, cam.PixelRect, src);
             ViewItems(cam, CamXform.Of(cam), cv.Items);
+            VideoPlanes(cam, cv.Items);
             views.Add(cv);
             // The scripts are copied first: one could enable or disable another.
             var chain = fxChain;
@@ -991,6 +993,50 @@ namespace Unity360.Engine
             if (target == null && !lastOnScreen) screenTarget = cur;
         }
         static readonly List<NBehaviour> fxChain = new List<NBehaviour>();
+
+        /// <summary>
+        /// VideoPlayers drawing on this camera's far or near plane (NVideoPlayer.TargetCamera): the frame over the camera's
+        /// rect, fitted by the player's aspect ratio mode, first in its view (behind what the camera draws: Kind
+        /// "videofar") or last ("videonear"). Hosts drawing Scene3D's meshes draw "videofar" before them.
+        /// </summary>
+        static void VideoPlanes(NCamera cam, List<Item> into)
+        {
+            var all = NVideoPlayer.All;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var p = all[i];
+                bool far = p.RenderMode == UnityEngine.Video.VideoRenderMode.CameraFarPlane;
+                if (p.Destroyed || (!far && p.RenderMode != UnityEngine.Video.VideoRenderMode.CameraNearPlane)) continue;
+                if (p.TargetCamera == null || !ReferenceEquals(Objects.Peek(p.TargetCamera), cam)) continue;
+                if (!p.Enabled || p.GameObject == null || !p.GameObject.ActiveInHierarchy) continue;
+                var tex = p.FrameTexture;
+                if (tex == null) continue;
+                var r = cam.PixelRect;
+                float tw = Effects.Width(tex), th = Effects.Height(tex);
+                float w = r.width, h = r.height;
+                if (tw > 0 && th > 0)
+                {
+                    float sx = r.width / tw, sy = r.height / th, k;
+                    switch (p.Aspect)
+                    {
+                        case UnityEngine.Video.VideoAspectRatio.NoScaling: k = 1f; w = tw; h = th; break;
+                        case UnityEngine.Video.VideoAspectRatio.FitVertically: k = sy; w = tw * k; h = th * k; break;
+                        case UnityEngine.Video.VideoAspectRatio.FitHorizontally: k = sx; w = tw * k; h = th * k; break;
+                        case UnityEngine.Video.VideoAspectRatio.FitInside: k = Math.Min(sx, sy); w = tw * k; h = th * k; break;
+                        case UnityEngine.Video.VideoAspectRatio.FitOutside: k = Math.Max(sx, sy); w = tw * k; h = th * k; break;
+                    }
+                }
+                float x0 = r.x + (r.width - w) * 0.5f, y0 = r.y + (r.height - h) * 0.5f;
+                var it = NewItem();
+                var s = it.ScreenOf(4);
+                s[0] = new Vector2(x0, y0); s[1] = new Vector2(x0 + w, y0); s[2] = new Vector2(x0 + w, y0 + h); s[3] = new Vector2(x0, y0 + h);
+                it.Screen = s; it.Uv = quadUv; it.Triangles = quadTris;
+                it.BaseName = "Video " + p.GameObject.Name; it.Kind = far ? "videofar" : "videonear";
+                it.Texture = tex;
+                it.Tint = new Color(1f, 1f, 1f, Mathf.Clamp01(p.CameraAlpha));
+                if (far) into.Insert(0, it); else into.Add(it);
+            }
+        }
 
         static readonly HashSet<string> grabWarned = new HashSet<string>();
         static readonly HashSet<RenderTexture> grabTaken = new HashSet<RenderTexture>(ReferenceEqualityComparer.Instance as IEqualityComparer<RenderTexture>);

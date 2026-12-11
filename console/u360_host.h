@@ -84,9 +84,9 @@ typedef struct u360_item {
     /* mode 6 (Cuphead/Sprites/LightRay): its shadow and sky glow textures
      * (-1 none) and params 0-2 its material's t, textureWidth, textureSpeed;
      * mode 17: textures[0] the film grain's overlay; modes 8-17: the effect's
-     * values (Effects.cs) */
+     * values (Effects.cs); mode 51 (the logo effect): sixteen */
     int textures[2];
-    float params[12];
+    float params[16];
     /* sprite masks: 1 adds one to the stencil, 2 takes one away (mode 7, the
      * mask's sprite: texel alpha at or above the blend alpha, no colour); 3
      * draws where the stencil is 1 or more, 4 where it is 0; 0 no stencil */

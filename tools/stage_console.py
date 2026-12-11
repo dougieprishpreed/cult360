@@ -255,6 +255,61 @@ def fnv32(text):
     return h
 
 
+# The converted objects packed (objects/OBJECTS0.PAK, 1, ...; FILES.TXT gives each file's pack, offset and length;
+# the engine's PackFiles reads them): each file opened on the console's USB drive cost 100-800 ms (run 11: 118 such
+# opens, 26 s of the loads to Game Biome Intro; FATX searches the 3,421-folder bundles folder entry by entry).
+OBJ_ALIGN = 4096
+
+
+def write_object_packs(objects):
+    """<PACKS>/OBJECTS<n>.PAK from the plan's .chob files [(src, rel)], unless the manifest is unchanged. Returns the
+    pack names and FILES.TXT's text."""
+    os.makedirs(PACKS, exist_ok=True)
+    chobs = sorted(((rel.replace(os.sep, "/"), src) for src, rel in objects if rel.endswith(".chob")))
+    manifest = "layout %d %d\n" % (PACK_LIMIT, OBJ_ALIGN)
+    manifest += "".join("%s %d %d\n" % (rel, os.path.getsize(src), int(os.path.getmtime(src))) for rel, src in chobs)
+    mpath = os.path.join(PACKS, "OBJECTS.manifest")
+    ipath = os.path.join(PACKS, "OBJECTS.index")
+    have = sorted(f for f in os.listdir(PACKS) if f.startswith("OBJECTS") and f.endswith(".PAK"))
+    old = open(mpath, encoding="utf-8").read() if os.path.exists(mpath) else None
+    if old == manifest and have and os.path.exists(ipath):
+        print("pack OBJECTS: unchanged (%d files)" % len(have), flush=True)
+        return have, open(ipath, encoding="utf-8").read()
+    for f in have:
+        os.remove(os.path.join(PACKS, f))
+    if os.path.exists(mpath):
+        os.remove(mpath)
+    files, lines, cur, at, total = [], [], None, 0, 0
+    for rel, src in chobs:
+        size = os.path.getsize(src)
+        if cur is None or at + size > PACK_LIMIT:
+            if cur is not None:
+                cur.close()
+            files.append("OBJECTS%d.PAK" % len(files))
+            cur = open(os.path.join(PACKS, files[-1] + ".tmp"), "wb")
+            at = 0
+        if at + size > PACK_LIMIT:
+            sys.exit("%s: %d bytes don't fit a pack file" % (rel, size))
+        cur.seek(at)
+        with open(src, "rb") as f:
+            shutil.copyfileobj(f, cur, 1 << 20)
+        lines.append("%s\t%s\t%d\t%d\n" % (rel, files[-1], at, size))
+        at = (at + size + OBJ_ALIGN - 1) // OBJ_ALIGN * OBJ_ALIGN
+        total += size
+    if cur is not None:
+        cur.truncate(at)
+        cur.close()
+    for fn in files:
+        os.replace(os.path.join(PACKS, fn + ".tmp"), os.path.join(PACKS, fn))
+    text = "".join(lines)
+    with open(ipath, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    with open(mpath, "w", encoding="utf-8") as f:
+        f.write(manifest)
+    print("pack OBJECTS: %d files, %.2f GB, %d packs" % (len(chobs), total / 2**30, len(files)), flush=True)
+    return files, text
+
+
 def shorten_objects(files):
     """The object files' plan with names over FATX_NAME shortened (their first 28 characters, "_", the FNV-1a of the
     whole name): the plan and LONGNAME.TXT's lines."""
@@ -424,7 +479,8 @@ def main():
     # instead of listing 3,421 bundle folders on the drive (AssetDb.ReadFileIndex; the console's first run never got
     # past that listing). Written before LONGNAME.TXT joins the plan, so it lists only converted files.
     index = os.path.join(PACKS, "FILES.TXT")
-    text = "".join(sorted(rel.replace(os.sep, "/") + "\n" for _, rel in plans["objects"] if rel.endswith(".chob")))
+    obj_packs, text = write_object_packs(plans["objects"])
+    plans["objects"] = [e for e in plans["objects"] if not e[1].endswith(".chob")] + [(os.path.join(PACKS, f), f) for f in obj_packs]
     if not (os.path.exists(index) and open(index, encoding="utf-8").read() == text):
         os.makedirs(PACKS, exist_ok=True)
         with open(index, "w", encoding="utf-8", newline="\n") as f:
@@ -475,6 +531,17 @@ def main():
                     removed += 1
                     if not a.dry_run:
                         os.remove(os.path.join(dp, f))
+    objdir = os.path.join(gd, "objects")
+    if os.path.isdir(objdir):
+        for f in os.listdir(objdir):
+            if f.startswith("OBJECTS") and f.endswith(".PAK") and f not in obj_packs:
+                removed += 1
+                if not a.dry_run:
+                    os.remove(os.path.join(objdir, f))
+        if not a.dry_run:   # the loose files' folders, empty now
+            for dp, dirs, fs in os.walk(objdir, topdown=False):
+                if dp != objdir and not os.listdir(dp):
+                    os.rmdir(dp)
     if os.path.isdir(gd):
         for f in os.listdir(gd):
             if f.endswith(".PAK") and f not in packs:

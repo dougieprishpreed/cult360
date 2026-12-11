@@ -528,6 +528,10 @@ namespace Cult360.Player
                 DrawView(vh);
                 Env(v, env);
                 var vp = v.Proj * v.ViewM;
+                // a video on the camera's far plane first, behind what it draws (RenderList.VideoPlanes)
+                foreach (var rv in ui)
+                    if (ReferenceEquals(rv.Camera, cam))
+                        foreach (var it in rv.Items) if (it.Kind == "videofar") { lastMaterial = null; HostItem(it, a); }
                 long ta = System.Diagnostics.Stopwatch.GetTimestamp();
                 foreach (var d in v.Opaque) { Draw3D(d, vp, m); kinds[d.Kind]++; }
                 long tb = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -562,6 +566,9 @@ namespace Cult360.Player
                         foreach (var it in rv.Items) if (it.Kind == "ui" && it.ZDepth <= v.OverUiDepth) HostItem(it, a);
                     }
                 }
+                foreach (var rv in ui)
+                    if (ReferenceEquals(rv.Camera, cam))
+                        foreach (var it in rv.Items) if (it.Kind == "videonear") HostItem(it, a);
             }
             foreach (var rv in ui)
             {

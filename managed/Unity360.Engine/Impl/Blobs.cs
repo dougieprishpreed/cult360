@@ -19,7 +19,7 @@ namespace Unity360.Engine
         static readonly ConditionalWeakTable<byte[], Where> where = new ConditionalWeakTable<byte[], Where>();
 
         // a few files open for these reads (most recent first)
-        static readonly List<(string Path, FileStream Stream)> open = new List<(string, FileStream)>();
+        static readonly List<(string Path, Stream Stream)> open = new List<(string, Stream)>();
 
         public static long ReadCount, ReadBytes;
 
@@ -50,7 +50,7 @@ namespace Unity360.Engine
         /// <summary>count bytes of the file at offset into dst at at.</summary>
         public static void ReadAt(string path, long offset, byte[] dst, int at, int count)
         {
-            FileStream fs = null;
+            Stream fs = null;
             for (int i = 0; i < open.Count; i++)
                 if (open[i].Path == path)
                 {
@@ -60,7 +60,7 @@ namespace Unity360.Engine
                 }
             if (fs == null)
             {
-                fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+                fs = PackFiles.Open(path);
                 open.Insert(0, (path, fs));
                 if (open.Count > 4) { open[open.Count - 1].Stream.Dispose(); open.RemoveAt(open.Count - 1); }
             }

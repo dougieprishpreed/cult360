@@ -689,17 +689,17 @@ namespace Unity360.Engine
         static readonly Dictionary<(ChobFile, int), LinkedListNode<Block>> blocks = new Dictionary<(ChobFile, int), LinkedListNode<Block>>();
         static readonly LinkedList<Block> lru = new LinkedList<Block>();   // most recently used first
         static readonly List<ChobFile> open = new List<ChobFile>();        // most recently used first
-        FileStream stream;
+        System.IO.Stream stream;   // the file, or its slice of a pack (PackFiles)
         long length;
 
-        FileStream Stream()
+        System.IO.Stream Stream()
         {
             if (stream != null)
             {
                 if (open[0] != this) { open.Remove(this); open.Insert(0, this); }
                 return stream;
             }
-            Adopt(new FileStream(SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1));
+            Adopt(PackFiles.Open(SourcePath));
             return stream;
         }
 
@@ -709,7 +709,7 @@ namespace Unity360.Engine
         /// </summary>
         const int MaxOpen = 12;
 
-        void Adopt(FileStream s)
+        void Adopt(System.IO.Stream s)
         {
             stream = s;
             length = s.Length;
@@ -725,7 +725,7 @@ namespace Unity360.Engine
 
         // AssetUnload's pass: the open streams set aside by file while the files are held weakly (a stream doesn't
         // hold its file), and given back to the files that stayed.
-        static readonly Dictionary<string, FileStream> parked = new Dictionary<string, FileStream>();
+        static readonly Dictionary<string, System.IO.Stream> parked = new Dictionary<string, System.IO.Stream>();
 
         /// <summary>After AssetUnload's collection: the streams of the files still loaded go back to them, the rest close.</summary>
         internal static void Reattach(IEnumerable<ChobFile> live)
@@ -783,7 +783,11 @@ namespace Unity360.Engine
             }
         }
         /// <summary>The largest file read whole (MB), and the free memory it must leave (MB).</summary>
-        public static int HotMaxMB = 24, HotRoomMB = 64;
+        /// (U360_HOT_ROOM_MB: the room. On the console free memory is what the textures leave above their 24 MB floor,
+        /// rarely 64 MB once a scene's textures are in; a file held whole there takes textures not drawn lately, which
+        /// the renderer lets go when the player's memory grows.)
+        public static int HotMaxMB = 24,
+            HotRoomMB = int.TryParse(Environment.GetEnvironmentVariable("U360_HOT_ROOM_MB"), out var hr) && hr > 0 ? hr : 64;
         const int HotFrames = 120, HotKeepFrames = 30, HotMinBlocks = 64;
         static ChobFile hot;
         static byte[] hotBytes;
@@ -1026,15 +1030,15 @@ namespace Unity360.Engine
         /// <summary>A converted file read through a 64 KB buffer, seeking over what is skipped.</summary>
         sealed class Scan : IDisposable
         {
-            readonly FileStream fs;
+            readonly System.IO.Stream fs;
             bool taken;
             /// <summary>The open file, kept by the caller (Dispose leaves it open).</summary>
-            public FileStream Take() { taken = true; return fs; }
+            public System.IO.Stream Take() { taken = true; return fs; }
             readonly byte[] b = new byte[64 * 1024];
             int n, i;
             long at;   // file offset of b[0]
             public long BytesRead;
-            public Scan(string path) { fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1); Length = fs.Length; }
+            public Scan(string path) { fs = PackFiles.Open(path); Length = fs.Length; }
             public readonly long Length;
             public long Pos => at + i;
             void Fill()
@@ -1397,7 +1401,7 @@ namespace Unity360.Engine
             if (Raw)
             {
                 var whole = new byte[Count];
-                using (var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1))
+                using (var fs = PackFiles.Open(Path))
                 {
                     fs.Seek(Offset, SeekOrigin.Begin);
                     int got = 0, n;
@@ -1405,8 +1409,8 @@ namespace Unity360.Engine
                 }
                 return whole;
             }
-            var raw = new byte[Math.Min((long)Count * 11, new FileInfo(Path).Length - Offset)];
-            using (var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1))
+            var raw = new byte[Math.Min((long)Count * 11, PackFiles.Length(Path) - Offset)];
+            using (var fs = PackFiles.Open(Path))
             {
                 fs.Seek(Offset, SeekOrigin.Begin);
                 int got = 0, n;

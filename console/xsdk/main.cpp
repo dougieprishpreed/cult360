@@ -454,7 +454,7 @@ const size_t LOAD_ARENA = 8u << 20;
 // their pipelines' index (9 for mode 50), -1 for other items
 static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : -1; }
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_PREMULTEX, MODE_PREMULGAMMA, MODE_LIGHTRAY,
-       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
+       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
        MODE_GRAIN, MODE_BLUR7A, MODES };
 // The effects (items' modes 8-17, Unity360.Engine's Effects): a second
 // texture and twelve floats; the blits (from MODE_COPY) replace their target.
@@ -1334,7 +1334,7 @@ bool Renderer::init() {
     pli.pushConstantRangeCount = 2;
     pli.pPushConstantRanges = ray_push;
     if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &ray_layout_), "vkCreatePipelineLayout (light ray)")) return false;
-    ray_push[1].size = 48;
+    ray_push[1].size = 64;   // the effects' twelve floats; the logo's sixteen (item mode 51)
     pli.setLayoutCount = 2;
     if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &fx_layout_), "vkCreatePipelineLayout (effects)")) return false;
     VkDescriptorPoolSize ps;
@@ -1379,6 +1379,7 @@ bool Renderer::init() {
     frags_[MODE_KNIGHT] = module(knightglow_frag_spirv, KNIGHTGLOW_FRAG_SPIRV_BYTES);
     frags_[MODE_DARK] = module(darkness_frag_spirv, DARKNESS_FRAG_SPIRV_BYTES);
     frags_[MODE_BLURSPRITE] = module(blursprite_frag_spirv, BLURSPRITE_FRAG_SPIRV_BYTES);
+    frags_[MODE_LOGO] = module(logo_frag_spirv, LOGO_FRAG_SPIRV_BYTES);   // item mode 51: Cult of the Lamb's LogoDesaturate_ScreenSpace
     frags_[MODE_COPY] = module(copy_frag_spirv, COPY_FRAG_SPIRV_BYTES);
     frags_[MODE_DOWN4] = module(down4_frag_spirv, DOWN4_FRAG_SPIRV_BYTES);
     frags_[MODE_BLUR7] = module(blur7_frag_spirv, BLUR7_FRAG_SPIRV_BYTES);
@@ -3627,7 +3628,9 @@ void Renderer::frame(const u360_frame* f) {
             }
             // 39: UI drawing a camera's render texture, its texels premultiplied already (premultex.frag)
             // 49: the final image to the screen through the brightness setting's gamma (premulgamma.frag)
-            int m = mode < 20 ? (int)PIPE_MODE[mode] : mode == 39 ? (int)MODE_PREMULTEX : mode == 49 ? (int)MODE_PREMULGAMMA : (int)MODE_SPRITE;
+            // 51: Cult of the Lamb's LogoDesaturate_ScreenSpace (logo.frag, sixteen floats)
+            int m = mode < 20 ? (int)PIPE_MODE[mode] : mode == 39 ? (int)MODE_PREMULTEX : mode == 49 ? (int)MODE_PREMULGAMMA
+                  : mode == 51 ? (int)MODE_LOGO : (int)MODE_SPRITE;
             VkPipeline pipe;
             if (mode == 7) {   // a sprite mask: the stencil alone
                 if (it.stencil != 1 && it.stencil != 2) continue;
@@ -3664,7 +3667,7 @@ void Renderer::frame(const u360_frame* f) {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, ray ? 3 : 2, sets, 0, NULL);
                 pushed = VK_NULL_HANDLE;
                 use_layout(layout);
-                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, ray ? 16 : 48, it.params);
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, ray ? 16 : m == MODE_LOGO ? 64 : 48, it.params);
                 g_memcpy(&ring[used], &f->vertices[it.first], it.count * sizeof(u360_vertex));
                 vkCmdDraw(cmd, it.count, 1, (uint32_t)used, 0);
                 ++draws;
