@@ -147,8 +147,9 @@ namespace Unity360.Engine
             public bool Step(int ms)
             {
                 ChobObject.LoadPhase = true;
+                ChobObject.BatchBegin();   // a slice's objects read in file order (ChobObject.Prefetch), let go as it ends
                 try { return StepCore(ms); }
-                finally { ChobObject.LoadPhase = false; }
+                finally { ChobObject.BatchEnd(); ChobObject.LoadPhase = false; }
             }
 
             bool StepCore(int ms)
@@ -172,6 +173,12 @@ namespace Unity360.Engine
                             if (Over()) return false;
                             break;
                         case 1:
+                            if (next < gameObjects.Count)
+                            {
+                                var ahead = gameObjects.GetRange(next, Math.Min(1024, gameObjects.Count - next));
+                                ChobObject.Prefetch(ahead);
+                                ChobObject.Prefetch(SceneBuild.ComponentsOf(ahead));
+                            }
                             while (next < gameObjects.Count)
                             {
                                 build.CreateOne(gameObjects[next++]);

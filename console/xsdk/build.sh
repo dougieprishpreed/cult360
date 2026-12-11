@@ -80,6 +80,8 @@ mkdir -p "$DST/licenses"
 cp "$OUT/$NAME" "$DST/$NAME"
 # The module's data segments, which the XEX reads from GameData at start (the C stage's file: this build's).
 [ ! -f "$PLAYER/PLAYER.DAT" ] || cp "$PLAYER/PLAYER.DAT" "$DST/$DAT"
+# The paged code (console/xsdk/paging.c), packed for this XEX: beside PLAYER.DAT in GameData. An old one goes.
+if [ -f "$PLAYER/paged/stubs.S" ]; then cp "$OUT/cmake/CODE.PAK" "$DST/CODE.PAK"; else rm -f "$DST/CODE.PAK"; fi
 # The link map, kept beside the XEX (and by commit in work/maps): a fault's address in default.log names its function.
 mkdir -p "$ROOT/work/maps"
 cp "$OUT/cmake/cult360.map" "$DST/${NAME%.xex}.map"

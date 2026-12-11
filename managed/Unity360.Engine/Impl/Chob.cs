@@ -106,6 +106,7 @@ namespace Unity360.Engine
                     var buf = Data;
                     int at = Offset, holeAt = -1;
                     if (buf == null && again != null) { buf = again; at = 0; }
+                    else if (buf == null && batched.Count > 0 && batched.TryGetValue(this, out var bb)) { buf = bb.buf; at = bb.at; BatchHits++; }
                     else if (buf == null)
                     {
                         // From the drive, through the block cache: the object's bytes, less its font data. Into the
@@ -229,6 +230,119 @@ namespace Unity360.Engine
         /// room's 534 meshes (19 MB) were each parsed for their name, let go by the tree budget and parsed again
         /// for their vertices; its components were parsed for m_Enabled and again for their fields.
         /// </summary>
+        // ---- Batched reads (SceneBuild: a scene, a prefab's shell, a copy made from data)
+        // The objects a build is about to parse, read from the drive in file order: sorted by offset, neighbours less
+        // than BatchGap apart read as one run (at most BatchRun bytes), each object's bytes copied into the batch's
+        // arena, where Tree and Head take them until the outermost build ends. Run 12 (build 45): Game Biome Intro's
+        // rooms (BiomeGenerator.InstantiatePrefabs, 8,400 and 5,300 GameObjects) were walked parent to child, each
+        // GameObject and Transform parsed twice (the walk, then the build; the trees between let go by the budget),
+        // at offsets in no useful order: 25,000 32 KB block reads (~800 MB) for 7 MB of objects, the console's 1.3 GB
+        // two-minute frame. In file order: ~1,500 reads, ~20 MB.
+        static readonly Dictionary<ChobObject, (byte[] buf, int at)> batched = new Dictionary<ChobObject, (byte[], int)>();
+        static readonly List<byte[]> batchArena = new List<byte[]>();
+        static int batchArenaUsed, batchDepth;
+        static long batchBytes;
+        static byte[] batchScratch;
+        // Neighbours up to 32 KB apart are read as one run, up to 1 MB: a USB request costs about a millisecond, so for
+        // hn73's 11,853 objects of CAB-76aca a 4 KB gap made 1,433 reads (13 MB), 16 KB 644 (19 MB), 64 KB 4 (34 MB).
+        const int BatchGap = 32 << 10, BatchRun = 1 << 20, BatchChunk = 256 << 10;
+        /// <summary>The batch's arena at most (MB, U360_BATCH_MB; half when memory is low; 0: no batched reads).</summary>
+        public static int BatchMB = int.TryParse(Environment.GetEnvironmentVariable("U360_BATCH_MB"), out var bmb) ? bmb : 16;
+        public static long BatchRuns, BatchRunBytes, BatchObjects, BatchHits;
+        static readonly List<ChobObject> batchWant = new List<ChobObject>();
+        struct Want { public ChobFile File; public int Off, Len; public ChobObject Obj; }
+        static Want[] batchSpan = new Want[256];
+
+        /// <summary>A build begins (nested builds share the outermost one's batch).</summary>
+        public static void BatchBegin()
+        {
+            if (batchDepth++ == 0) ChobFile.IndexPagesWide = true;
+        }
+
+        /// <summary>A build ends: the outermost one lets the batch's bytes go.</summary>
+        public static void BatchEnd()
+        {
+            if (--batchDepth > 0) return;
+            batchDepth = 0;
+            batched.Clear();
+            batchArena.Clear();
+            batchArenaUsed = 0;
+            batchBytes = 0;
+            ChobFile.IndexPagesWide = false;
+            ChobFile.TrimIndexPages();
+        }
+
+        /// <summary>Reads the objects of objs not yet in memory, in file order (inside BatchBegin/BatchEnd only).</summary>
+        public static void Prefetch(List<ChobObject> objs)
+        {
+            if (batchDepth == 0 || BatchMB <= 0 || objs.Count == 0) return;
+            long cap = (long)(ChobFile.LowMemory ? BatchMB / 2 : BatchMB) << 20;
+            batchWant.Clear();
+            foreach (var o in objs)
+                if (o != null && o.unparsed && o.again == null && o.File != null && o.File.data == null && o.File.SourcePath != null
+                    && !o.File.IsHot && o.HoleLen == 0 && !batched.ContainsKey(o))
+                    batchWant.Add(o);
+            if (batchWant.Count < 2) return;
+            // the records in index order (each index page read once), then the objects in file order
+            batchWant.Sort((a, b) => a.File != b.File ? RuntimeHelpersHash(a.File).CompareTo(RuntimeHelpersHash(b.File)) : a.Rec.CompareTo(b.Rec));
+            int n = batchWant.Count;
+            if (batchSpan.Length < n) batchSpan = new Want[Math.Max(n, batchSpan.Length * 2)];
+            for (int k = 0; k < n; k++)
+            {
+                var o = batchWant[k];
+                batchSpan[k] = new Want { File = o.File, Off = o.Offset, Len = o.Length, Obj = o };
+            }
+            Array.Sort(batchSpan, 0, n, WantOrder.It);
+            int i = 0;
+            while (i < n)
+            {
+                var f = batchSpan[i].File;
+                long start = batchSpan[i].Off, end = start + batchSpan[i].Len;
+                int j = i + 1;
+                while (j < n && batchSpan[j].File == f)
+                {
+                    long o = batchSpan[j].Off, e = o + batchSpan[j].Len;
+                    if (o - end > BatchGap || Math.Max(end, e) - start > BatchRun) break;
+                    end = Math.Max(end, e);
+                    j++;
+                }
+                int len = (int)(end - start);
+                if (batchBytes + len > cap) break;   // full: the rest read as before
+                if (batchScratch == null || batchScratch.Length < len) batchScratch = new byte[Math.Max(len, 256 << 10)];
+                f.ReadRaw(start, batchScratch, len);
+                BatchRuns++;
+                BatchRunBytes += len;
+                for (int k = i; k < j; k++)
+                {
+                    var w = batchSpan[k];
+                    if (batched.ContainsKey(w.Obj)) continue;
+                    byte[] chunk;
+                    if (batchArena.Count == 0 || batchArenaUsed + w.Len > batchArena[batchArena.Count - 1].Length)
+                    {
+                        chunk = new byte[Math.Max(w.Len, BatchChunk)];
+                        batchArena.Add(chunk);
+                        batchArenaUsed = 0;
+                    }
+                    else chunk = batchArena[batchArena.Count - 1];
+                    Buffer.BlockCopy(batchScratch, (int)(w.Off - start), chunk, batchArenaUsed, w.Len);
+                    batched[w.Obj] = (chunk, batchArenaUsed);
+                    batchArenaUsed += w.Len;
+                    batchBytes += w.Len;
+                    BatchObjects++;
+                }
+                i = j;
+            }
+            for (int k = 0; k < n; k++) batchSpan[k] = default;
+        }
+
+        sealed class WantOrder : IComparer<Want>
+        {
+            public static readonly WantOrder It = new WantOrder();
+            public int Compare(Want a, Want b) => a.File != b.File ? RuntimeHelpersHash(a.File).CompareTo(RuntimeHelpersHash(b.File)) : a.Off.CompareTo(b.Off);
+        }
+
+        static int RuntimeHelpersHash(object o) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+
         public object Head(string key)
         {
             if (!unparsed) return Unity360.Engine.Tree.Get(tree, key);
@@ -236,6 +350,7 @@ namespace Unity360.Engine
             int at, end;
             if (Data != null) { buf = Data; at = Offset; end = Offset + Length; }
             else if (again != null) { buf = again; at = 0; end = again.Length; }
+            else if (batched.Count > 0 && batched.TryGetValue(this, out var bb)) { buf = bb.buf; at = bb.at; end = bb.at + Length; BatchHits++; }
             else
             {
                 int n = Math.Min(Length, firstBuf.Length);
@@ -483,6 +598,26 @@ namespace Unity360.Engine
         static readonly Dictionary<(ChobFile, int), LinkedListNode<IndexPage>> indexPages = new Dictionary<(ChobFile, int), LinkedListNode<IndexPage>>();
         static readonly LinkedList<IndexPage> indexLru = new LinkedList<IndexPage>();
         sealed class IndexPage { public ChobFile File; public int Page; public readonly byte[] Data = new byte[PageBytes]; }
+        /// <summary>
+        /// While a build runs (ChobObject.BatchBegin) the index pages may grow to U360_BATCH_INDEX_KB (8 MB): hn74's room
+        /// builds looked up 5.3 million records, 47,919 page reads of 32 KB (1.5 GB) through the 1 MB kept when memory is
+        /// low. Trimmed back as the build ends.
+        /// </summary>
+        internal static bool IndexPagesWide;
+        static readonly int BatchIndexPages =
+            (int.TryParse(Environment.GetEnvironmentVariable("U360_BATCH_INDEX_KB"), out var bik) && bik > 0 ? bik : 8192) / (PageBytes >> 10);
+
+        internal static void TrimIndexPages()
+        {
+            int budget = LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
+            while (indexLru.Count > budget && indexLru.Last != null)
+            {
+                var old = indexLru.Last;
+                indexLru.RemoveLast();
+                indexPages.Remove((old.Value.File, old.Value.Page));
+                if (old.Value.File.pageNo == old.Value.Page) { old.Value.File.pageNo = -1; old.Value.File.pageData = null; }
+            }
+        }
         byte[] pageData;
         int pageNo = -1;
 
@@ -497,7 +632,7 @@ namespace Unity360.Engine
             }
             else
             {
-                int budget = LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
+                int budget = IndexPagesWide ? Math.Max(indexPagesBudget, BatchIndexPages) : LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
                 while (indexLru.Count >= budget && indexLru.Last != null)
                 {
                     var old = indexLru.Last;
@@ -735,6 +870,11 @@ namespace Unity360.Engine
         /// <summary>Bytes of blocks kept (the console host sets a smaller budget).</summary>
         public static long BlockBudget = long.TryParse(Environment.GetEnvironmentVariable("U360_BLOCK_BUDGET_MB"), out var bb) ? bb << 20 : 16L << 20;
         public static int BlockReads;
+        // U360_TRACE_THRASH=n: the managed stack when one file misses the blocks n times in a frame (once per file).
+        static readonly int TraceThrash = int.TryParse(Environment.GetEnvironmentVariable("U360_TRACE_THRASH"), out var tt) ? tt : 0;
+        static int thrashFrame = -1;
+        static readonly Dictionary<ChobFile, int> thrashMisses = new Dictionary<ChobFile, int>();
+        static readonly HashSet<string> thrashTraced = new HashSet<string>();
         internal static readonly bool TraceReads = Environment.GetEnvironmentVariable("U360_TRACE_READS") == "1";
 
         sealed class Block { public ChobFile File; public int Index, Count; public byte[] Data; }
@@ -882,6 +1022,16 @@ namespace Unity360.Engine
             if (hot != null && (Clock.FrameCount - hotFrame > HotFrames || FreeMemoryMB == null || FreeMemoryMB() < HotRoomMB / 2)) DropHot();
         }
 
+        internal bool IsHot => hot == this;
+
+        /// <summary>count bytes of the file from off into dst, straight from the drive (ChobObject.Prefetch's runs).</summary>
+        internal void ReadRaw(long off, byte[] dst, int count)
+        {
+            var fs = Stream();
+            fs.Seek(off, SeekOrigin.Begin);
+            ReadFully(fs, dst, 0, count);
+        }
+
         /// <summary>count bytes of the file from off into dst at at (through the blocks; long runs straight).</summary>
         internal void ReadAt(long off, byte[] dst, int at, int count)
         {
@@ -973,6 +1123,14 @@ namespace Unity360.Engine
             b.Count = got;
             BlockReads++;
             blockMisses++;
+            if (TraceThrash > 0)
+            {
+                if (thrashFrame != Clock.FrameCount) { thrashFrame = Clock.FrameCount; thrashMisses.Clear(); }
+                thrashMisses.TryGetValue(this, out int tm);
+                thrashMisses[this] = ++tm;
+                if (tm == TraceThrash && thrashTraced.Add(Name ?? "?"))
+                    Console.WriteLine($"THRASH {Name} frame {Clock.FrameCount}: {tm} block misses this frame ({length >> 10} KB file); stack:\n{Environment.StackTrace}");
+            }
             lru.AddFirst(node);
             blocks[(this, index)] = node;
             return b;

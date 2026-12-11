@@ -605,19 +605,70 @@ namespace Unity360.Engine
         public static SceneBuild Scene(ChobFile f, int sceneHandle)
         {
             var b = new SceneBuild { File = f, SceneHandle = sceneHandle };
-            b.Create(f.OfType("GameObject").ToList());
-            b.Finish();
+            ChobObject.BatchBegin();
+            try
+            {
+                var gos = f.OfType("GameObject").ToList();
+                ChobObject.Prefetch(gos);
+                ChobObject.Prefetch(ComponentsOf(gos));
+                b.Create(gos);
+                b.Finish();
+            }
+            finally { ChobObject.BatchEnd(); }
             return b;
         }
 
         /// <summary>The prefab hierarchy containing a GameObject asset.</summary>
         public static SceneBuild Prefab(ChobObject goObj, NGameObject shell = null)
         {
-            var root = RootOf(goObj);
-            var b = new SceneBuild { File = goObj.File, IsAsset = true, shell = shell, shellPathId = root.PathId };
-            b.Create(Hierarchy(root));
-            b.Finish();
-            return b;
+            ChobObject.BatchBegin();
+            try
+            {
+                var root = RootOf(goObj);
+                var b = new SceneBuild { File = goObj.File, IsAsset = true, shell = shell, shellPathId = root.PathId };
+                b.Create(Hierarchy(root));
+                b.Finish();
+                return b;
+            }
+            finally { ChobObject.BatchEnd(); }
+        }
+
+        /// <summary>The components of the GameObjects (their records), for ChobObject.Prefetch.</summary>
+        internal static List<ChobObject> ComponentsOf(List<ChobObject> gos)
+        {
+            var list = new List<ChobObject>();
+            foreach (var g in gos)
+                foreach (var c in Tree.List(g.Tree, "m_Component"))
+                    if (AssetDb.Lookup(g.File, Tree.Ptr(c, "component")) is ChobObject co) list.Add(co);
+            return list;
+        }
+
+        /// <summary>
+        /// The hierarchy under root read ahead a level at a time, each level's GameObjects, then their components, then
+        /// their children's Transforms in file order (ChobObject.Prefetch), so the walk and the build after it parse
+        /// from memory.
+        /// </summary>
+        static void Warm(ChobObject root)
+        {
+            var f = root.File;
+            var level = new List<ChobObject> { root };
+            var childTransforms = new List<ChobObject>();
+            for (int depth = 0; level.Count > 0 && depth < 256; depth++)
+            {
+                ChobObject.Prefetch(level);
+                var comps = ComponentsOf(level);
+                ChobObject.Prefetch(comps);
+                childTransforms.Clear();
+                foreach (var co in comps)
+                    if (co.Type == "Transform" || co.Type == "RectTransform")
+                        foreach (var c in Tree.List(co.Tree, "m_Children"))
+                            if (c is PPtr cp && AssetDb.Lookup(f, cp) is ChobObject ct) childTransforms.Add(ct);
+                ChobObject.Prefetch(childTransforms);
+                var next = new List<ChobObject>();
+                foreach (var ct in childTransforms)
+                    if (AssetDb.Lookup(f, Tree.Ptr(ct.Tree, "m_GameObject")) is ChobObject cg) next.Add(cg);
+                level = next;
+            }
         }
 
         /// <summary>
@@ -626,11 +677,16 @@ namespace Unity360.Engine
         /// </summary>
         public static SceneBuild Instance(ChobObject root)
         {
-            var b = new SceneBuild { File = root.File, IsCopy = true, SceneHandle = Scenes.ActiveHandle };
-            b.Create(Hierarchy(root));
-            b.Finish();
-            b.Root = b.Objects.TryGetValue(root.PathId, out var r) ? Engine.Objects.Peek(r) as NGameObject : null;
-            return b;
+            ChobObject.BatchBegin();
+            try
+            {
+                var b = new SceneBuild { File = root.File, IsCopy = true, SceneHandle = Scenes.ActiveHandle };
+                b.Create(Hierarchy(root));
+                b.Finish();
+                b.Root = b.Objects.TryGetValue(root.PathId, out var r) ? Engine.Objects.Peek(r) as NGameObject : null;
+                return b;
+            }
+            finally { ChobObject.BatchEnd(); }
         }
 
         /// <summary>A copy built from the data (Instance): no persistent records, nothing registered as the file's.</summary>
@@ -665,6 +721,7 @@ namespace Unity360.Engine
         static List<ChobObject> Hierarchy(ChobObject root)
         {
             var f = root.File;
+            Warm(root);
             var list = new List<ChobObject>();
             void Collect(ChobObject g)
             {

@@ -87,14 +87,20 @@ python tools\stage_console.py --to E:\Apps\cult360
 - `build_managed.py --stage wasm,c` compiles the game and the engine ahead of time to WebAssembly (about 145 MB, 18
   minutes) and translates it to C (`work\managed\c`, about 760 MB in 400 files, and `PLAYER.DAT`, the module's data).
   `--all-cold` builds every function for size until a sampled list of the hot ones exists.
+  The C stage also pages code out (`tools/paging.py`): the functions that never ran in a coverage run, listed in
+  `work\managed\ran_functions.txt`, move to `work\managed\c\paged` in groups the console loads when first called. The
+  XEX keeps about 23 MB of code instead of about 150 MB. Without the list, or with `--no-paged`, every function stays in
+  the XEX. To make the list again after large changes: `build_console.py --stage native --coverage`, run
+  `work\console\native\host_native_cov.exe` to the first gameplay scene, then `tools/coverage.py` with `--out`.
 - `build_console.py --stage native` builds `work\console\native\host_native.exe`, the console build's code as a
   headless PC program (about 10 minutes). Check it before every console build: from Git Bash,
   `MSYS_NO_PATHCONV=1 work/console/native/host_native.exe --root work/stage_pc --frames 3000 -- run --console 1 --data /GameData --save /save`
   should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
 - `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
-  `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB).
+  `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB). With paged code it also
+  writes `CODE.PAK` (`console/xsdk/page_pack.py`), the groups ready to load.
 - `stage_console.py` puts `default.xex`, `GameData` (objects, the texture pack `CTEX0.PAK`, the audio pack, videos,
-  the Addressables catalog, `PLAYER.DAT`, the FMOD banks' programs) and the licences in one folder: about 2.9 GB. Copy it to the console's drive
-  and start `default.xex`. Staging again copies only what changed. The XEX and `PLAYER.DAT` must come from the same
-  build.
+  the Addressables catalog, `PLAYER.DAT`, `CODE.PAK`, the FMOD banks' programs) and the licences in one folder: about
+  3 GB. Copy it to the console's drive and start `default.xex`. Staging again copies only what changed. The XEX,
+  `PLAYER.DAT` and `CODE.PAK` must come from the same build.
 - The console writes its log to `cult360.txt` beside `default.xex`.

@@ -149,6 +149,10 @@ void flush_log(bool sync = false) {
 }
 
 void logf(const char* fmt, ...);
+#ifdef U360_PAGED
+extern "C" int u360_paging_init(const char* path);
+extern "C" void u360_page_stats(uint32_t* out);
+#endif
 // A diagnostic line: written unless this is a release build (u360_diag 0, U360_RELEASE).
 #define diagf(...) do { if (u360_diag) logf(__VA_ARGS__); } while (0)
 
@@ -4399,6 +4403,12 @@ void host_report() {
     u360_audio_memory(am);
     diagf("audio memory: %u clips decoded %u KB (peak %u), compressed %u KB open + %u KB kept, stream buffers %u KB, %u decoders",
          am[0], am[1], am[2], am[3], am[4], am[5], am[6]);
+#ifdef U360_PAGED
+    uint32_t pg[8];
+    u360_page_stats(pg);
+    diagf("code pages: %u groups loaded (%u KB read in %u ms, the slowest %u ms), %u evicted; %u KB in the region now "
+          "(most %u) of %u KB", pg[0], pg[1], pg[2], pg[3], pg[4], pg[5], pg[6], pg[7]);
+#endif
     g_renderer->gpu_wait_ms = g_renderer->present_ms = 0;
     g_report_due = false;
 }
@@ -5420,6 +5430,14 @@ int main() {
     u360_frame_drain = 0;   // the log thread drains the player's output instead
     g_player_started = true;
     u360_guest_start_hook = paint_game_stack;
+#ifdef U360_PAGED
+    // Code paging (console/xsdk/paging.c): the functions not in the XEX come from GameData/CODE.PAK when called.
+    if (u360_paging_init("game:/GameData/CODE.PAK") != 0) {
+        logf("stopping: the game's code that isn't in the XEX can't be read (GameData/CODE.PAK, from the same build)");
+        flush_log(true);
+        return 0;
+    }
+#endif
     int code = u360_start(GAME_STACK_MB, 0);
     save_drain();
     memory_mb(&f, &t);
