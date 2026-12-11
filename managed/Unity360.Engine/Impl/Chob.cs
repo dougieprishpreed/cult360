@@ -469,20 +469,72 @@ namespace Unity360.Engine
         Dictionary<ulong, ushort> kindOf;   // (class, type) -> kind, to decode a record read from the drive
         int lastRec = -1, lastKind, lastOff, lastLen;
         long lastId;
-        static readonly byte[] recBuf = new byte[32];
-        /// <summary>Index records read from the drive (lazy files).</summary>
-        public static long LazyRecordReads;
+        /// <summary>Index records read from the drive (lazy files), and the index pages read for them.</summary>
+        public static long LazyRecordReads, IndexPageReads;
+
+        // The index pages (four fences' 1,024 records, 32 KB) read straight from the file, kept in their own LRU
+        // (U360_INDEX_PAGES_KB, 2 MB; half when memory is low). Run 12 (build 45): a lookup's eight 32-byte reads went
+        // through the object blocks, and with those cut for low memory the pools' first fill after GenerateRoom read
+        // 1.3 GB in two minutes, one frame. hn69's 8 KB pages, a quarter of 1 MB when low: 96,772 page reads by Game
+        // Biome Intro (lookups hop between neighbouring fences).
+        const int PageShift = FenceShift + 2, PageBytes = 32 << PageShift;
+        static readonly int indexPagesBudget =
+            (int.TryParse(Environment.GetEnvironmentVariable("U360_INDEX_PAGES_KB"), out var ipk) && ipk > 0 ? ipk : 2048) / (PageBytes >> 10);
+        static readonly Dictionary<(ChobFile, int), LinkedListNode<IndexPage>> indexPages = new Dictionary<(ChobFile, int), LinkedListNode<IndexPage>>();
+        static readonly LinkedList<IndexPage> indexLru = new LinkedList<IndexPage>();
+        sealed class IndexPage { public ChobFile File; public int Page; public readonly byte[] Data = new byte[PageBytes]; }
+        byte[] pageData;
+        int pageNo = -1;
+
+        byte[] PageOf(int i, out int at)
+        {
+            int page = i >> PageShift;
+            at = (i & ((1 << PageShift) - 1)) * 32;
+            if (page == pageNo && pageData != null) return pageData;
+            if (indexPages.TryGetValue((this, page), out var node))
+            {
+                if (node != indexLru.First) { indexLru.Remove(node); indexLru.AddFirst(node); }
+            }
+            else
+            {
+                int budget = LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
+                while (indexLru.Count >= budget && indexLru.Last != null)
+                {
+                    var old = indexLru.Last;
+                    indexLru.RemoveLast();
+                    indexPages.Remove((old.Value.File, old.Value.Page));
+                    if (old.Value.File.pageNo == old.Value.Page) { old.Value.File.pageNo = -1; old.Value.File.pageData = null; }
+                    node = old;   // its array is used again
+                }
+                node ??= new LinkedListNode<IndexPage>(new IndexPage());
+                node.Value.File = this; node.Value.Page = page;
+                int first = page << PageShift, n = Math.Min(1 << PageShift, count - first);
+                if (hot == this) Buffer.BlockCopy(hotBytes, (int)(lazyAt + (long)first * 32), node.Value.Data, 0, n * 32);
+                else
+                {
+                    var fs = Stream();
+                    fs.Seek(lazyAt + (long)first * 32, SeekOrigin.Begin);
+                    ReadFully(fs, node.Value.Data, 0, n * 32);
+                }
+                IndexPageReads++;
+                indexLru.AddFirst(node);
+                indexPages[(this, page)] = node;
+            }
+            pageNo = page;
+            pageData = node.Value.Data;
+            return pageData;
+        }
 
         void Rec(int i)
         {
             if (i == lastRec) return;
-            ReadAt(lazyAt + (long)i * 32, recBuf, 0, 32);
+            var recBuf = PageOf(i, out int a);
             LazyRecordReads++;
-            lastId = (long)(U32At(recBuf, 0) | (ulong)U32At(recBuf, 4) << 32);
-            ulong key = U32At(recBuf, 8) | (ulong)U32At(recBuf, 12) << 32;
+            lastId = (long)(U32At(recBuf, a) | (ulong)U32At(recBuf, a + 4) << 32);
+            ulong key = U32At(recBuf, a + 8) | (ulong)U32At(recBuf, a + 12) << 32;
             lastKind = kindOf[key];
-            lastOff = (int)U32At(recBuf, 16);
-            lastLen = (int)U32At(recBuf, 20);
+            lastOff = (int)U32At(recBuf, a + 16);
+            lastLen = (int)U32At(recBuf, a + 20);
             lastRec = i;
         }
 
@@ -870,6 +922,9 @@ namespace Unity360.Engine
         internal static void DropBlocks()
         {
             DropHot();
+            foreach (var pg in indexLru) { pg.File.pageNo = -1; pg.File.pageData = null; }
+            indexLru.Clear();
+            indexPages.Clear();
             blocks.Clear();
             lru.Clear();
             foreach (var f in open)

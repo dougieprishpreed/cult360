@@ -140,6 +140,7 @@ namespace Unity360.Engine
 
         public static void Frame(float realDelta)
         {
+            UnsafeMemory.FrameEnd();   // the last frame's Allocator.Temp blocks
             Clock.FrameCount++;
             Clock.RealtimeSinceStartup += realDelta;
             float dt = Math.Min(realDelta, Clock.MaximumDeltaTime);

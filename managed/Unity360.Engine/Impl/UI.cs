@@ -742,12 +742,20 @@ namespace Unity360.Engine
         // UIVertex stream helpers (VertexHelper): split/merge List<T> streams.
         public static void UnityEngine_CanvasRenderer__SplitUIVertexStreamsInternal(object verts, object positions, object colors, object uv0S, object uv1S, object uv2S, object uv3S, object normals, object tangents)
         {
+            // (the uv streams: List<Vector4> from Unity 2020 on, as in CreateUIVertexStreamInternal)
             var v = (List<UIVertex>)verts;
-            var p = (List<Vector3>)positions; var c = (List<Color32>)colors; var u0 = (List<Vector2>)uv0S; var u1 = (List<Vector2>)uv1S;
-            var u2 = (List<Vector2>)uv2S; var u3 = (List<Vector2>)uv3S; var n = (List<Vector3>)normals; var t = (List<Vector4>)tangents;
-            p.Clear(); c.Clear(); u0.Clear(); u1.Clear(); u2.Clear(); u3.Clear(); n.Clear(); t.Clear();
-            foreach (var x in v) { p.Add(x.position); c.Add(x.color); u0.Add(x.uv0); u1.Add(x.uv1); u2.Add(x.uv2); u3.Add(x.uv3); n.Add(x.normal); t.Add(x.tangent); }
+            var p = (List<Vector3>)positions; var c = (List<Color32>)colors; var n = (List<Vector3>)normals; var t = (List<Vector4>)tangents;
+            p.Clear(); c.Clear(); n.Clear(); t.Clear();
+            UvClear(uv0S); UvClear(uv1S); UvClear(uv2S); UvClear(uv3S);
+            foreach (var x in v)
+            {
+                p.Add(x.position); c.Add(x.color); n.Add(x.normal); t.Add(x.tangent);
+                UvAdd(uv0S, x.uv0); UvAdd(uv1S, x.uv1); UvAdd(uv2S, x.uv2); UvAdd(uv3S, x.uv3);
+            }
         }
+
+        static void UvClear(object list) { if (list is List<Vector4> l4) l4.Clear(); else if (list is List<Vector2> l2) l2.Clear(); }
+        static void UvAdd(object list, Vector4 uv) { if (list is List<Vector4> l4) l4.Add(uv); else if (list is List<Vector2> l2) l2.Add(uv); }
         public static void UnityEngine_CanvasRenderer__SplitIndicesStreamsInternal(object verts, object indices)
         {
             var v = (List<UIVertex>)verts; var i = (List<int>)indices;
@@ -756,21 +764,30 @@ namespace Unity360.Engine
         }
         public static void UnityEngine_CanvasRenderer__CreateUIVertexStreamInternal(object verts, object positions, object colors, object uv0S, object uv1S, object uv2S, object uv3S, object normals, object tangents, object indices)
         {
+            // (Unity 2020 on: the uv streams are List<Vector4>, UIVertex.uv0-3 Vector4; before, List<Vector2>. Run 12:
+            // TranslucentImage.ModifyMesh's InvalidCastException.)
             var v = (List<UIVertex>)verts;
-            var p = (List<Vector3>)positions; var c = (List<Color32>)colors; var u0 = (List<Vector2>)uv0S; var u1 = (List<Vector2>)uv1S;
-            var u2 = (List<Vector2>)uv2S; var u3 = (List<Vector2>)uv3S; var n = (List<Vector3>)normals; var t = (List<Vector4>)tangents; var ind = (List<int>)indices;
+            var p = (List<Vector3>)positions; var c = (List<Color32>)colors;
+            var n = (List<Vector3>)normals; var t = (List<Vector4>)tangents; var ind = (List<int>)indices;
             v.Clear();
             foreach (int k in ind)
             {
                 var x = new UIVertex
                 {
-                    position = p[k], color = k < c.Count ? c[k] : (Color32)Color.white, uv0 = k < u0.Count ? u0[k] : Vector2.zero, uv1 = k < u1.Count ? u1[k] : Vector2.zero,
-                    uv2 = k < u2.Count ? u2[k] : Vector2.zero, uv3 = k < u3.Count ? u3[k] : Vector2.zero,
+                    position = p[k], color = k < c.Count ? c[k] : (Color32)Color.white,
                     normal = k < n.Count ? n[k] : Vector3.back, tangent = k < t.Count ? t[k] : new Vector4(1, 0, 0, -1),
                 };
+                x.uv0 = UvAt(uv0S, k); x.uv1 = UvAt(uv1S, k); x.uv2 = UvAt(uv2S, k); x.uv3 = UvAt(uv3S, k);
                 v.Add(x);
             }
         }
+
+        static Vector4 UvAt(object list, int k) => list switch
+        {
+            List<Vector4> l4 => k < l4.Count ? l4[k] : Vector4.zero,
+            List<Vector2> l2 => k < l2.Count ? (Vector4)l2[k] : Vector4.zero,
+            _ => Vector4.zero,
+        };
 
         // ------------------------------------------------------------ Mesh
 

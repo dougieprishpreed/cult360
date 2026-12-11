@@ -620,6 +620,10 @@ internal static class Program
         // Cult of the Lamb's save writer: its MessagePack saves written on a thread of their own (the console player has
         // one thread: the work runs where it starts), every file AES-encrypted (System.Security.Cryptography is a stub on
         // wasi: Platform's AES and SaveCrypto's stream, the same bytes)
+        // A* Pathfinding's path threads (PathProcessor starts CalculatePathsThreaded loops): the player has one thread, so
+        // no path threads, as A* runs where there are none (its paths in a coroutine on the main thread); run 12's
+        // PlatformNotSupportedException in AstarPath.Awake left Game Biome Intro without a path processor.
+        ("AstarPath", "System.Int32 AstarPath::CalculateThreadCount(Pathfinding.ThreadCount)", "NoPathThreads"),
         ("MMJsonDataReadWriter`1", "System.Void System.Threading.Thread::.ctor(System.Threading.ThreadStart)", "NewThread"),
         ("MMJsonDataReadWriter`1", "System.Void System.Threading.Thread::Start()", "StartThread"),
         ("MMJsonDataReadWriter`1", "System.Security.Cryptography.Aes System.Security.Cryptography.Aes::Create()", "AesCreate"),

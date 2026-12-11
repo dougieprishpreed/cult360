@@ -133,6 +133,11 @@ void flush_log(bool sync = false) {
     }
     pthread_mutex_unlock(&g_log_lock);
     if (lines.empty()) return;
+    // One thread at a time in the file (the log writer, and a screenshot's or a check's sync from another): run 12
+    // (build 45) stopped for good right after a screenshot's line, the stall reports silent too, as two threads in
+    // fwrite/fsync on one FILE would leave it.
+    static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&file_lock);
     if (!g_log_file) g_log_file = fopen(U360_LOG_PATH, "ab");
     if (g_log_file) {
         fwrite(lines.data(), 1, lines.size(), g_log_file);
@@ -140,6 +145,7 @@ void flush_log(bool sync = false) {
         // On the drive even if the console freezes next (no fault handler).
         if (sync) fsync(fileno(g_log_file));
     }
+    pthread_mutex_unlock(&file_lock);
 }
 
 void logf(const char* fmt, ...);
@@ -753,6 +759,11 @@ public:
     unsigned dense_verts_, dense_frame_;   // the window's frame with the most vertices (over 15,000)
     char dense_top_[320];                  // and the textures drawing most of them
     unsigned uploads, evictions;
+    // Textures refused for memory (drawn without, or at half size): counts, and the bytes refused in the last 120
+    // frames (the player's free figure owes them: player_free_mb).
+    unsigned starved_, halved_, starved_at_;
+    size_t starved_bytes_;
+    void memory_figures();
 
 private:
     bool vk(VkResult r, const char* what) {
@@ -1038,6 +1049,8 @@ bool Renderer::init() {
     host_gpu_frames_ = host_passes_ = host_slow_ = host_slow_logged_ = 0;
     ts_period_ms_ = 0;
     uploads = evictions = 0;
+    starved_ = halved_ = starved_at_ = 0;
+    starved_bytes_ = 0;
     frame_ = 0;
     frame_no_ = 0;
     texture_bytes_ = 0;
@@ -1801,6 +1814,18 @@ void Renderer::save_shot() {
     }
     if (fd >= 0) close(fd);
     logf("screenshot %s: %s (frame %u, 3D test mode %d)", path, ok ? "saved" : "failed", frame_no_, mesh_test_);
+    // Its image and buffer let go (made again at the next ask): kept, they held 7 MB for the rest of the run, run
+    // 12's second shot at Game Biome Intro taken with 24 MB free. The frame's fence was waited for: the GPU is done.
+    vkDestroyFramebuffer(dev_, shot_fb_, NULL);
+    shot_fb_ = VK_NULL_HANDLE;
+    shot_.pinned = false;
+    destroy(shot_, true);
+    vkUnmapMemory(dev_, shot_mem_);
+    vkDestroyBuffer(dev_, shot_buf_, NULL);
+    vkFreeMemory(dev_, shot_mem_, NULL);
+    shot_buf_ = VK_NULL_HANDLE;
+    shot_mem_ = VK_NULL_HANDLE;
+    shot_map_ = NULL;
     flush_log(true);
 }
 
@@ -2448,6 +2473,144 @@ void Renderer::texture_pixels(int id, int w, int h, const unsigned char* bgra) {
     }
 }
 
+// Half-size copies of converted textures, for a texture that finds no memory at its full size (run 12, build 45: Game
+// Biome Intro's ground and props drew white, 1.4-4 MB atlases refused at 24 MB free). Point-sampled from the
+// source's blocks and encoded again (DXT colour from the samples' bounding box, DXT5 alpha from their range;
+// DXT1's transparent texels keep three-colour mode): blurrier, never missing. Sides: half, up to whole blocks.
+static void dxt_colours(const unsigned char* b, bool four, unsigned char rgba[4][4]) {
+    unsigned c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+    for (int k = 0; k < 2; ++k) {
+        unsigned c = k ? c1 : c0;
+        rgba[k][0] = (unsigned char)(((c >> 11) & 31) * 255 / 31);
+        rgba[k][1] = (unsigned char)(((c >> 5) & 63) * 255 / 63);
+        rgba[k][2] = (unsigned char)((c & 31) * 255 / 31);
+        rgba[k][3] = 255;
+    }
+    if (four || c0 > c1) {
+        for (int i = 0; i < 4; ++i) {
+            rgba[2][i] = (unsigned char)((2 * rgba[0][i] + rgba[1][i]) / 3);
+            rgba[3][i] = (unsigned char)((rgba[0][i] + 2 * rgba[1][i]) / 3);
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) rgba[2][i] = (unsigned char)((rgba[0][i] + rgba[1][i]) / 2);
+        rgba[3][0] = rgba[3][1] = rgba[3][2] = rgba[3][3] = 0;
+    }
+}
+
+static unsigned rgb565(const unsigned char* c) { return (unsigned)(c[0] >> 3) << 11 | (unsigned)(c[1] >> 2) << 5 | (unsigned)(c[2] >> 3); }
+
+// One texel (x, y) of a DXT1 (fmt 1) / DXT5 (fmt 2) image of bw blocks a row.
+static void dxt_texel(const unsigned char* src, unsigned fmt, unsigned bw, unsigned x, unsigned y, unsigned char out[4]) {
+    unsigned bs = fmt == 1 ? 8 : 16;
+    const unsigned char* b = src + ((size_t)(y >> 2) * bw + (x >> 2)) * bs;
+    unsigned px = (y & 3) * 4 + (x & 3);
+    unsigned char a = 255;
+    if (fmt == 2) {
+        unsigned a0 = b[0], a1 = b[1];
+        unsigned long long bits = 0;
+        for (int i = 0; i < 6; ++i) bits |= (unsigned long long)b[2 + i] << (8 * i);
+        unsigned ai = (unsigned)(bits >> (3 * px)) & 7;
+        if (ai == 0) a = (unsigned char)a0;
+        else if (ai == 1) a = (unsigned char)a1;
+        else if (a0 > a1) a = (unsigned char)(((8 - ai) * a0 + (ai - 1) * a1) / 7);
+        else a = ai == 6 ? 0 : ai == 7 ? 255 : (unsigned char)(((6 - ai) * a0 + (ai - 1) * a1) / 5);
+        b += 8;
+    }
+    unsigned char pal[4][4];
+    dxt_colours(b, fmt == 2, pal);
+    unsigned ci = (unsigned)(b[4 + (px >> 2)] >> (2 * (px & 3))) & 3;
+    out[0] = pal[ci][0]; out[1] = pal[ci][1]; out[2] = pal[ci][2];
+    out[3] = fmt == 2 ? a : pal[ci][3];
+}
+
+// The 16 texels px[16][4] as a DXT colour half (8 bytes at dst); three_colour: DXT1 with transparent texels.
+static void dxt_encode_colour(unsigned char px[16][4], bool dxt1, unsigned char* dst) {
+    unsigned char lo[3] = { 255, 255, 255 }, hi[3] = { 0, 0, 0 };
+    bool transparent = false;
+    for (int i = 0; i < 16; ++i) {
+        if (dxt1 && px[i][3] < 128) { transparent = true; continue; }
+        for (int c = 0; c < 3; ++c) {
+            if (px[i][c] < lo[c]) lo[c] = px[i][c];
+            if (px[i][c] > hi[c]) hi[c] = px[i][c];
+        }
+    }
+    if (lo[0] > hi[0]) { lo[0] = lo[1] = lo[2] = hi[0] = hi[1] = hi[2] = 0; }   // all transparent
+    unsigned c0 = rgb565(hi), c1 = rgb565(lo);
+    bool three = dxt1 && transparent;
+    if (three ? c0 > c1 : c0 < c1) { unsigned t = c0; c0 = c1; c1 = t; }
+    unsigned char pal[4][4];
+    unsigned char b[8] = { (unsigned char)c0, (unsigned char)(c0 >> 8), (unsigned char)c1, (unsigned char)(c1 >> 8), 0, 0, 0, 0 };
+    dxt_colours(b, !dxt1, pal);
+    bool same = c0 == c1;
+    for (int i = 0; i < 16; ++i) {
+        unsigned idx = 0;
+        if (three && px[i][3] < 128) idx = 3;
+        else if (!same) {
+            int best = 1 << 30;
+            for (unsigned k = 0; k < (three ? 3u : 4u); ++k) {
+                int d = 0;
+                for (int c = 0; c < 3; ++c) { int e = (int)px[i][c] - pal[k][c]; d += e * e; }
+                if (d < best) { best = d; idx = k; }
+            }
+        }
+        b[4 + i / 4] |= (unsigned char)(idx << (2 * (i & 3)));
+    }
+    memcpy(dst, b, 8);
+}
+
+static void dxt_encode_alpha(unsigned char px[16][4], unsigned char* dst) {
+    unsigned lo = 255, hi = 0;
+    for (int i = 0; i < 16; ++i) { if (px[i][3] < lo) lo = px[i][3]; if (px[i][3] > hi) hi = px[i][3]; }
+    unsigned long long bits = 0;
+    if (hi > lo)
+        for (int i = 0; i < 16; ++i) {
+            unsigned p = ((hi - px[i][3]) * 7 + (hi - lo) / 2) / (hi - lo);   // 0 at hi .. 7 at lo
+            unsigned idx = p == 0 ? 0 : p == 7 ? 1 : p + 1;
+            bits |= (unsigned long long)idx << (3 * i);
+        }
+    dst[0] = (unsigned char)hi;
+    dst[1] = (unsigned char)(hi > lo ? lo : hi);
+    for (int i = 0; i < 6; ++i) dst[2 + i] = (unsigned char)(bits >> (8 * i));
+}
+
+// The half-size sides of a w x h texture of format fmt (DXT: whole blocks).
+static void half_sides(unsigned fmt, unsigned w, unsigned h, unsigned* hw, unsigned* hh) {
+    *hw = w / 2 ? w / 2 : 1;
+    *hh = h / 2 ? h / 2 : 1;
+    if (fmt == 1 || fmt == 2) { *hw = (*hw + 3) & ~3u; *hh = (*hh + 3) & ~3u; }
+}
+
+// Bytes of the half-size copy; dst gets them (malloc'd, the caller frees), NULL without memory.
+static unsigned char* half_texture(const unsigned char* src, unsigned fmt, unsigned w, unsigned h, size_t* bytes) {
+    unsigned hw, hh;
+    half_sides(fmt, w, h, &hw, &hh);
+    if (fmt != 1 && fmt != 2) {
+        unsigned char* d = (unsigned char*)malloc((size_t)hw * hh * 4);
+        if (!d) return NULL;
+        for (unsigned y = 0; y < hh; ++y)
+            for (unsigned x = 0; x < hw; ++x)
+                memcpy(d + ((size_t)y * hw + x) * 4, src + ((size_t)(y * h / hh) * w + x * w / hw) * 4, 4);
+        *bytes = (size_t)hw * hh * 4;
+        return d;
+    }
+    unsigned bs = fmt == 1 ? 8 : 16, sbw = (w + 3) / 4, bw = hw / 4, bh = hh / 4;
+    unsigned char* d = (unsigned char*)malloc((size_t)bw * bh * bs);
+    if (!d) return NULL;
+    unsigned char px[16][4];
+    for (unsigned by = 0; by < bh; ++by)
+        for (unsigned bx = 0; bx < bw; ++bx) {
+            for (unsigned i = 0; i < 16; ++i) {
+                unsigned x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                dxt_texel(src, fmt, sbw, x * w / hw, y * h / hh, px[i]);
+            }
+            unsigned char* o = d + ((size_t)by * bw + bx) * bs;
+            if (fmt == 2) { dxt_encode_alpha(px, o); dxt_encode_colour(px, false, o + 8); }
+            else dxt_encode_colour(px, true, o);
+        }
+    *bytes = (size_t)bw * bh * bs;
+    return d;
+}
+
 // A converted texture (tools/convert_console.py's .ctx, or a full-size
 // sprite page of tools/cluster_console.py) on first use, from the texture
 // pack (CTEX*.PAK, LZ4) decoded straight into staging when that is cached
@@ -2487,6 +2650,9 @@ void Renderer::load(int id, Tex& t) {
     if (!dst) {
         close(fd);
         t.retry_at = frame_no_ + 120;
+        ++starved_;
+        starved_bytes_ += n;
+        starved_at_ = frame_no_;
         logf("texture %s: no memory, drawn without it for now", t.key.c_str());
         return;
     }
@@ -2591,19 +2757,42 @@ void Renderer::take_loads(bool all) {
                 VkBuffer buf;
                 VkDeviceSize off;
                 unsigned char* dst = NULL;
+                const unsigned char* data = j->data;
+                size_t n = j->n;
+                unsigned char* half = NULL;
                 if (make_image(*t, f, (int)j->w, (int)j->h)) {
-                    dst = staging(j->n, &buf, &off);
+                    dst = staging(n, &buf, &off);
                     if (!dst) destroy(*t, true);
                 }
+                if (!dst && !j->pre && j->w >= 16 && j->h >= 16) {
+                    // No room at full size: half size (a quarter of the memory), again at full when it is next loaded.
+                    ++starved_;
+                    starved_bytes_ += j->n;
+                    starved_at_ = frame_no_;
+                    unsigned hw, hh;
+                    half_sides(j->fmt, j->w, j->h, &hw, &hh);
+                    if (make_image(*t, f, (int)hw, (int)hh)) {
+                        half = half_texture(j->data, j->fmt, j->w, j->h, &n);
+                        dst = half ? staging(n, &buf, &off) : NULL;
+                        if (!dst) destroy(*t, true);
+                        else {
+                            data = half;
+                            ++halved_;
+                            if (halved_ <= 40) logf("texture %s: no memory for %ux%u, loaded at %ux%u", j->key.c_str(), j->w, j->h, hw, hh);
+                        }
+                    }
+                }
                 if (!dst) {
+                    free(half);
                     // A prefetch is simply dropped (read again when drawn); a drawn one waits two seconds.
                     if (!j->pre) {
                         t->retry_at = frame_no_ + 120;
                         logf("texture %s: no memory, drawn without it for now", j->key.c_str());
                     }
                 } else {
-                    if (staging_cached_) memcpy(dst, j->data, j->n);
-                    else g_memcpy(dst, j->data, j->n);
+                    if (staging_cached_) memcpy(dst, data, n);
+                    else g_memcpy(dst, data, n);
+                    free(half);
                     record_copy(*t, buf, off);
                     if (j->stored && !j->fresh) ++waits_.from_memory;
                     else ++waits_.from_drive;
@@ -3073,6 +3262,9 @@ void Renderer::load_packed(int id, Tex& t) {
     }
     if (!dst) {
         t.retry_at = frame_no_ + 120;
+        ++starved_;
+        starved_bytes_ += n;
+        starved_at_ = frame_no_;
         logf("texture %s: no memory, drawn without it for now", t.key.c_str());
         return;
     }
@@ -3161,6 +3353,24 @@ size_t Renderer::release_aged(size_t want, unsigned age) {
 }
 
 // Textures not drawn for a while go when the set passes the budget.
+// Free memory as the player is told it (u360_plat_free_mb: ChobFile's whole reads and low-memory cuts, the pressure
+// collection): textures not drawn in 120 frames are room (the player's commits let them go), the bytes of textures
+// refused for memory in the last 120 frames are owed. Run 12 (build 45): the textures filled free memory to their
+// floor and the player saw 23 MB free, enough to keep its caches, while Game Biome Intro's textures were refused.
+volatile int g_idle_texture_mb, g_starved_texture_mb;
+
+void Renderer::memory_figures() {
+    if (frame_no_ - starved_at_ > 120) starved_bytes_ = 0;
+    g_starved_texture_mb = starved_bytes_ ? (int)(starved_bytes_ >> 20) + 1 : 0;
+    if ((frame_no_ & 15) != 0) return;
+    size_t idle = 0;
+    for (size_t i = 0; i < textures_.size(); ++i) {
+        const Tex& t = textures_[i];
+        if (t.image && !t.key.empty() && !t.pinned && frame_no_ - t.last_used > 120) idle += t.bytes;
+    }
+    g_idle_texture_mb = (int)(idle >> 20);
+}
+
 void Renderer::evict() {
     if (texture_bytes_ <= TEXTURE_BUDGET) return;
     for (unsigned age = 600; age >= 30 && texture_bytes_ > TEXTURE_BUDGET * 7 / 8; age /= 2)
@@ -3751,6 +3961,7 @@ void Renderer::frame(const u360_frame* f) {
     frame_ = (frame_ + 1) % FRAMES;
     g_stage = "vk: evicting";
     evict();
+    memory_figures();
     g_texture_bytes = texture_bytes_;
 
     // Where the host's part of a frame goes, averaged over 300 frames (after
@@ -4177,12 +4388,12 @@ void host_report() {
     struct mallinfo mi = mallinfo();   // newlib's heap: grown to (arena), in use
     // Times in tenths of a millisecond (integers only in the log).
     diagf("frame %u: %u ms/frame x10 (worst %u, %u over 17.5); gpu wait %u, present %u; memory %u MB free of %u, player %u MB (%u given back: %u "
-         "commits, %u decommits, room made %u times), textures %u MB (%u uploads, %u evicted), stored %u MB; host heap %u MB (%u in use); items left out for the vertex ring %u; audio underruns %u, "
+         "commits, %u decommits, room made %u times), textures %u MB (%u uploads, %u evicted, %u refused for memory, %u of them at half size), stored %u MB; host heap %u MB (%u in use); items left out for the vertex ring %u; audio underruns %u, "
          "%u ms carried on; %u frames drawn in between",
          g_report_frames, (unsigned)(g_report_logic_ms / 60), (unsigned)(g_report_worst_ms * 10), g_report_slow,
          (unsigned)(g_renderer->gpu_wait_ms / 60), (unsigned)(g_renderer->present_ms / 60), f, tot, u360_memory_kb() / 1024,
          u360_gc_memory(NULL, NULL) / 1024, g_gc_commits, g_gc_decommits, g_gc_made_room, (unsigned)(g_renderer->texture_bytes() >> 20), g_renderer->uploads, g_renderer->evictions,
-         (unsigned)(g_renderer->stored_bytes() >> 20), (unsigned)(mi.arena >> 20), (unsigned)(mi.uordblks >> 20), g_renderer->ring_drops,
+         g_renderer->starved_, g_renderer->halved_, (unsigned)(g_renderer->stored_bytes() >> 20), (unsigned)(mi.arena >> 20), (unsigned)(mi.uordblks >> 20), g_renderer->ring_drops,
          g_audio_underruns, (unsigned)(u360_mix_carried() / 48), g_tweens_drawn);
     unsigned am[7];
     u360_audio_memory(am);
@@ -4453,7 +4664,8 @@ extern "C" int u360_plat_textures_waited(void) {
 extern "C" int u360_plat_free_mb(void) {
     unsigned f, tot;
     memory_mb(&f, &tot);
-    return (int)f;
+    int mb = (int)f + g_idle_texture_mb - g_starved_texture_mb;   // (Renderer::memory_figures)
+    return mb > 0 ? mb : 0;
 }
 
 extern "C" int u360_plat_textures_pending(void) {

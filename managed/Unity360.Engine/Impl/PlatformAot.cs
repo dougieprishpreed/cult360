@@ -46,6 +46,11 @@ namespace Unity360.Engine
             catch (Exception e) { Log.Line("THREAD exception: " + e); }
         }
 
+        /// <summary>AstarPath.CalculateThreadCount in AstarPath (the patcher's scoped replacement; its ThreadCount
+        /// argument is an enum, an int on the stack): no path threads, on the PC too, so its checks run as the
+        /// console's do.</summary>
+        public static int NoPathThreads(int count) => 0;
+
         // ---- InputSystem's custom types (InputManager.RegisterCustomTypes)
 
         static bool inputTypesCounted;

@@ -1228,7 +1228,7 @@ namespace Unity360.Engine
             top.Sort((x, y) => y.Value.CompareTo(x.Value));
             var sb = new System.Text.StringBuilder();
             for (int i = 0; i < Math.Min(30, top.Count); i++) sb.Append(i == 0 ? "" : ", ").Append(top[i].Key).Append(' ').Append((top[i].Value / (double)statSteps).ToString("0.#"));
-            Log.Line($"PHYS frame {Clock.FrameCount}: per step {statCols / statSteps} colliders, {statPairs / statSteps} sweep pairs, {statTests / statSteps} shape tests, {statTouch / statSteps} contacts, {statBodies / statSteps} dynamic bodies, {statResolve / statSteps} resolve tests; per frame {statCasts / frames} casts looking at {statCastCands / frames} colliders, {statOverlaps / frames} overlaps looking at {statOverlapCands / frames}; most tested: {sb}");
+            Log.Line($"PHYS frame {Clock.FrameCount}: per step {statCols / statSteps} colliders (of {Typed.Colliders.Count} registered, {bodies.Count} bodies), {statPairs / statSteps} sweep pairs, {statTests / statSteps} shape tests, {statTouch / statSteps} contacts, {statBodies / statSteps} dynamic bodies, {statResolve / statSteps} resolve tests; per frame {statCasts / frames} casts looking at {statCastCands / frames} colliders, {statOverlaps / frames} overlaps looking at {statOverlapCands / frames}; most tested: {sb}");
             statSteps = statCols = statPairs = statTests = statTouch = statResolve = statBodies = statCasts = statCastCands = statOverlaps = statOverlapCands = 0;
             statBy.Clear();
         }
