@@ -125,7 +125,11 @@ namespace Unity360.Engine
             Scenes.NScene scene;
             SceneBuild build;
             List<ChobObject> gameObjects;
-            int stage, next, frames, warmed0, prepBest, prepSprites, prepClips, prepLeft, capCollects;
+            int stage, next, frames, warmed0, prepBest, prepSprites, prepClips, prepLeft, capCollects, windowEnd;
+            ChobObject.BatchKept kept;
+            // The objects read ahead at a time (ChobObject.Prefetch): the window's GameObjects and their components in
+            // stage 1, the components' records in stage 3; kept from frame to frame until the build passes them.
+            const int GameObjectWindow = 1024, ComponentWindow = 2048;
             long t0, tWarm, tPrep, tReady, files0, bytes0, prepAt, heap0, collectMs, heapBefore, heapAfter, capNow, capMs, heapPeak, dropT0;
             int dropC0;
 
@@ -147,9 +151,17 @@ namespace Unity360.Engine
             public bool Step(int ms)
             {
                 ChobObject.LoadPhase = true;
-                ChobObject.BatchBegin();   // a slice's objects read in file order (ChobObject.Prefetch), let go as it ends
-                try { return StepCore(ms); }
-                finally { ChobObject.BatchEnd(); ChobObject.LoadPhase = false; }
+                ChobObject.BatchBegin();   // the window's objects read in file order (ChobObject.Prefetch), kept between slices
+                ChobObject.BatchRestore(kept);
+                kept = null;
+                bool done = false;
+                try { done = StepCore(ms); return done; }
+                finally
+                {
+                    if (!done && stage <= 3) kept = ChobObject.BatchSave();
+                    ChobObject.BatchEnd();
+                    ChobObject.LoadPhase = false;
+                }
             }
 
             bool StepCore(int ms)
@@ -169,18 +181,20 @@ namespace Unity360.Engine
                             scene.Path = path;
                             build = new SceneBuild { File = file, SceneHandle = scene.Handle, Building = true };
                             gameObjects = file.OfType("GameObject").ToList();
-                            stage = 1; next = 0;
+                            stage = 1; next = 0; windowEnd = 0;
                             if (Over()) return false;
                             break;
                         case 1:
-                            if (next < gameObjects.Count)
-                            {
-                                var ahead = gameObjects.GetRange(next, Math.Min(1024, gameObjects.Count - next));
-                                ChobObject.Prefetch(ahead);
-                                ChobObject.Prefetch(SceneBuild.ComponentsOf(ahead));
-                            }
                             while (next < gameObjects.Count)
                             {
+                                if (next >= windowEnd)
+                                {
+                                    ChobObject.BatchDrop();
+                                    var ahead = gameObjects.GetRange(next, Math.Min(GameObjectWindow, gameObjects.Count - next));
+                                    ChobObject.Prefetch(ahead);
+                                    ChobObject.Prefetch(SceneBuild.ComponentsOf(ahead));
+                                    windowEnd = next + ahead.Count;
+                                }
                                 build.CreateOne(gameObjects[next++]);
                                 KeepHeapDown();
                                 if (Over()) { Progress = 0.6f * next / gameObjects.Count; return false; }
@@ -189,12 +203,22 @@ namespace Unity360.Engine
                             break;
                         case 2:
                             build.FinishHierarchy();
-                            stage = 3; next = 0;
+                            stage = 3; next = 0; windowEnd = 0;
                             if (Over()) { Progress = 0.6f; return false; }
                             break;
                         case 3:
                             while (next < build.Components.Count)
                             {
+                                if (next >= windowEnd)
+                                {
+                                    ChobObject.BatchDrop();
+                                    int end = Math.Min(next + ComponentWindow, build.Components.Count);
+                                    var ahead = new List<ChobObject>(end - next);
+                                    for (int k = next; k < end; k++)
+                                        if (build.Components[k].src != null) ahead.Add(build.Components[k].src);
+                                    ChobObject.Prefetch(ahead);
+                                    windowEnd = end;
+                                }
                                 build.ApplyFields(next++);
                                 KeepHeapDown();
                                 if (Over()) { Progress = 0.6f + 0.4f * next / build.Components.Count; return false; }

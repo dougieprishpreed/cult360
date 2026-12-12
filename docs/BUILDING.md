@@ -28,6 +28,7 @@ The PC test player comes first (it is the reference the console build is checked
 python tools\build_managed.py
 python tools\convert_objects.py --game "game\Cult of the Lamb" --out work\GameData
 python tools\convert_objects.py --game "game\Cult of the Lamb" --out work\GameData --files none --bundles
+python tools\chob_reorder.py work\GameData\objects
 python tools\convert_video.py --game "game\Cult of the Lamb" --out work\GameData
 python tools\convert_fmod.py --game "game\Cult of the Lamb" --out work\GameData
 dotnet work\managed\jit\Cult360.Player.dll run --frames 3000 --report 600
@@ -40,6 +41,10 @@ dotnet work\managed\jit\Cult360.Player.dll run --frames 3000 --report 600
   generated stub already covers.
 - `convert_objects.py` converts the game's serialized files to `work\GameData\objects`; with `--bundles` it converts
   the 3,421 Addressables bundles (about 4 minutes) and copies the Addressables catalog.
+- `chob_reorder.py` lays each converted file's objects out prefab by prefab (a root GameObject, its components, its
+  children depth first; the rest after), so a prefab's build reads one stretch of the file instead of objects
+  scattered by their hashed path ids (about 2 minutes; `--check` compares every object before and after). Files done
+  are listed in `objects\REORDERED.txt`; run it again after a new conversion.
 - `convert_video.py` converts the video clips and the StreamingAssets videos to `work\GameData\video`: 640x360
   MPEG-1 (`.m360`, qscale 4, about 145 MB for all 14) with each soundtrack as Ogg. The PC player
   decodes them through ffmpeg, the console with pl_mpeg.

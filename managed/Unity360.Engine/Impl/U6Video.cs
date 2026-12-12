@@ -360,12 +360,22 @@ namespace Unity360.Engine
         // U360_TRACE_VIDEO=1: each video player's state once a second (source, clip or URL, playing, time, length)
         static readonly bool traceVideo = Environment.GetEnvironmentVariable("U360_TRACE_VIDEO") == "1";
 
+        // A sample of the frame's bytes (every 509th), averaged: 0 for a black frame (the trace's check of the decoder).
+        static int PixelMean(byte[] px)
+        {
+            if (px == null || px.Length == 0) return -1;
+            long sum = 0; int n = 0;
+            for (int i = 0; i < px.Length; i += 509) { sum += px[i]; n++; }
+            return (int)(sum / n);
+        }
+
         public static void StepAll(float scaled, float unscaled)
         {
             if (traceVideo && Clock.FrameCount % 60 == 0)
                 foreach (var v in All)
                     Log.Line($"VIDEO {v.GameObject?.Name}: destroyed {v.Destroyed}, source {v.Source}, clip {(v.Clip == null ? "none" : v.Clip.name)}, url '{v.Url}', "
-                        + $"playing {v.Playing}, paused {v.Paused}, time {v.Time:0.00} of {v.LengthNow:0.00}, frames {(v.frames == null ? "none" : v.frames.N.ToString())}");
+                        + $"playing {v.Playing}, paused {v.Paused}, time {v.Time:0.00} of {v.LengthNow:0.00}, frames {(v.frames == null ? "none" : v.frames.N.ToString())}"
+                        + (v.frames == null ? "" : $", shown {v.frames.Shown}, {v.frames.W}x{v.frames.H}, pixel mean {PixelMean(v.frames.Pixels)}"));
             for (int i = 0; i < All.Count; i++)
             {
                 var p = All[i];
