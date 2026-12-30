@@ -289,6 +289,7 @@ namespace Unity360.Engine
             if (typeof(MeshRenderer).IsAssignableFrom(t)) return new NMeshRenderer();
             if (typeof(MeshFilter).IsAssignableFrom(t)) return new NMeshFilter();
             if (typeof(LineRenderer).IsAssignableFrom(t)) return new NLineRenderer();
+            if (typeof(TrailRenderer).IsAssignableFrom(t)) return new NTrailRenderer();
             if (typeof(UnityEngine.U2D.SpriteShapeRenderer).IsAssignableFrom(t)) return new NSpriteShapeRenderer();
             if (typeof(ParticleSystemRenderer).IsAssignableFrom(t)) return new NParticleSystemRenderer();
             if (typeof(ParticleSystem).IsAssignableFrom(t)) return new NParticleSystem();

@@ -166,6 +166,8 @@ namespace Unity360.Engine
         public Vector2 Offset, Size = Vector2.one;
         public float Radius = 0.5f, EdgeRadius, Density = 1f;
         public bool IsTrigger, UsedByEffector;
+        /// <summary>Collider2D.includeLayers and excludeLayers: layers it touches or not whatever the layer matrix says.</summary>
+        public int IncludeLayers, ExcludeLayers;
         /// <summary>Its shape goes into its body's CompositeCollider2D; it has none of its own while there is one.</summary>
         public bool UsedByComposite;
         /// <summary>Composite: solid polygons (GeometryType.Polygons) or edges only (Outlines); made again only by GenerateGeometry (GenerationType.Manual).</summary>
@@ -201,6 +203,7 @@ namespace Unity360.Engine
             var t = co.Tree;
             Offset = Tree.Vec2(t, "m_Offset");
             IsTrigger = Tree.Bool(t, "m_IsTrigger");
+            IncludeLayers = (int)Tree.Int(Tree.Get(t, "m_IncludeLayers"), "m_Bits"); ExcludeLayers = (int)Tree.Int(Tree.Get(t, "m_ExcludeLayers"), "m_Bits");
             UsedByEffector = Tree.Bool(t, "m_UsedByEffector");
             UsedByComposite = Tree.Bool(t, "m_UsedByComposite");
             Density = Tree.Float(t, "m_Density", 1f);
@@ -244,7 +247,7 @@ namespace Unity360.Engine
             var s = (NCollider2D)src;
             Kind = s.Kind; Offset = s.Offset; Size = s.Size; Radius = s.Radius; EdgeRadius = s.EdgeRadius; Density = s.Density;
             UsedByComposite = s.UsedByComposite; SolidPaths = s.SolidPaths; Manual = s.Manual; PathsStale = s.PathsStale;
-            IsTrigger = s.IsTrigger; UsedByEffector = s.UsedByEffector; Direction = s.Direction; Material = s.Material;
+            IsTrigger = s.IsTrigger; IncludeLayers = s.IncludeLayers; ExcludeLayers = s.ExcludeLayers; UsedByEffector = s.UsedByEffector; Direction = s.Direction; Material = s.Material;
             Paths = s.Paths.ConvertAll(p => (Vector2[])p.Clone()); Points = (Vector2[])s.Points.Clone();
             Version++;
         }
@@ -874,6 +877,14 @@ namespace Unity360.Engine
         public static void Track(NRigidbody2D b) { if (bodySet.Add(b)) bodies.Add(b); }
 
         public static bool LayersCollide(int a, int b) => (LayerMatrix[a & 31] & (1u << (b & 31))) != 0;
+        /// <summary>Whether two colliders' layers meet: the matrix, then what either includes or excludes.</summary>
+        public static bool LayersCollide(NCollider2D a, NCollider2D b)
+        {
+            int la = a.GameObject.Layer & 31, lb = b.GameObject.Layer & 31;
+            if ((a.ExcludeLayers | b.ExcludeLayers | a.IncludeLayers | b.IncludeLayers) == 0) return LayersCollide(la, lb);
+            if ((a.ExcludeLayers & (1 << lb)) != 0 || (b.ExcludeLayers & (1 << la)) != 0) return false;
+            return LayersCollide(la, lb) || (a.IncludeLayers & (1 << lb)) != 0 || (b.IncludeLayers & (1 << la)) != 0;
+        }
 
         static (NCollider2D, NCollider2D) Key(NCollider2D a, NCollider2D b) => a.InstanceId < b.InstanceId ? (a, b) : (b, a);
         public static void Ignore(NCollider2D a, NCollider2D b, bool on) { if (on) ignored.Add(Key(a, b)); else ignored.Remove(Key(a, b)); }
@@ -1191,7 +1202,7 @@ namespace Unity360.Engine
                         if (!aDyn && !bDyn && !aFull && !bFull) continue;
                     }
                     if (((listen[i] | listen[j]) & (trigger ? 1 : 2)) == 0) continue;
-                    if (!LayersCollide(a.GameObject.Layer, b.GameObject.Layer)) continue;
+                    if (!LayersCollide(a, b)) continue;
                     if (Ignored(a, b)) continue;
                     bool touch = false;
                     if (StatsEvery > 0) { statTests++; var pk = StatName(a) + " / " + StatName(b); statBy[pk] = statBy.TryGetValue(pk, out var na) ? na + 1 : 1; }
@@ -1362,7 +1373,7 @@ namespace Unity360.Engine
                             o.Shapes();
                             if (StatsEvery > 0) statResolve++;
                             if (!c.AABB.Overlaps(o.AABB)) continue;
-                            if (!LayersCollide(c.GameObject.Layer, o.GameObject.Layer) || Ignored(c, o)) continue;
+                            if (!LayersCollide(c, o) || Ignored(c, o)) continue;
                             foreach (var sa in c.World)
                                 foreach (var sb in o.World)
                                 {

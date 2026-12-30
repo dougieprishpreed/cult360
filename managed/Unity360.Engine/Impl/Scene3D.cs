@@ -188,9 +188,50 @@ namespace Unity360.Engine
     /// Scene3D draws it as world-space quads per camera (kind 5). CloverPit's slot screen frame is one: an orange
     /// Unlit/Color loop around the reels, missing until it was drawn (rp06).
     /// </summary>
-    public sealed class NLineRenderer : NRendererBase
+    public class NLineRenderer : NRendererBase
     {
+        /// <summary>Its points: the first Used of the array (a trail's has room to grow).</summary>
         public Vector3[] Positions = Array.Empty<Vector3>();
+        public int Used;
+        /// <summary>Bumped by every change scripts (or a trail's step) make to it: its kept strips are made again.</summary>
+        public int Version;
+        public void Changed() => Version++;
+        /// <summary>LineTextureMode (0 stretched along it, 1 repeated by its world length) and its texture scale.</summary>
+        public int TextureMode;
+        public Vector2 TextureScale = Vector2.one;
+
+        /// <summary>LineRenderer.positionCount: the points there stay, new ones start at zero.</summary>
+        public void Resize(int n)
+        {
+            n = Math.Max(0, n);
+            if (n > Positions.Length) Array.Resize(ref Positions, n);
+            if (n > Used) Array.Clear(Positions, Used, n - Used);
+            Used = n;
+        }
+
+        /// <summary>startWidth (end 0) and endWidth (1): the width curve's first and last key.</summary>
+        public void SetWidth(int end, float w)
+        {
+            int n = WidthValues.Length;
+            var t = new List<float>(WidthTimes); var v = new List<float>(WidthValues);
+            if (n == 0) { t.Add(0f); v.Add(1f); n = 1; }
+            if (end == 1 && n == 1) { t.Add(1f); v.Add(v[0]); n = 2; }
+            float k = WidthMultiplier != 0f ? w / WidthMultiplier : w;
+            v[end == 0 ? 0 : n - 1] = k;
+            WidthTimes = t.ToArray(); WidthValues = v.ToArray();   // (copies share these arrays: new ones)
+        }
+
+        /// <summary>startColor (end 0) and endColor (1): the gradient's first and last colour and alpha key.</summary>
+        public void SetColor(int end, Color c)
+        {
+            var ck = new List<Color>(ColorKeys); var ct = new List<float>(ColorTimes); var ak = new List<float>(AlphaKeys); var at = new List<float>(AlphaTimes);
+            if (ck.Count == 0) { ck.Add(Color.white); ct.Add(0f); }
+            if (ak.Count == 0) { ak.Add(1f); at.Add(0f); }
+            if (ck.Count == 1) { ck.Add(ck[0]); ct.Add(1f); }
+            if (ak.Count == 1) { ak.Add(ak[0]); at.Add(1f); }
+            ck[end == 0 ? 0 : ck.Count - 1] = c; ak[end == 0 ? 0 : ak.Count - 1] = c.a;
+            ColorKeys = ck.ToArray(); ColorTimes = ct.ToArray(); AlphaKeys = ak.ToArray(); AlphaTimes = at.ToArray();
+        }
         public bool WorldSpace = true, Loop;
         public float WidthMultiplier = 1f;
         public float[] WidthTimes = Array.Empty<float>(), WidthValues = Array.Empty<float>();
@@ -211,6 +252,7 @@ namespace Unity360.Engine
             var pts = Tree.List(t, "m_Positions");
             Positions = new Vector3[pts.Count];
             for (int i = 0; i < pts.Count; i++) Positions[i] = new Vector3(Tree.Float(pts[i], "x"), Tree.Float(pts[i], "y"), Tree.Float(pts[i], "z"));
+            Used = pts.Count;
             WorldSpace = Tree.Bool(t, "m_UseWorldSpace", true);
             Loop = Tree.Bool(t, "m_Loop");
             var p = Tree.Get(t, "m_Parameters");
@@ -230,6 +272,8 @@ namespace Unity360.Engine
             CornerVertices = (int)Tree.Int(p, "numCornerVertices");
             CapVertices = (int)Tree.Int(p, "numCapVertices");
             Alignment = (int)Tree.Int(p, "alignment");
+            TextureMode = (int)Tree.Int(p, "textureMode");
+            if (Tree.Get(p, "textureScale") is object ts) TextureScale = new Vector2(Tree.Float(ts, "x", 1f), Tree.Float(ts, "y", 1f));
             if (!Scene3D.lines.Contains(this)) Scene3D.lines.Add(this);
             if (Environment.GetEnvironmentVariable("U360_TRACE_LINES") == "1")
                 Log.Line($"LINE {GameObject?.Name}: {Positions.Length} points world={WorldSpace} loop={Loop} width={WidthMultiplier} x [{string.Join(" ", WidthValues)}] colors {ColorKeys.Length} first {ColorKeys[0]} corners={CornerVertices} caps={CapVertices} align={Alignment}");
@@ -240,7 +284,8 @@ namespace Unity360.Engine
             base.CopyFrom(src, map);
             var s = (NLineRenderer)src;
             if (!Scene3D.lines.Contains(this)) Scene3D.lines.Add(this);
-            Positions = (Vector3[])s.Positions.Clone(); WorldSpace = s.WorldSpace; Loop = s.Loop; WidthMultiplier = s.WidthMultiplier;
+            Positions = (Vector3[])s.Positions.Clone(); Used = s.Used; TextureMode = s.TextureMode; TextureScale = s.TextureScale; Version++;
+            WorldSpace = s.WorldSpace; Loop = s.Loop; WidthMultiplier = s.WidthMultiplier;
             WidthTimes = s.WidthTimes; WidthValues = s.WidthValues; ColorKeys = s.ColorKeys; ColorTimes = s.ColorTimes;
             AlphaKeys = s.AlphaKeys; AlphaTimes = s.AlphaTimes; FixedGradient = s.FixedGradient;
             CornerVertices = s.CornerVertices; CapVertices = s.CapVertices; Alignment = s.Alignment;
@@ -484,6 +529,8 @@ namespace Unity360.Engine
         }
         static readonly ActiveList<NSkinnedMeshRenderer> activeSkinned = new ActiveList<NSkinnedMeshRenderer>();
         static readonly ActiveList<NLineRenderer> activeLines = new ActiveList<NLineRenderer>();
+        /// <summary>The line and trail renderers on active objects.</summary>
+        public static List<NLineRenderer> ActiveLines() => activeLines.Of(lines);
         static readonly ActiveList<NSpriteShapeRenderer> activeShapes = new ActiveList<NSpriteShapeRenderer>();
         static readonly ActiveList<NSpriteRenderer> activeSprites = new ActiveList<NSpriteRenderer>();
         static Matrix4x4 mvpNow;
@@ -643,7 +690,7 @@ namespace Unity360.Engine
             var sk = activeSkinned.Of(skinned);
             for (int i = 0; i < sk.Count; i++) { var r = sk[i]; if (!r.Destroyed && r.Enabled) liveMeshes.Add(r); }
             var ln = activeLines.Of(lines);
-            for (int i = 0; i < ln.Count; i++) { var r = ln[i]; if (!r.Destroyed && r.Enabled && r.Positions.Length >= 2) liveMeshes.Add(r); }
+            for (int i = 0; i < ln.Count; i++) { var r = ln[i]; if (!r.Destroyed && r.Enabled && r.Used >= 2) liveMeshes.Add(r); }
             var sh = activeShapes.Of(shapes);
             for (int i = 0; i < sh.Count; i++) { var r = sh[i]; if (!r.Destroyed && r.Enabled && r.Data != null) liveMeshes.Add(r); }
             // the playing particle systems' renderers (Particles.Live: few, not the room's every system)
@@ -1168,6 +1215,7 @@ namespace Unity360.Engine
             public Vector3[] W = Array.Empty<Vector3>(); public float[] Along = Array.Empty<float>();
             // what the strip was made for: the transform's world matrix and the view (Scene3D.vpStamp); its culling and box
             public int WorldVer = -1, VpStamp = -1; public NTransform Tr; public bool Culled, Made; public Bounds Box;
+            public int N, Version;   // the line's points and its Version
         }
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NLineRenderer, Strip[]> strips = new System.Runtime.CompilerServices.ConditionalWeakTable<NLineRenderer, Strip[]>();
         static readonly Dictionary<Shader, bool> vertexColored = new Dictionary<Shader, bool>();
@@ -1182,15 +1230,15 @@ namespace Unity360.Engine
 
         static void GatherLine(View v, NLineRenderer r)
         {
-            int n = r.Positions.Length;
+            int n = r.Used;
+            if (n < 2) return;
             var tr = r.GameObject.Transform;
             var list = strips.GetValue(r, _ => new Strip[8]);
             int slot = views.Count & 7;
             var s = list[slot] ??= new Strip();
-            // The strip kept while the line's transform and the view stay (no LineRenderer setter is ever called: its
-            // points are serialized; the slot frame and its column dividers were made again every frame, 2% of a slot
+            // The strip kept while the line, its transform and the view stay (the slot frame and its column dividers were made again every frame, 2% of a slot
             // frame in host_native_lhs, rp10)
-            if (s.Made && ReferenceEquals(s.Tr, tr) && s.WorldVer == tr.WorldVersion && s.VpStamp == vpStamp[slot] && s.W.Length == n)
+            if (s.Made && ReferenceEquals(s.Tr, tr) && s.WorldVer == tr.WorldVersion && s.VpStamp == vpStamp[slot] && s.N == n && s.Version == r.Version)
             {
                 if (s.Culled) { CulledDraws++; return; }
                 if (s.Ta.Length == 0) return;
@@ -1198,8 +1246,8 @@ namespace Unity360.Engine
                 LineDraws(v, r, s, s.Box);
                 return;
             }
-            s.Tr = tr; s.WorldVer = tr.WorldVersion; s.VpStamp = vpStamp[slot];
-            if (s.W.Length != n) { s.W = new Vector3[n]; s.Along = new float[n + 1]; }
+            s.Tr = tr; s.WorldVer = tr.WorldVersion; s.VpStamp = vpStamp[slot]; s.N = n; s.Version = r.Version;
+            if (s.W.Length < n) { int room = r.Version == 0 ? n : (n + 15) & ~15; s.W = new Vector3[room]; s.Along = new float[room + 1]; }
             var l2w = tr.LocalToWorld;
             Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
             for (int i = 0; i < n; i++)
@@ -1230,15 +1278,17 @@ namespace Unity360.Engine
             var ms0 = mat0 != null ? r.StateOf(0, mat0) : null;
             if (ms0?.Shader != null && !vertexColored.TryGetValue(ms0.Shader, out vcol))
             {
-                // Unlit/Color and other surface shaders leave vertex colours out; sprite, particle and UI shaders use them
+                // Unlit/* and Unity's surface shaders leave vertex colours out; sprite, particle, UI and the game's own
+                // line and trail shaders use them (COTL/FX_Trail_A, COTL/FX_ParticleMaster_A, Rope, GrungeDirty, Spine/*)
                 string sn = Objects.Of(ms0.Shader)?.Name ?? "";
-                vcol = sn.StartsWith("Sprites/", StringComparison.Ordinal) || sn.Contains("Particles") || sn.StartsWith("UI/", StringComparison.Ordinal)
-                    || sn.StartsWith("Legacy Shaders/Particles", StringComparison.Ordinal);
+                vcol = !(sn.StartsWith("Unlit/", StringComparison.Ordinal) || sn.StartsWith("Standard", StringComparison.Ordinal) || sn.StartsWith("Mobile/Diffuse", StringComparison.Ordinal)
+                    || sn == "Legacy Shaders/Diffuse");
                 vertexColored[ms0.Shader] = vcol;
             }
             Color32 ColorAt(float t) => vcol ? (Color32)r.ColorAt(t) : new Color32(255, 255, 255, 255);
             s.V.Clear(); s.U.Clear(); s.C.Clear(); s.T.Clear();
-            int Vert(Vector3 p, float t, float vv) { s.V.Add(p); s.U.Add(new Vector2(t, vv)); s.C.Add(ColorAt(t)); return s.V.Count - 1; }
+            float uScale = r.TextureScale.x * (r.TextureMode == 1 ? total : 1f), vScale = r.TextureScale.y;
+            int Vert(Vector3 p, float t, float vv) { s.V.Add(p); s.U.Add(new Vector2(t * uScale, vv * vScale)); s.C.Add(ColorAt(t)); return s.V.Count - 1; }
             // an arc of unit vectors a -> b (both across the axis) around centre c, radius h, in steps triangles
             void Fan(Vector3 c, Vector3 a, Vector3 b, float h, int steps, float t)
             {
@@ -1294,9 +1344,13 @@ namespace Unity360.Engine
                 }
             }
             if (s.T.Count == 0) { s.Ta = Array.Empty<int>(); return; }
-            if (s.Va.Length != s.V.Count) { s.Va = new Vector3[s.V.Count]; s.Ua = new Vector2[s.V.Count]; s.Ca = new Color32[s.V.Count]; }
-            if (s.Ta.Length != s.T.Count) s.Ta = new int[s.T.Count];
+            // a line that changes gets room to the next 32 vertices and 48 indices, the rest a point (its size moves every frame)
+            int nv = s.V.Count, nt = s.T.Count, cv = r.Version == 0 ? nv : (nv + 31) & ~31, ct = r.Version == 0 ? nt : (nt + 47) / 48 * 48;
+            if (s.Va.Length != cv) { s.Va = new Vector3[cv]; s.Ua = new Vector2[cv]; s.Ca = new Color32[cv]; }
+            if (s.Ta.Length != ct) s.Ta = new int[ct];
             s.V.CopyTo(s.Va); s.U.CopyTo(s.Ua); s.C.CopyTo(s.Ca); s.T.CopyTo(s.Ta);
+            for (int i = nv; i < cv; i++) { s.Va[i] = s.Va[0]; s.Ua[i] = s.Ua[0]; s.Ca[i] = s.Ca[0]; }
+            if (ct > nt) Array.Clear(s.Ta, nt, ct - nt);
             LineDraws(v, r, s, bounds);
         }
 

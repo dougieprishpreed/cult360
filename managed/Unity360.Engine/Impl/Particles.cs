@@ -219,7 +219,10 @@ namespace Unity360.Engine
         public bool Size3D, Rotation3D;
         public PColor StartColor;
         public bool Emission;
-        public PCurve Rate;
+        public PCurve Rate, RateDistance;
+        /// <summary>ParticleSystemStopAction (1 disable the object, 2 destroy it, 3 tell its scripts), and starting as if a loop had passed.</summary>
+        public int StopAction;
+        public bool Prewarm;
         public struct Burst { public float Time, Interval, Probability; public int Cycles; public PCurve Count; }
         public Burst[] Bursts = Array.Empty<Burst>();
         public bool Shape;
@@ -278,6 +281,8 @@ namespace Unity360.Engine
             c.Space = (int)Tree.Int(t, "moveWithTransform");
             c.Scaling = (int)Tree.Int(t, "scalingMode", 1);
             c.Culling = (int)Tree.Int(t, "cullingMode");
+            c.StopAction = (int)Tree.Int(t, "stopAction");
+            c.Prewarm = Tree.Bool(t, "prewarm");
             c.StartDelay = PCurve.Read(Tree.Get(t, "startDelay"));
             var im = Tree.Get(t, "InitialModule");
             c.Lifetime = PCurve.Read(Tree.Get(im, "startLifetime"), 5f);
@@ -298,6 +303,7 @@ namespace Unity360.Engine
             var em = Tree.Get(t, "EmissionModule");
             c.Emission = Tree.Bool(em, "enabled");
             c.Rate = PCurve.Read(Tree.Get(em, "rateOverTime"));
+            if (Tree.Get(em, "rateOverDistance") is object rd && (Tree.Int(rd, "minMaxState") != 0 || Tree.Float(rd, "scalar") != 0f)) c.RateDistance = PCurve.Read(rd);
             var bl = Tree.List(em, "m_Bursts");
             int nb = Math.Min(bl.Count, (int)Tree.Int(em, "m_BurstCount", bl.Count));
             c.Bursts = new Burst[Math.Max(0, nb)];
@@ -454,6 +460,38 @@ namespace Unity360.Engine
             var c = Config;
             if (burstsDone.Length != c.Bursts.Length) burstsDone = new int[c.Bursts.Length]; else Array.Clear(burstsDone);
             delay = c.StartDelay.Eval(0f, Rand());
+            moved = false; distAcc = 0f;
+            if (c.Prewarm && c.Looping)
+            {
+                // a loop's worth of it already gone by (at most 24 steps)
+                delay = 0f;
+                int steps = Math.Clamp((int)(c.Duration * 15f), 1, 24);
+                for (int i = 0; i < steps; i++) Step(c.Duration / steps / Math.Max(1e-3f, c.SimSpeed));
+            }
+        }
+
+        // rateOverDistance: where the object was at the last step (world-space particles only, as Unity)
+        Vector3 lastAt;
+        bool moved;
+        float distAcc;
+        /// <summary>Playing since its start: its stop action is still to come.</summary>
+        internal bool StopDue;
+
+        void EmitAlong(PConfig c, float nt)
+        {
+            var p = GameObject.Transform.Position;
+            if (!moved) { moved = true; lastAt = p; return; }
+            var d = p - lastAt;
+            float len = d.magnitude;
+            if (len <= 0f) return;
+            distAcc += Math.Max(0f, c.RateDistance.Eval(nt, Rand())) * len;
+            int n = Math.Min((int)distAcc, c.MaxParticles);
+            distAcc -= (int)distAcc;
+            int from = Count;
+            if (n > 0) Emit(n, nt);
+            // spread over the way it came
+            for (int i = from; i < Count; i++) P[i].Pos -= d * ((i - from) / (float)Math.Max(1, Count - from));
+            lastAt = p;
         }
 
         void Restart()
@@ -462,7 +500,7 @@ namespace Unity360.Engine
             seed = seeds += 0x6D2B79F5u;
             if (seed == 0) seed = 1;
             startPending = true;
-            Playing = Emitting = true; Paused = false;
+            Playing = Emitting = true; Paused = false; StopDue = true;
             Particles.List(this);
             if (Particles.Trace)
                 Log.Line($"PARTICLES f{Clock.FrameCount} play {GameObject?.Transform.Parent?.GameObject.Name}/{GameObject?.Name} at {GameObject?.Transform.Position} layer {GameObject?.Layer} live {Particles.Live.Count}");
@@ -520,6 +558,7 @@ namespace Unity360.Engine
                 int n = (int)rateAcc;
                 rateAcc -= n;
                 if (n > 0) Emit(n, nt);
+                if (c.RateDistance != null && c.Space == 1) EmitAlong(c, nt);
                 for (int i = 0; i < c.Bursts.Length; i++)
                 {
                     ref var b = ref c.Bursts[i];
@@ -793,6 +832,12 @@ namespace Unity360.Engine
                 var ps = Live[i];
                 if (ps.Destroyed || ps.GameObject == null || !ps.GameObject.ActiveInHierarchy || ps.GameObject.IsAsset || (!ps.Playing && ps.Count == 0))
                 {
+                    if (ps.StopDue)
+                    {
+                        // it ran out (or was stopped) while active: its stop action, once the list is through
+                        ps.StopDue = false;
+                        if (!ps.Destroyed && ps.GameObject != null && ps.GameObject.ActiveInHierarchy && !ps.GameObject.IsAsset && ps.Config.StopAction != 0) ended.Add(ps);
+                    }
                     ps.Listed = false;
                     Live[i] = Live[Live.Count - 1];
                     Live.RemoveAt(Live.Count - 1);
@@ -801,7 +846,22 @@ namespace Unity360.Engine
                 if (ps.Paused || ps.PausedOffScreen) continue;
                 ps.Step(ps.Config.Unscaled ? Clock.UnscaledDeltaTime : Clock.DeltaTime);
             }
+            if (ended.Count == 0) return;
+            var l = ended.ToArray();
+            ended.Clear();
+            foreach (var ps in l)
+            {
+                if (ps.Destroyed || ps.GameObject == null || ps.Playing) continue;
+                var go = ps.GameObject;
+                switch (ps.Config.StopAction)
+                {
+                    case 1: ((GameObject)go.Managed).SetActive(false); break;
+                    case 2: UnityEngine.Object.Destroy(go.Managed); break;
+                    case 3: Messages.Send(go, "OnParticleSystemStopped", null, SendMessageOptions.DontRequireReceiver, 0); break;
+                }
+            }
         }
+        static readonly List<NParticleSystem> ended = new List<NParticleSystem>();
 
         static NParticleSystem Ps(IntPtr self) => Objects.At(self) as NParticleSystem;
 
@@ -901,6 +961,7 @@ namespace Unity360.Engine
             if (Culled(v.VP, m, box)) { CulledDraws++; return; }
             ps.SeenFrame = Clock.FrameCount;
             r.VisibleFrame = Clock.FrameCount;
+            if (Special(r.StateOf(0, mat)) == SpecialNotDrawn) return;
             if (r.RenderMode == 4) { GatherParticleMeshes(v, r, ps, m, scale); return; }
             var center = m.MultiplyPoint3x4(box.center);
 

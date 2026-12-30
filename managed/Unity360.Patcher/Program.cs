@@ -1269,7 +1269,7 @@ internal static class Program
     static readonly HashSet<string> NoArgMessages = new(StringComparer.Ordinal)
     {
         "Awake", "Start", "Update", "FixedUpdate", "LateUpdate", "OnEnable", "OnDisable", "OnDestroy",
-        "OnApplicationQuit", "OnBecameVisible", "OnBecameInvisible", "OnWillRenderObject",
+        "OnApplicationQuit", "OnBecameVisible", "OnBecameInvisible", "OnWillRenderObject", "OnParticleSystemStopped",
     };
     static readonly HashSet<string> ColliderMessages = new(StringComparer.Ordinal) { "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D" };
     static readonly HashSet<string> CollisionMessages = new(StringComparer.Ordinal) { "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D" };

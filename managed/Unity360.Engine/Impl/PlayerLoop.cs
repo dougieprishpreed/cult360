@@ -202,6 +202,7 @@ namespace Unity360.Engine
             P(5); RunStarts();
             ForEach(lateUpdates, 2);
             Particles.Step();
+            Trails.Step();
             CustomLoop.Run(CustomLoop.PreLateUpdate, true);
             CustomLoop.Run(CustomLoop.PostLateUpdate, false);
             P(6); UI.WillRender();

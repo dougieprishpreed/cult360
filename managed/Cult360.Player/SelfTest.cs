@@ -41,6 +41,8 @@ namespace Cult360.Player
         void OnCollisionEnter2D(Collision2D c) { Entered++; if (c.contacts.Length == 1 && c.contactCount == 1) First = c.GetContact(0); }
     }
 
+    public class StopBehaviour : MonoBehaviour { public int Stopped; void OnParticleSystemStopped() => Stopped++; }
+
     public class RoutineBehaviour : MonoBehaviour
     {
         public static readonly List<string> Log = new List<string>();
@@ -223,6 +225,48 @@ namespace Cult360.Player
                 Check(mr.HasPropertyBlock() && back.GetColor("_Color") == new Color(1, 0, 0, 1) && back.GetFloat("_X") == 2f, "a renderer keeps its property block");
                 UnityEngine.Object.Destroy(ball); UnityEngine.Object.Destroy(room);
                 Frames(1);
+            }
+            {
+                // the *All queries (null before: every explosion's foreach), layers a collider leaves out, sprites set by script
+                var a1 = new GameObject("a1"); a1.transform.position = new Vector3(300, 300, 0); var c1 = a1.AddComponent<CircleCollider2D>(); c1.radius = 0.5f;
+                var a2 = new GameObject("a2"); a2.transform.position = new Vector3(303, 300, 0); a2.AddComponent<BoxCollider2D>().size = Vector2.one;
+                Frames(1);
+                Check(Physics2D.OverlapCircleAll(new Vector2(301, 300), 3f).Length == 2 && Physics2D.OverlapCircleAll(new Vector2(301, 300), 0.7f).Length == 1
+                    && Physics2D.OverlapCircleAll(new Vector2(350, 350), 1f).Length == 0 && Physics2D.OverlapBoxAll(new Vector2(303, 300), Vector2.one, 0f).Length == 1,
+                    "OverlapCircleAll and OverlapBoxAll find the colliders there");
+                var ray = Physics2D.RaycastAll(new Vector2(298, 300), Vector2.right, 10f); var cast = Physics2D.CircleCastAll(new Vector2(298, 300), 0.2f, Vector2.right, 3f);
+                Check(ray.Length == 2 && ray[0].collider == c1 && Mathf.Abs(ray[0].point.x - 299.5f) < 0.01f && cast.Length == 1, "RaycastAll and CircleCastAll list their hits: " + ray.Length + ", " + cast.Length);
+                var mover = new GameObject("mover"); mover.transform.position = new Vector3(300.2f, 300, 0); var mb = mover.AddComponent<Rigidbody2D>(); mb.gravityScale = 0f;
+                var mc = mover.AddComponent<CircleCollider2D>(); mc.radius = 0.5f; mc.excludeLayers = 1; var hit = mover.AddComponent<ContactBehaviour>();
+                Frames(5); bool left = hit.Entered == 0;
+                mc.excludeLayers = 0; Frames(5);
+                Check(left && hit.Entered >= 1, "a collider's excludeLayers holds and lifts: " + left + ", " + hit.Entered);
+                var tex = new Texture2D(4, 4); var sp1 = Sprite.Create(tex, new Rect(0, 0, 4, 4), Vector2.zero); var sr = a1.AddComponent<SpriteRenderer>();
+                sr.sprite = sp1; bool set = sr.sprite == sp1; sr.sprite = null;
+                Check(sp1 == null || (set && sr.sprite == null), "a sprite set by script is the renderer's");
+                UnityEngine.Object.Destroy(a1); UnityEngine.Object.Destroy(a2); UnityEngine.Object.Destroy(mover);
+            }
+            {
+                var lg = new GameObject("line"); var lr = lg.AddComponent<LineRenderer>();
+                lr.positionCount = 3; lr.SetPosition(1, new Vector3(1, 2, 3)); lr.SetPositions(new[] { new Vector3(5, 0, 0) });
+                lr.startWidth = 0.5f; lr.endWidth = 0.25f; lr.startColor = Color.red; lr.endColor = Color.blue; lr.loop = true;
+                Check(lr.positionCount == 3 && lr.GetPosition(1) == new Vector3(1, 2, 3) && lr.GetPosition(0) == new Vector3(5, 0, 0) && lr.startWidth == 0.5f && lr.endWidth == 0.25f
+                    && lr.startColor == Color.red && lr.endColor == Color.blue && lr.loop && lr.widthCurve.length == 2, "a line keeps what scripts set");
+                var tg = new GameObject("trail"); var tr = tg.AddComponent<TrailRenderer>(); tr.time = 0.5f; tr.minVertexDistance = 0.1f;
+                for (int i = 0; i < 20; i++) { tg.transform.position += new Vector3(0.2f, 0, 0); Frames(1); }
+                int grown = tr.positionCount;
+                tr.emitting = false; Frames(60);
+                Check(grown >= 18 && tr.positionCount == 0, "a trail keeps the places passed and lets them go: " + grown + ", then " + tr.positionCount);
+                var st = new GameObject("stops"); var sps = st.AddComponent<ParticleSystem>(); var stopped = st.AddComponent<StopBehaviour>(); var sm = sps.main;
+                sm.loop = false; sm.duration = 0.1f; sm.startLifetime = 0.1f; sm.cullingMode = ParticleSystemCullingMode.AlwaysSimulate; sm.stopAction = ParticleSystemStopAction.Callback;
+                sps.Play(); Frames(40);
+                Check(stopped.Stopped == 1, "a particle system tells its scripts once when it ends: " + stopped.Stopped);
+                var half = Vector3.Slerp(new Vector3(2, 0, 0), new Vector3(0, 4, 0), 0.5f);
+                Check(Mathf.Abs(half.magnitude - 3f) < 1e-3f && Mathf.Abs(half.x - half.y) < 1e-3f, "Vector3.Slerp turns: " + half);
+                var tri = new Mesh { vertices = new[] { Vector3.zero, Vector3.right, Vector3.up }, triangles = new[] { 0, 1, 2 } }; var both = new Mesh();
+                both.CombineMeshes(new[] { new CombineInstance { mesh = tri, transform = Matrix4x4.identity }, new CombineInstance { mesh = tri, transform = Matrix4x4.Translate(Vector3.forward) } });
+                Check(both.vertexCount == 6 && both.triangles.Length == 6 && both.triangles[4] == 4 && both.vertices[3] == Vector3.forward, "CombineMeshes joins meshes: " + both.vertexCount);
+                UnityEngine.Object.Destroy(lg); UnityEngine.Object.Destroy(tg); UnityEngine.Object.Destroy(st); Frames(1);
             }
             {
                 var bare = new GameObject("bare").AddComponent<MeshRenderer>();

@@ -37,6 +37,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MANAGED = os.path.join(ROOT, "managed")
@@ -559,6 +560,27 @@ def compress_data_segments(path):
     print("data segments: %d KB as %d KB of LZ4 in PLAYER.DAT" % (before // 1024, (pos - 16 - 16 * len(blobs)) // 1024))
 
 
+def past_outputs():
+    """Build outputs dated after now (the PC's clock was set back) count as newer than every source, so dotnet built
+    nothing and still answered OK: they are made old, sources dated so are made current."""
+    now = time.time()
+    n = 0
+    for top in (MANAGED, OUT):
+        for d, _, files in os.walk(top):
+            for f in files:
+                p = os.path.join(d, f)
+                try:
+                    if os.path.getmtime(p) <= now + 2:
+                        continue
+                    source = top == MANAGED and (os.sep + "obj" not in p) and f.endswith((".cs", ".csproj", ".props", ".targets"))
+                    os.utime(p, (now, now) if source else (0x5E000000, 0x5E000000))
+                    n += 1
+                except OSError:
+                    pass
+    if n:
+        print("build_managed: %d files were dated in the future (clock set back?): outputs made old, so they build again" % n)
+
+
 def main():
     global JOBS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -584,6 +606,7 @@ def main():
         if s not in STAGES:
             sys.exit(f"unknown stage {s}; stages: {', '.join(STAGES)}")
     os.makedirs(OUT, exist_ok=True)
+    past_outputs()
     for s in stages:
         print(f"== {s}", flush=True)
         try:

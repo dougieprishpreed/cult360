@@ -190,6 +190,15 @@ namespace Unity360.Engine
         /// console's frame in the room).
         /// </summary>
         public static bool RenderersIn3D;
+        static readonly Dictionary<Shader, bool> translucents = new Dictionary<Shader, bool>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+        static bool Translucent(Material m)
+        {
+            var sh = m == null ? null : MaterialState.Of(m)?.Shader;
+            if (sh == null) return false;
+            if (!translucents.TryGetValue(sh, out bool t)) translucents[sh] = t = (Objects.Of(sh)?.Name ?? "").StartsWith("UI/TranslucentImage", StringComparison.Ordinal);
+            return t;
+        }
+
         static readonly bool traceUi = Environment.GetEnvironmentVariable("U360_TRACE_UI") == "1";
         // U360_TRACE_CR=name: why a screen-space canvas renderer (or one under an object of that name) is drawn or left out.
         static readonly string traceCr = Environment.GetEnvironmentVariable("U360_TRACE_CR");
@@ -1633,10 +1642,20 @@ namespace Unity360.Engine
                                         var si = Sprites.Of(sp);
                                         Log.Line($"TRACE untextured {go.Name}: sprite={(sp == null ? "null" : si?.Name)} tags={string.Join(",", si?.AtlasTags ?? new string[0])} included={si?.IncludedAtlas != null} key={si?.RenderKey} bound={Sprites.Binding(sp, out _, out _, out _)}");
                                     }
+                            var itemTint = tint;
+                            if (Translucent(mat))
+                            {
+                                // LeTai's TranslucentImage: its own colour over a blurred copy of the screen, as much as its
+                                // spriteBlending (uv1.x) says. Here over the screen itself, sharp (the dodge prompt's cover
+                                // was solid black and hid the fight).
+                                var uv1 = mesh.Uv[1];
+                                itemTint.a *= uv1 != null && uv1.Length > 0 ? Mathf.Clamp01(uv1[0].x) : 0f;
+                                if (itemTint.a <= 0f) continue;
+                            }
                             var it = ownerUsed ? NewItem() : owner;
                             ownerUsed = true;
                             it.BaseName = go.Name; it.Texture = tex; it.Material = mat; it.Screen = screen; it.Uv = uv; it.Colors = mesh.Colors;
-                            it.Triangles = mesh.SubMeshes[sm]; it.Tint = tint; it.Layer = layer; it.Order = order; it.Depth = d; it.ZDepth = zd; it.Kind = "ui";
+                            it.Triangles = mesh.SubMeshes[sm]; it.Tint = itemTint; it.Layer = layer; it.Order = order; it.Depth = d; it.ZDepth = zd; it.Kind = "ui";
                             it.GoLayer = go.Layer; it.Stencil = StencilOf(mat);
                             list.Add(it);
                         }

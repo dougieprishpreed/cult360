@@ -228,6 +228,8 @@ namespace Cult360.Player
             Scene3D.NotDrawn.Add("COTL/StencilLighting_"); Scene3D.NotDrawn.Add("Hidden/BlendModes/DecalSpriteLighting");
             // VolumetricFog: every material of it subtracts a _NoiseIntensity above 3 from its noise, so its alpha is 0 on the PC too;
             // the dummy writes no colour; the screen-space cloud shadows and sunlight multiply the whole screen (not run here).
+            // Particles blended "overlay" with the screen behind them (the intro's PS_GodRays): solid slabs without it
+            Scene3D.NotDrawn.Add("Hidden/BlendModes/ParticlesAdditive");
             Scene3D.NotDrawn.Add("VolumetricFog"); Scene3D.NotDrawn.Add("Hidden/ScreenSpaceOverlayDummy"); Scene3D.NotDrawn.Add("COTL/ScreenSpaceOverlay_");
             if (console)
             {
