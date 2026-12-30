@@ -159,9 +159,10 @@ namespace Unity360.Engine
 
         public static void L_UnityEngine_Collider2D__set_usedByEffector(Collider2D self, bool value) { var c = Col(self); if (c != null) c.UsedByEffector = value; }
 
-        public static bool L_UnityEngine_Collider2D__get_usedByComposite(Collider2D self) => false;
+        public static bool L_UnityEngine_Collider2D__get_usedByComposite(Collider2D self) => Col(self)?.UsedByComposite ?? false;
 
-        public static void L_UnityEngine_Collider2D__set_usedByComposite(Collider2D self, bool value) { }
+        public static void L_UnityEngine_Collider2D__set_usedByComposite(Collider2D self, bool value)
+        { var c = Col(self); if (c != null && c.UsedByComposite != value) { c.UsedByComposite = value; Composites.Changed(c); } }
 
         public static float L_UnityEngine_Collider2D__get_density(Collider2D self) => Col(self)?.Density ?? 1f;
 

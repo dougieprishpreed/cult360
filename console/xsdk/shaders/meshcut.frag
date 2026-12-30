@@ -1,5 +1,6 @@
 #version 450
-// 3D meshes cut out: texels below the cutoff (the blend alpha) are not drawn.
+// 3D meshes cut out: texels below the cutoff (the blend alpha) are not drawn. The blend's rgb is
+// the material's fill (_FillColor x _FillAlpha: hit flashes, flames), the vertex colour scaled by the rest already.
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec2 v_uv;
 layout(location = 2) in vec4 v_blend;
@@ -8,5 +9,5 @@ layout(location = 0) out vec4 o_color;
 void main() {
     vec4 c = texture(g_tex, v_uv) * v_color;
     if (c.a < v_blend.a) discard;
-    o_color = vec4(c.rgb, 1.0);
+    o_color = vec4(c.rgb + v_blend.rgb, 1.0);
 }

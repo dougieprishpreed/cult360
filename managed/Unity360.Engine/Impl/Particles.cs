@@ -54,6 +54,33 @@ namespace Unity360.Engine
             }
         }
 
+        /// <summary>A script's MinMaxCurve (the same four modes), its keys copied.</summary>
+        public static PCurve From(ParticleSystem.MinMaxCurve v)
+        {
+            var c = new PCurve { State = (int)v.m_Mode };
+            if (c.State == 1 || c.State == 2)
+            {
+                c.Scalar = c.MinScalar = v.m_CurveMultiplier;
+                c.max = Icalls.CurveKeys(v.m_CurveMax, out c.maxPre, out c.maxPost);
+                if (c.State == 2) c.min = Icalls.CurveKeys(v.m_CurveMin, out c.minPre, out c.minPost);
+            }
+            else { c.Scalar = v.m_ConstantMax; c.MinScalar = v.m_ConstantMin; }
+            return c;
+        }
+
+        public ParticleSystem.MinMaxCurve To()
+        {
+            var v = new ParticleSystem.MinMaxCurve(Scalar);
+            v.m_Mode = (ParticleSystemCurveMode)State;
+            v.m_CurveMultiplier = Scalar; v.m_ConstantMin = MinScalar; v.m_ConstantMax = Scalar;
+            if (max != null) v.m_CurveMax = new AnimationCurve(max.ToArray()) { preWrapMode = maxPre, postWrapMode = maxPost };
+            if (min != null) v.m_CurveMin = new AnimationCurve(min.ToArray()) { preWrapMode = minPre, postWrapMode = minPost };
+            return v;
+        }
+
+        /// <summary>The same curve with another multiplier (a module's ...Multiplier property).</summary>
+        public PCurve Times(float scalar) { var c = (PCurve)MemberwiseClone(); c.Scalar = scalar; return c; }
+
         /// <summary>Whether it is a constant (no per-particle work in the update).</summary>
         public bool Constant => State == 0 || (State == 3 && MinScalar == Scalar);
     }
@@ -75,6 +102,27 @@ namespace Unity360.Engine
             for (int i = 0; i < na; i++) { r.a[i] = Tree.Color(g, "key" + i).a; r.at[i] = Tree.Int(g, "atime" + i) / 65535f; }
             r.steps = Tree.Int(g, "m_Mode") == 1;
             return r;
+        }
+
+        public static PGrad From(Gradient g)
+        {
+            var r = new PGrad();
+            if (g == null) return r;
+            var ck = g.colorKeys; var ak = g.alphaKeys;
+            if (ck != null && ck.Length > 0) { r.c = new Color[ck.Length]; r.ct = new float[ck.Length]; for (int i = 0; i < ck.Length; i++) { r.c[i] = ck[i].color; r.ct[i] = ck[i].time; } }
+            if (ak != null && ak.Length > 0) { r.a = new float[ak.Length]; r.at = new float[ak.Length]; for (int i = 0; i < ak.Length; i++) { r.a[i] = ak[i].alpha; r.at[i] = ak[i].time; } }
+            r.steps = g.mode == GradientMode.Fixed;
+            return r;
+        }
+
+        public Gradient To()
+        {
+            var ck = new GradientColorKey[c.Length]; for (int i = 0; i < c.Length; i++) ck[i] = new GradientColorKey(c[i], ct[i]);
+            var ak = new GradientAlphaKey[a.Length]; for (int i = 0; i < a.Length; i++) ak[i] = new GradientAlphaKey(a[i], at[i]);
+            var g = new Gradient();
+            g.SetKeys(ck, ak);
+            if (steps) g.mode = GradientMode.Fixed;
+            return g;
         }
 
         static void Keyed(float[] times, float t, bool step, out int lo, out float k)
@@ -120,6 +168,24 @@ namespace Unity360.Engine
             if (r.State == 1 || r.State == 3 || r.State == 4) r.max = PGrad.Read(Tree.Get(t, "maxGradient"));
             if (r.State == 3) r.min = PGrad.Read(Tree.Get(t, "minGradient"));
             return r;
+        }
+
+        /// <summary>A script's MinMaxGradient (the same five modes).</summary>
+        public static PColor From(ParticleSystem.MinMaxGradient v)
+        {
+            var r = new PColor { State = (int)v.m_Mode, MaxColor = v.m_ColorMax, MinColor = v.m_ColorMin };
+            if (r.State == 1 || r.State == 3 || r.State == 4) r.max = PGrad.From(v.m_GradientMax);
+            if (r.State == 3) r.min = PGrad.From(v.m_GradientMin);
+            return r;
+        }
+
+        public ParticleSystem.MinMaxGradient To()
+        {
+            var v = new ParticleSystem.MinMaxGradient(MaxColor);
+            v.m_Mode = (ParticleSystemGradientMode)State; v.m_ColorMin = MinColor; v.m_ColorMax = MaxColor;
+            if (max != null) v.m_GradientMax = max.To();
+            if (min != null) v.m_GradientMin = min.To();
+            return v;
         }
 
         public Color Eval(float t, float rnd) => State switch
@@ -170,16 +236,40 @@ namespace Unity360.Engine
         public PCurve FrameOverTime, StartFrame;
         public Sprite[] Sprites = Array.Empty<Sprite>();
 
+        /// <summary>A copy for one system whose scripts change its modules (its curves are never written, only replaced).</summary>
+        public PConfig Copy() => (PConfig)MemberwiseClone();
+
+        /// <summary>SizeBound again, after a script changed a size.</summary>
+        public void Bound()
+        {
+            float B(PCurve k) => k == null ? 1f : Math.Max(Math.Abs(k.Scalar), Math.Abs(k.MinScalar));
+            SizeBound = Math.Max(B(Size), Size3D ? Math.Max(B(SizeY), B(SizeZ)) : 0f) * (SizeOn ? Math.Max(1f, B(SizeCurve)) : 1f);
+        }
+
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ChobObject, PConfig> shared =
             new System.Runtime.CompilerServices.ConditionalWeakTable<ChobObject, PConfig>();
         /// <summary>The settings of a serialized system, read once while the object lives.</summary>
         public static PConfig Shared(ChobObject co) => co == null ? Read(null) : shared.GetValue(co, Read);
 
+        /// <summary>Unity's settings of a system a script adds (AddComponent): a looping white cone, 10 particles a second.</summary>
+        static PConfig Default(PConfig c)
+        {
+            PCurve K(float v) => PCurve.Read(null, v);
+            c.Looping = c.PlayOnAwake = c.Emission = c.Shape = true;
+            c.Scaling = 1; c.ShapeType = 4; c.Angle = 25f; c.Length = 5f; c.Radius = 1f;
+            c.StartDelay = K(0f); c.Lifetime = K(5f); c.Speed = K(5f); c.Size = K(1f); c.SizeY = K(1f); c.SizeZ = K(1f);
+            c.RotX = K(0f); c.RotY = K(0f); c.Rot = K(0f); c.Gravity = K(0f); c.Rate = K(10f);
+            c.StartColor = new PColor(); c.ColorOver = new PColor();
+            c.SizeCurve = K(1f); c.RotCurve = K(0f); c.SpeedModifier = K(1f); c.FrameOverTime = K(0f); c.StartFrame = K(0f);
+            c.VelX = K(0f); c.VelY = K(0f); c.VelZ = K(0f); c.FX = K(0f); c.FY = K(0f); c.FZ = K(0f);
+            return c;
+        }
+
         public static PConfig Read(ChobObject co)
         {
             var c = new PConfig();
             var t = co?.Tree;
-            if (t == null) return c;
+            if (t == null) return Default(c);
             c.Duration = Math.Max(0.05f, Tree.Float(t, "lengthInSec", 5f));
             c.SimSpeed = Tree.Float(t, "simulationSpeed", 1f);
             c.Looping = Tree.Bool(t, "looping");
@@ -301,6 +391,9 @@ namespace Unity360.Engine
         /// 1,422 particle systems playing on awake, 27 MB of serialized systems read and parsed on the console (rp13).
         /// </summary>
         public PConfig Config => cfg ??= PConfig.Shared(src ?? Data);
+        bool own;
+        /// <summary>Its settings to change: its own copy, made at the first change.</summary>
+        public PConfig OwnConfig { get { if (!own) { cfg = Config.Copy(); own = true; } return cfg; } }
         public bool Playing, Emitting, Paused;
         public float Time;
         float delay, rateAcc;
@@ -320,7 +413,7 @@ namespace Unity360.Engine
         public override void CopyFrom(NComponent s, Dictionary<NObject, NObject> map)
         {
             var o = (NParticleSystem)s;
-            cfg = o.cfg; src = o.src ?? o.Data;
+            own = o.own; cfg = own ? o.cfg.Copy() : o.cfg; src = o.src ?? o.Data;
         }
 
         bool PlayOnAwake()
@@ -503,7 +596,10 @@ namespace Unity360.Engine
             }
         }
 
-        public void Emit(int n, float nt)
+        public void Emit(int n, float nt) { var none = default(ParticleSystem.EmitParams); Emit(n, nt, ref none, false); }
+
+        /// <summary>Particles made now; with, the values a script gives them in place of the modules' (ParticleSystem.Emit(EmitParams, n)).</summary>
+        public void Emit(int n, float nt, ref ParticleSystem.EmitParams e, bool with)
         {
             EnsureStarted();
             var c = Config;
@@ -516,7 +612,7 @@ namespace Unity360.Engine
             for (int k = 0; k < n && Count < c.MaxParticles; k++)
             {
                 var p = new PParticle();
-                p.Life = c.Lifetime.Eval(nt, Rand());
+                p.Life = with && e.m_StartLifetimeSet ? e.m_Particle.m_StartLifetime : c.Lifetime.Eval(nt, Rand());
                 if (p.Life <= 0f) continue;
                 ShapeSample(c, out var pos, out var dir);
                 float speed = c.Speed.Eval(nt, Rand());
@@ -528,6 +624,16 @@ namespace Unity360.Engine
                 p.Rot = c.Rot.Eval(nt, Rand());
                 if (c.Rotation3D) p.Rot3 = new Vector3(c.RotX.Eval(nt, Rand()), c.RotY.Eval(nt, Rand()), 0f);
                 p.Color = c.StartColor.Eval(nt, Rand());
+                if (with)
+                {
+                    ref var ep = ref e.m_Particle;
+                    // a position given is in the simulation space; applyShapeToPosition adds the shape's sample to it
+                    if (e.m_PositionSet) p.Pos = e.m_ApplyShapeToPosition ? p.Pos + ep.m_Position : ep.m_Position;
+                    if (e.m_VelocitySet) p.Vel = ep.m_Velocity;
+                    if (e.m_StartSizeSet) { p.Size = ep.m_StartSize.x; p.SizeY = ep.m_StartSize.y; p.SizeZ = ep.m_StartSize.z; }
+                    if (e.m_RotationSet) { p.Rot = ep.m_Rotation.z; p.Rot3 = new Vector3(ep.m_Rotation.x, ep.m_Rotation.y, 0f); }
+                    if (e.m_StartColorSet) p.Color = ep.m_StartColor;
+                }
                 p.Rnd = Rand(); p.Rnd2 = Rand();
                 if (c.UvOn && c.UvMode == 0 && c.AnimType == 1) p.Row = c.RowMode == 0 ? c.RowIndex : (int)(Rand() * c.TilesY);
                 if (Count == P.Length) Array.Resize(ref P, P.Length * 2);
@@ -535,6 +641,29 @@ namespace Unity360.Engine
                 else { Lo = Vector3.Min(Lo, p.Pos); Hi = Vector3.Max(Hi, p.Pos); }
                 P[Count++] = p;
             }
+        }
+
+        /// <summary>Room for n particles.</summary>
+        public void Reserve(int n) { if (P.Length < n) Array.Resize(ref P, Math.Max(n, P.Length * 2)); }
+
+        /// <summary>The particles' box again, after a script wrote them; they live (and are stepped) from now.</summary>
+        public void Rebound()
+        {
+            if (Count == 0) return;
+            Lo = Hi = P[0].Pos;
+            for (int i = 1; i < Count; i++) { Lo = Vector3.Min(Lo, P[i].Pos); Hi = Vector3.Max(Hi, P[i].Pos); }
+            Playing = true;
+            Particles.List(this);
+        }
+
+        /// <summary>ParticleSystem.Simulate: from its start or from where it is, t seconds on; then it stands paused.</summary>
+        public void Simulate(float t, bool restart)
+        {
+            if (restart || !Playing) Restart();
+            Paused = false;
+            t = Math.Min(t, 20f);
+            while (t > 1e-5f) { float dt = Math.Min(t, 1f / 20f); Step(dt); t -= dt; }
+            Paused = true;
         }
 
         Vector3 RandomUnit()
@@ -630,6 +759,12 @@ namespace Unity360.Engine
         /// <summary>U360_TRACE_PARTICLES=1: a PARTICLES line as each system starts playing.</summary>
         public static readonly bool Trace = Environment.GetEnvironmentVariable("U360_TRACE_PARTICLES") == "1";
 
+        public static void Simulate(NParticleSystem ps, float t, bool withChildren, bool restart)
+        {
+            ps.Simulate(t, restart);
+            if (withChildren && ps.GameObject != null) Below(ps.GameObject.Transform, p => p.Simulate(t, restart));
+        }
+
         internal static void List(NParticleSystem ps)
         {
             if (ps.Listed) return;
@@ -721,8 +856,6 @@ namespace Unity360.Engine
         public static bool UnityEngine_ParticleSystem__get_isPaused_Injected(IntPtr self) { var p = Ps7(self); return p != null && p.Paused; }
         public static int UnityEngine_ParticleSystem__get_particleCount_Injected(IntPtr self) => Ps7(self)?.Count ?? 0;
         public static float UnityEngine_ParticleSystem__get_time_Injected(IntPtr self) => Ps7(self)?.Time ?? 0f;
-        public static bool UnityEngine_ParticleSystem_MainModule__get_loop(ref ParticleSystem.MainModule self) =>
-            Objects.Of(self.m_ParticleSystem) is NParticleSystem p && p.Config.Looping;
         public static int UnityEngine_ParticleSystemRenderer__GetMeshes_Injected(IntPtr self, Mesh[] meshes)
         {
             var r = Objects.At(self) as NParticleSystemRenderer;

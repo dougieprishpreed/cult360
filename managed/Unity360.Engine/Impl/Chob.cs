@@ -157,7 +157,7 @@ namespace Unity360.Engine
                     unparsed = false;
                     if (budgeted && treeBytes > TreeBudget) Trim(this, TreeBudget);
                     else if (budgeted && treeBytes > TreeBudget / 4 && ChobFile.LowMemory) Trim(this, TreeBudget / 4);
-                    if (LoadPhase && DropCollectBytes > 0 && droppedSince >= DropCollectBytes)
+                    if (LoadPhase && DropCollectBytes > 0 && droppedSince >= DropCollectBytes && (AssetUnload.Roomy(GC.GetTotalMemory(false)) ? droppedSince >= 3 * DropCollectBytes : true))
                     {
                         droppedSince = 0;
                         long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -702,7 +702,7 @@ namespace Unity360.Engine
 
         internal static void TrimIndexPages()
         {
-            int budget = LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
+            int budget = LowMemory ? Math.Max(4, indexPagesBudget / 2) : RoomyCaches ? Math.Max(indexPagesBudget, BatchIndexPages) : indexPagesBudget;
             while (indexLru.Count > budget && indexLru.Last != null)
             {
                 var old = indexLru.Last;
@@ -725,7 +725,8 @@ namespace Unity360.Engine
             }
             else
             {
-                int budget = IndexPagesWide ? Math.Max(indexPagesBudget, BatchIndexPages) : LowMemory ? Math.Max(4, indexPagesBudget / 2) : indexPagesBudget;
+                int budget = IndexPagesWide ? Math.Max(indexPagesBudget, BatchIndexPages) : LowMemory ? Math.Max(4, indexPagesBudget / 2)
+                    : RoomyCaches ? Math.Max(indexPagesBudget, BatchIndexPages) : indexPagesBudget;
                 while (indexLru.Count >= budget && indexLru.Last != null)
                 {
                     var old = indexLru.Last;
@@ -1046,6 +1047,12 @@ namespace Unity360.Engine
         public static int LowFreeMB = 48;
         static int lowFrame = -1, lowAsks;
         static bool lowNow;
+        static int freeSeen;
+        /// <summary>The block cache's size (MB) while RoomyFreeMB or more is free (U360_ROOMY_CACHE_MB; 0: BlockBudget always).</summary>
+        static readonly int RoomyCacheMB = int.TryParse(Environment.GetEnvironmentVariable("U360_ROOMY_CACHE_MB"), out var rc) ? rc : 24;
+        const int RoomyFreeMB = 100;
+        /// <summary>Asked after LowMemory, which looks at the free memory.</summary>
+        static bool RoomyCaches => FreeMemoryMB != null && freeSeen >= RoomyFreeMB;
         public static int LowMemoryTimes;
         public static bool LowMemory
         {
@@ -1056,6 +1063,7 @@ namespace Unity360.Engine
                 {
                     lowFrame = Clock.FrameCount; lowAsks = 0;
                     int free = FreeMemoryMB();
+                    freeSeen = free;
                     bool low = lowNow ? free < LowFreeMB + 16 : free < LowFreeMB;
                     if (low != lowNow)
                     {
@@ -1187,17 +1195,14 @@ namespace Unity360.Engine
                 if (node != lru.First) { lru.Remove(node); lru.AddFirst(node); }
                 return node.Value;
             }
-            long budget = BlockBudget;
-            if (LowMemory)
+            // low on memory: half the blocks; plenty free (loads before Game Biome Intro): RoomyCacheMB. A request costs
+            // the console ~6 ms, and 3,450 of the ~6,500 to Game Biome Intro were these blocks read again (run 15).
+            long budget = LowMemory ? BlockBudget / 2 : RoomyCaches ? Math.Max(BlockBudget, (long)RoomyCacheMB << 20) : BlockBudget;
+            while ((long)lru.Count * BlockBytes > budget && lru.Count > 1)
             {
-                // low on memory: half the blocks, the others' arrays let go
-                budget = BlockBudget / 2;
-                while ((long)lru.Count * BlockBytes > budget && lru.Count > 1)
-                {
-                    var d = lru.Last;
-                    lru.RemoveLast();
-                    blocks.Remove((d.Value.File, d.Value.Index));
-                }
+                var d = lru.Last;   // over a budget that shrank: the arrays let go
+                lru.RemoveLast();
+                blocks.Remove((d.Value.File, d.Value.Index));
             }
             if ((long)(lru.Count + 1) * BlockBytes > budget && lru.Last != null)
             {

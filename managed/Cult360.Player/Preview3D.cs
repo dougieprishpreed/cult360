@@ -51,7 +51,9 @@ namespace Cult360.Player
             if (texCache.TryGetValue(k, out var have)) return have;
             Tex tex = null;
             string fn = Path.Combine(texDir, k + ".tex");
-            if (File.Exists(fn)) tex = Decode(File.ReadAllBytes(fn));
+            // a BC7 texture is read from its decoded copy (.rgba, the same layout), and named when it has none
+            if (File.Exists(fn)) tex = Decode(File.ReadAllBytes(fn)) ?? (File.Exists(Path.ChangeExtension(fn, ".rgba")) ? Decode(File.ReadAllBytes(Path.ChangeExtension(fn, ".rgba"))) : null);
+            if (tex == null) Console.WriteLine($"PREVIEW no texels for {t.name} ({k}): drawn white");
             texCache[k] = tex;
             return tex;
         }
@@ -147,11 +149,12 @@ namespace Cult360.Player
                 foreach (var rv in uiViews)
                     if (ReferenceEquals(rv.Camera, v.Camera))
                         foreach (var it in rv.Items) if (it.Kind == "videofar") RasterItem(it, planeW, planeH);
-                foreach (var d in v.Opaque) Raster(v, d, false);
+                foreach (var d in v.Opaque) { Raster(v, d, false); if (traceNaN) NaNAfter(d); }
                 foreach (var d in v.Transparent)
                 {
                     int b0 = blendedPixels, t0 = triCount;
                     Raster(v, d, true);
+                    if (traceNaN) NaNAfter(d);
                     if (traceCam != null && v.Camera.Name == traceCam && d.Kind == 2)
                         Console.WriteLine($"PREVIEW    blended {d.Name}: {blendedPixels - b0} pixels, {triCount - t0} triangles, tex {(TexOf(d.Texture) != null ? "ok" : "MISSING")}, verts {d.Vertices?.Length} first {(d.Vertices != null && d.Vertices.Length > 0 ? d.Vertices[0].ToString() : "")} vcol {(d.Colors != null && d.Colors.Length > 0 ? d.Colors[0].ToString() : "none")} uv {(d.Uv != null && d.Uv.Length > 2 ? d.Uv[0] + " " + d.Uv[2] : "")} scale {d.World.lossyScale}");
                 }
@@ -241,9 +244,25 @@ namespace Cult360.Player
             Console.WriteLine($"PREVIEW frame {frame}: {views.Count} cameras, {draws} 3D draws ({Scene3D.CulledDraws} culled so far) -> {Dir}");
         }
 
+        // U360_PREVIEW_NAN=1: names each draw that writes a colour that is no number (it blacks out whatever is drawn over it).
+        static readonly bool traceNaN = Environment.GetEnvironmentVariable("U360_PREVIEW_NAN") == "1";
+        static int nanCount;
+
+        static void NaNAfter(Scene3D.Draw d)
+        {
+            int n = 0;
+            for (int i = 0; i < cw * ch * 4; i++) if (float.IsNaN(col[i])) n++;
+            if (n > nanCount)
+            {
+                var verts = d.Vertices ?? d.Mesh?.Vertices;
+                Console.WriteLine($"PREVIEW NaN: {n - nanCount} values by {d.Name} kind {d.Kind} shader {d.Material?.shader?.name} colour {d.Color} fill {d.Fill} world {d.World.GetRow(0)} {d.World.GetRow(1)} {d.World.GetRow(3)} first vertices {(verts == null ? "" : string.Join(" ", verts.Take(4)))}");
+            }
+            nanCount = n;
+        }
+
         static void Begin(float[] target, int w, int h, Scene3D.View v)
         {
-            col = target; cw = w; ch = h;
+            col = target; cw = w; ch = h; nanCount = 0;
             if (dep.Length < w * h) dep = new float[w * h];
             Array.Fill(dep, float.MaxValue, 0, w * h);
             if (sten.Length < w * h) sten = new byte[w * h];
@@ -299,7 +318,8 @@ namespace Cult360.Player
             if (d.Texture is RenderTexture && tex == null) return;   // never drawn into: transparent (Effects.WasDrawn)
             string shader = d.Mat?.Shader != null ? Objects.Of(d.Mat.Shader)?.Name ?? "" : "";
             bool lit = d.Kind != 5 && (shader.StartsWith("PSXEffects", StringComparison.Ordinal) || shader == "Standard" || shader.StartsWith("Legacy Shaders/Diffuse", StringComparison.Ordinal));
-            bool cutout = d.Mat != null && (d.Mat.Keywords.Contains("CUTOUT") || d.Mat.Keywords.Contains("_ALPHATEST_ON"));
+            bool cutout = d.Mat != null && (d.Mat.Keywords.Contains("CUTOUT") || d.Mat.Keywords.Contains("_ALPHATEST_ON") || ShaderFacts.Of(d.Mat.Shader)?.Cutout == true);
+            fill = cutout && !blend ? d.Fill : default;
             noDepth = canvasNoDepth && d.Kind == 2 || d.Pass != 0;   // Quick Outline's passes ignore depth
             outlinePass = d.Pass;
             sdf3d = shader.StartsWith("TextMeshPro/Distance", StringComparison.Ordinal) || shader.StartsWith("TextMeshPro/Mobile/Distance", StringComparison.Ordinal);
@@ -386,6 +406,7 @@ namespace Cult360.Player
         static bool blendDepth, premulTex, opaqueNoDepth;
         static byte[] sten = Array.Empty<byte>();
 
+        static Color fill;   // the draw's fill (Scene3D.Draw.Fill), as meshcut.frag applies it
         static void Tri(V a, V b, V c, Tex tex, bool blend, bool cutout, float cutoff, bool sprite)
         {
             Vector3 S(V q) => new Vector3((q.Clip.x / q.Clip.w * 0.5f + 0.5f) * cw, (q.Clip.y / q.Clip.w * 0.5f + 0.5f) * ch, q.Clip.z / q.Clip.w);
@@ -436,7 +457,8 @@ namespace Cult360.Player
                     }
                     else
                     {
-                        col[o] = r; col[o + 1] = g; col[o + 2] = bl; col[o + 3] = 1f; if (!opaqueNoDepth) dep[i] = z; drawnPixels++;
+                        float fk = 1f - fill.a;
+                        col[o] = r * fk + fill.r; col[o + 1] = g * fk + fill.g; col[o + 2] = bl * fk + fill.b; col[o + 3] = 1f; if (!opaqueNoDepth) dep[i] = z; drawnPixels++;
                     }
                 }
         }
@@ -445,6 +467,7 @@ namespace Cult360.Player
         static void RasterItem(RenderList.Item it, float fullW, float fullH)
         {
             if (it.Screen == null || it.Triangles == null) return;
+            if (it.Stencil != null && it.Stencil[5] == 0) return;   // writes no colour (a Mask with its graphic hidden)
             var tex = it.Texture is RenderTexture vrt && NVideoPlayer.FrameFor(vrt) is Texture vf ? VideoTex(vf) : TexOf(it.Texture);
             if (it.Texture is RenderTexture && tex == null) return;   // never drawn into: transparent (Effects.WasDrawn)
             bool video = tex != null && it.Texture is RenderTexture && NVideoPlayer.FrameFor((RenderTexture)it.Texture) != null;

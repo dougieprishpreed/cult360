@@ -154,6 +154,8 @@ namespace Unity360.Engine
         internal Material[] StateKeys = new Material[0];
         internal MaterialState[] States = new MaterialState[0];
         int statesAt = -1;
+        /// <summary>Its MaterialPropertyBlock's values (Renderer.SetPropertyBlock), or null.</summary>
+        internal MaterialState Block;
         public MaterialState StateOf(int slot, Material m)
         {
             if (statesAt != MaterialState.Replaced) { Array.Clear(States); statesAt = MaterialState.Replaced; }

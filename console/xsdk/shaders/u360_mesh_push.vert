@@ -21,5 +21,5 @@ void main() {
     gl_Position = vec4(clip.x, clip.y * flip, (clip.z + clip.w) * 0.5, clip.w);
     v_color = clamp(a_color, 0.0, 1.0) + vec4(a_nrm * 0.0, 0.0);
     v_uv = a_uv;
-    v_blend = vec4(1.0, 1.0, 1.0, 1.0);
+    v_blend = vec4(0.0, 0.0, 0.0, 1.0);
 }

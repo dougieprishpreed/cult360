@@ -529,7 +529,7 @@ static void gpu_vs_ref(const float* D, const float* E, const float* pos, const f
         cx -= (E[100] - cx) * pull; cy -= (E[101] - cy) * pull; cz -= (E[102] - cz) * pull; cw -= (E[103] - cw) * pull;
     }
     out[0] = cx; out[1] = cy; out[2] = cz; out[3] = cw;
-    for (i = 0; i < 4; i++) out[4 + i] = c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i];
+    for (i = 0; i < 4; i++) out[4 + i] = (c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i]) * (i < 3 ? 1.0f - D[43] : 1.0f);
     out[8] = D[34];
 }
 static int check3d = -1;
@@ -544,6 +544,7 @@ void u360_check3d_report(void) {
 
 void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     const U8* p;
+    float fill[4] = {0.0f, 0.0f, 0.0f, 0.0f};   /* rgb x alpha, alpha: texel x (1 - a) + rgb (cut out draws) */
     float mvp[16], w[12], tint[4], cutoff, snap, sdf_scale = 1.0f, sdf_du = 0.0f, sdf_dv = 0.0f;
     U32 mesh, first, count, flags, cull, k, t;
     int tex;
@@ -567,6 +568,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     vtx_poly = lef(p + 172);   /* PS1Shader's depth offset factor (0: none) */
     if (!(vtx_poly > 0.0f && vtx_poly < 64.0f)) vtx_poly = 0.0f;
     if (flags & 32) { sdf_scale = lef(p + 160); sdf_du = lef(p + 164); sdf_dv = lef(p + 168); }
+    else if (lef(p + 176) > 0.0f) for (k = 0; k < 4; k++) fill[k] = lef(p + (k < 3 ? 160 + k * 4 : 176));
     fold_view_rect(mvp);
     if (flags & 16) {
         if (!srt_mem_ok(args, 52 * 4)) return;
@@ -591,6 +593,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     /* 45: blended and writing depth (flags 512: a material's _ZWrite 1 with alpha blending) */
     mode = (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
          : (flags & 4) ? ((flags & 1024) ? 46u : (flags & 512) ? 45u : 41u) : (flags & 16384) ? 50u : (flags & 2) ? 42u : 40u;
+    if (mode != 42) fill[0] = fill[1] = fill[2] = fill[3] = 0.0f;
     if (mode == 50 && !(flags & 2)) cutoff = 0.0f;   /* meshcut.frag: nothing cut */
 #ifdef U360_HOST_NATIVE
     if (check3d < 0) check3d = getenv("U360_CHECK3D") && *getenv("U360_CHECK3D") == '1';
@@ -614,11 +617,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
             float sq = sdf_scale * 4.0f + 0.5f;
             b[36] = unorm8(cutoff) / 255.0f;
             b[37] = (float)(U8)(sq < 1.0f ? 1.0f : sq > 255.0f ? 255.0f : sq) / 255.0f;
-        } else b[36] = b[37] = 1.0f;
+        } else { b[36] = fill[0]; b[37] = fill[1]; }
         b[38] = sdf_du; b[39] = sdf_dv;
         b[40] = (flags & 2048) ? 1.0f : 0.0f;
         b[41] = vtx_poly;   /* PS1Shader's depth offset factor */
-        b[42] = b[43] = 0.0f;
+        b[42] = fill[2]; b[43] = fill[3];
         it = &draw_items[draw_item_count++];
         memset(it, 0, sizeof(*it));
         it->texture = tex >= 0 ? draw_texture(tex) : -1;
@@ -657,7 +660,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
                 }
                 if (d > check3d_pos) check3d_pos = d;
                 for (k = 0; k < 4; k++) {
-                    dc = (float)fabs(o.color[k] / 255.0f - g[4 + k]);
+                    dc = (float)fabs(o.color[k] / 255.0f * (k < 3 ? 1.0f - fill[3] : 1.0f) - g[4 + k]);
                     if (dc > check3d_col) check3d_col = dc;
                 }
                 dc = (float)fabs((mode == 42 || mode == 50 ? unorm8(cutoff) : 255) / 255.0f - g[8]);
@@ -708,7 +711,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
                 o[k].blend[1] = (U8)(sq < 1.0f ? 1.0f : sq > 255.0f ? 255.0f : sq);
                 o[k].blend[2] = o[k].blend[3] = 255;
             } else {
-                o[k].blend[0] = o[k].blend[1] = o[k].blend[2] = 255;
+                unsigned c3;
+                for (c3 = 0; c3 < 3; c3++) {
+                    o[k].blend[c3] = unorm8(fill[c3]);
+                    if (fill[3] > 0.0f) o[k].color[c3] = (U8)(o[k].color[c3] * (1.0f - fill[3]) + 0.5f);
+                }
                 o[k].blend[3] = mode == 42 || mode == 50 ? unorm8(cutoff) : 255;
             }
         }

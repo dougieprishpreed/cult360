@@ -21,7 +21,8 @@ layout(set = 1, binding = 0) uniform Draw {
     vec4 tint;
     vec4 params;       // lit, additive, the blend alpha (mode 42's cutoff), 1 when the mesh has no normals
     vec4 sdf;          // TextMesh Pro (mode 44, meshsdf.frag): v_blend.r its edge, .g its sharpness; the uv offset (an underlay's)
-    vec4 sdf2;         // x 1: an underlay (the vertex colour's alpha alone)
+    vec4 sdf2;         // x 1: an underlay (the vertex colour's alpha alone); y the depth offset
+                       // mode 42's fill (meshcut.frag): its rgb x alpha in sdf.x, sdf.y, sdf2.z, its alpha in sdf2.w
 } D;
 
 layout(set = 2, binding = 0) uniform Env {
@@ -98,7 +99,7 @@ void main() {
 
     float flip = T.viewport.y < 0.0 ? -1.0 : 1.0;
     gl_Position = vec4(clip.x, clip.y * flip, (clip.z + clip.w) * 0.5, clip.w);
-    v_color = clamp(c, 0.0, 1.0);
+    v_color = clamp(c, 0.0, 1.0) * vec4(vec3(1.0 - D.sdf2.w), 1.0);
     v_uv = a_uv + D.sdf.zw;
-    v_blend = vec4(D.sdf.x, D.sdf.y, 1.0, D.params.z);
+    v_blend = vec4(D.sdf.x, D.sdf.y, D.sdf2.z, D.params.z);
 }

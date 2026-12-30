@@ -557,6 +557,7 @@ internal static class Program
         ReplaceHashes(keep, engine);
         CacheEnumNames(keep, engine);
         ReplaceBodies(keep, engine);
+        RunJobsInPlace(keep);
         if (fixesPath != null) ApplyFixes(keep, fixesPath, inDir, outDir);
         var publicized = File.Exists(Path.Combine(inDir, "publicized_fields.txt"))
             ? new HashSet<string>(File.ReadAllLines(Path.Combine(inDir, "publicized_fields.txt")), StringComparer.Ordinal) : new HashSet<string>();
@@ -739,6 +740,57 @@ internal static class Program
         Console.WriteLine($"body replacements: {n} of {BodyReplacements.Length} methods call Platform");
         if (n != BodyReplacements.Length) throw new InvalidOperationException("a body replacement found no method");
         return n;
+    }
+
+    // Unity's jobs, run where they are scheduled: IJobExtensions' and IJobParallelForExtensions' methods execute the job
+    // on the caller's thread and return a finished JobHandle (default). The native scheduler they reach through
+    // JobsUtility is not here, and a dropped job left its arrays unwritten (SpriteShapeController's geometry: Game Biome
+    // Intro's paths). Schedule's contract holds: a job may run at any time from its scheduling to its Complete.
+    static void RunJobsInPlace(List<AssemblyDefinition> assemblies)
+    {
+        int n = 0;
+        foreach (var asm in assemblies)
+            foreach (var t in asm.MainModule.Types.Where(t => t.Namespace == "Unity.Jobs" && (t.Name == "IJobExtensions" || t.Name == "IJobParallelForExtensions")).ToList())
+            {
+                bool loop = t.Name == "IJobParallelForExtensions";
+                var job = asm.MainModule.GetType("Unity.Jobs", loop ? "IJobParallelFor" : "IJob");
+                var execute = job.Methods.First(m => m.Name == "Execute");
+                foreach (var m in t.Methods)
+                {
+                    if (!(m.Name is "Schedule" or "ScheduleByRef" or "Run" or "RunByRef") || m.GenericParameters.Count != 1) continue;
+                    var count = m.Parameters.FirstOrDefault(p => p.ParameterType.MetadataType == MetadataType.Int32);
+                    if (loop && count == null) continue;   // a length known only when the job starts: none reached here
+                    m.Body = new MethodBody(m) { InitLocals = true };
+                    var il = m.Body.GetILProcessor();
+                    VariableDefinition? i = null;
+                    Instruction test = il.Create(OpCodes.Nop), body = il.Create(OpCodes.Nop);
+                    if (loop)
+                    {
+                        m.Body.Variables.Add(i = new VariableDefinition(asm.MainModule.TypeSystem.Int32));
+                        il.Append(il.Create(OpCodes.Br, test));
+                        il.Append(body);
+                    }
+                    il.Append(m.Parameters[0].ParameterType is ByReferenceType ? il.Create(OpCodes.Ldarg, m.Parameters[0]) : il.Create(OpCodes.Ldarga, m.Parameters[0]));
+                    if (loop) il.Append(il.Create(OpCodes.Ldloc, i));
+                    il.Append(il.Create(OpCodes.Constrained, m.GenericParameters[0]));
+                    il.Append(il.Create(OpCodes.Callvirt, execute));
+                    if (loop)
+                    {
+                        il.Append(il.Create(OpCodes.Ldloc, i)); il.Append(il.Create(OpCodes.Ldc_I4_1)); il.Append(il.Create(OpCodes.Add)); il.Append(il.Create(OpCodes.Stloc, i));
+                        il.Append(test);
+                        il.Append(il.Create(OpCodes.Ldloc, i)); il.Append(il.Create(OpCodes.Ldarg, count)); il.Append(il.Create(OpCodes.Blt, body));
+                    }
+                    if (m.ReturnType.MetadataType != MetadataType.Void)
+                    {
+                        var done = new VariableDefinition(m.ReturnType);
+                        m.Body.Variables.Add(done);
+                        il.Append(il.Create(OpCodes.Ldloc, done));
+                    }
+                    il.Append(il.Create(OpCodes.Ret));
+                    n++;
+                }
+            }
+        Console.WriteLine($"jobs run in place: {n} of Unity.Jobs' schedule and run methods");
     }
 
     // A game's own fixes (--fixes: an assembly built against lib/public, e.g. Clover360.Fixes): each static method marked

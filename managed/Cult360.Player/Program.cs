@@ -224,6 +224,11 @@ namespace Cult360.Player
             Effects.Bypass = true;
             RenderList.WorldCanvasesIn3D = true;
             RenderList.RenderersIn3D = true;
+            // The lighting decals: drawn by the game only into the colour grade's mask (StencilLighting_MaskEffect), never on screen.
+            Scene3D.NotDrawn.Add("COTL/StencilLighting_"); Scene3D.NotDrawn.Add("Hidden/BlendModes/DecalSpriteLighting");
+            // VolumetricFog: every material of it subtracts a _NoiseIntensity above 3 from its noise, so its alpha is 0 on the PC too;
+            // the dummy writes no colour; the screen-space cloud shadows and sunlight multiply the whole screen (not run here).
+            Scene3D.NotDrawn.Add("VolumetricFog"); Scene3D.NotDrawn.Add("Hidden/ScreenSpaceOverlayDummy"); Scene3D.NotDrawn.Add("COTL/ScreenSpaceOverlay_");
             if (console)
             {
                 // The 64-bit check: failures only in play builds; the test build logs every result and stops

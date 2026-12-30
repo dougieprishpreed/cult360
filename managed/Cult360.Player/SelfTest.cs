@@ -35,6 +35,12 @@ namespace Cult360.Player
         void Ping(int x) => Events.Add("Ping " + x);
     }
 
+    public class ContactBehaviour : MonoBehaviour
+    {
+        public int Entered; public ContactPoint2D First;
+        void OnCollisionEnter2D(Collision2D c) { Entered++; if (c.contacts.Length == 1 && c.contactCount == 1) First = c.GetContact(0); }
+    }
+
     public class RoutineBehaviour : MonoBehaviour
     {
         public static readonly List<string> Log = new List<string>();
@@ -166,6 +172,91 @@ namespace Cult360.Player
             Check(a == null && pa == null && (object)pa != null && pa.GetInstanceID() == 0, "destroyed objects compare equal to null");
             var aev = ev.FindAll(e => e.EndsWith(" A"));
             Check(string.Join(",", aev) == "OnDisable A,OnDestroy A", "Destroy calls OnDisable then OnDestroy: " + string.Join(",", aev));
+
+            // CompositeCollider2D: outlines of merged shapes; queries against them.
+            {
+                Vector2[] Box(float x0, float y0, float x1, float y1) => new[] { new Vector2(x0, y0), new Vector2(x1, y0), new Vector2(x1, y1), new Vector2(x0, y1) };
+                float Area(Vector2[] p) { float s = 0; for (int i = 0; i < p.Length; i++) { var q = p[(i + 1) % p.Length]; s += p[i].x * q.y - q.x * p[i].y; } return s / 2; }
+                List<Vector2[]> U(params Vector2[][] r) { var l = new List<List<Vector2[]>>(); foreach (var p in r) l.Add(new List<Vector2[]> { p }); return Unity360.Engine.Composites.Union(l); }
+                string Sum(List<Vector2[]> l) { var s = new List<string>(); foreach (var p in l) s.Add(p.Length + ":" + Area(p).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)); s.Sort(StringComparer.Ordinal); return string.Join(" ", s); }
+                string r1 = Sum(U(Box(0, 0, 2, 2), Box(1, 1, 3, 3))), r2 = Sum(U(Box(0, 0, 2, 2), Box(2, 0, 4, 2))), r3 = Sum(U(Box(0, 0, 4, 4), Box(1, 1, 2, 2))),
+                    r4 = Sum(U(Box(0, 0, 5, 1), Box(0, 4, 5, 5), Box(0, 0, 1, 5), Box(4, 0, 5, 5))), r5 = Sum(U(Box(0, 0, 1, 1), Box(3, 0, 4, 1))), r6 = Sum(U(Box(0, 0, 2, 2), Box(0, 0, 2, 2))),
+                    r7 = Sum(U(Box(0, 0, 4, 2), Box(1, 2, 2, 4)));
+                Check(r1 == "8:7", "union of overlapping boxes: " + r1);
+                Check(r2 == "4:8", "union of boxes sharing a side: " + r2);
+                Check(r3 == "4:16", "a box inside another adds nothing: " + r3);
+                Check(r4 == "4:-9 4:25", "four walls: an outline and a hole: " + r4);
+                Check(r5 == "4:1 4:1", "boxes apart stay apart: " + r5);
+                Check(r6 == "4:4", "the same box twice: " + r6);
+                Check(r7 == "8:10", "a box standing on part of a side: " + r7);
+
+                var room = new GameObject("Room");
+                var rb = room.AddComponent<Rigidbody2D>(); rb.bodyType = RigidbodyType2D.Static;
+                var comp = room.AddComponent<CompositeCollider2D>();
+                comp.generationType = CompositeCollider2D.GenerationType.Manual;
+                foreach (float x in new[] { 100f, 104f })
+                {
+                    var piece = new GameObject("Piece"); piece.transform.SetParent(room.transform, false); piece.transform.localPosition = new Vector3(x, 100f, 0f);
+                    var pc = piece.AddComponent<PolygonCollider2D>(); pc.pathCount = 1; pc.SetPath(0, Box(-2, -2, 2, 2)); pc.usedByComposite = true;
+                }
+                comp.geometryType = CompositeCollider2D.GeometryType.Polygons;
+                comp.GenerateGeometry();
+                Check(comp.pathCount == 1 && comp.GetPathPointCount(0) == 4, "a room of two pieces has one path of four points: " + comp.pathCount + ", " + comp.GetPathPointCount(0));
+                Check(Physics2D.OverlapCircle(new Vector2(102, 100), 0.1f) == comp && comp.ClosestPoint(new Vector2(102, 100)) == new Vector2(102, 100), "inside a solid composite: the composite, not its pieces");
+                comp.geometryType = CompositeCollider2D.GeometryType.Outlines;
+                Check(Physics2D.OverlapCircle(new Vector2(102, 100), 0.1f) == null, "an outline's inside is empty");
+                var hit = Physics2D.Raycast(new Vector2(102, 100), Vector2.right, 50f);
+                Check(hit.collider == comp && Math.Abs(hit.distance - 4f) < 1e-3f, "a ray from inside meets the outline: " + (hit.collider == null ? "nothing" : hit.collider.name) + " at " + hit.distance);
+                Check((comp.ClosestPoint(new Vector2(110, 100)) - new Vector2(106, 100)).magnitude < 1e-3f, "closest point on the outline: " + comp.ClosestPoint(new Vector2(110, 100)));
+
+                // the outline holds a dynamic body in
+                var ball = new GameObject("Ball"); ball.transform.position = new Vector3(104, 100, 0);
+                var brb = ball.AddComponent<Rigidbody2D>(); brb.gravityScale = 0f; ball.AddComponent<CircleCollider2D>().radius = 0.5f; var touched = ball.AddComponent<ContactBehaviour>();
+                for (int i = 0; i < 90; i++) { brb.velocity = new Vector2(8, 0); Frames(1); }
+                Check(ball.transform.position.x > 105f && ball.transform.position.x < 105.6f, "the outline holds a moving body in: x " + ball.transform.position.x);
+                Check(touched.Entered >= 1 && (touched.First.point - new Vector2(106, 100)).magnitude < 0.05f && touched.First.normal.x < -0.99f,
+                    "a collision tells where and which way: " + touched.First.point + " normal " + touched.First.normal);
+
+                var mpb = new MaterialPropertyBlock(); mpb.SetColor("_Color", new Color(1, 0, 0, 1)); mpb.SetFloat("_X", 2f);
+                var mr = ball.AddComponent<MeshRenderer>(); mr.SetPropertyBlock(mpb);
+                var back = new MaterialPropertyBlock(); mr.GetPropertyBlock(back);
+                Check(mr.HasPropertyBlock() && back.GetColor("_Color") == new Color(1, 0, 0, 1) && back.GetFloat("_X") == 2f, "a renderer keeps its property block");
+                UnityEngine.Object.Destroy(ball); UnityEngine.Object.Destroy(room);
+                Frames(1);
+            }
+            {
+                var bare = new GameObject("bare").AddComponent<MeshRenderer>();
+                Check(bare.sharedMaterial == null && bare.material != null && bare.sharedMaterials.Length == 1, "a renderer without materials gets the default one when a script asks for its material");
+                UnityEngine.Object.Destroy(bare.gameObject);
+                // particle modules set by script; Emit with the script's own values; the particles read and written back
+                var pg = new GameObject("particles"); var ps = pg.AddComponent<ParticleSystem>();
+                var main = ps.main; main.duration = 2f; main.startLifetime = new ParticleSystem.MinMaxCurve(1f, 3f); main.maxParticles = 50; main.loop = true;
+                main.simulationSpace = ParticleSystemSimulationSpace.World; main.startSpeed = 0f; main.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;   // no camera here
+                var em = ps.emission; em.enabled = false; em.rateOverTime = 40f;
+                Check(ps.main.duration == 2f && ps.main.loop && !ps.emission.enabled && ps.emission.rateOverTime.constant == 40f
+                    && ps.main.startLifetime.mode == ParticleSystemCurveMode.TwoConstants && ps.main.startLifetime.constantMin == 1f && ps.main.startLifetime.constantMax == 3f, "particle modules read back what a script set");
+                ps.Play(); Frames(30);
+                Check(ps.particleCount == 0, "emission off by script emits nothing: " + ps.particleCount);
+                em.enabled = true; Frames(30);
+                int emitted = ps.particleCount;
+                Check(emitted >= 18 && emitted <= 22, "emission on again emits at its rate: " + emitted);
+                em.enabled = false; ps.Clear();
+                var ep = new ParticleSystem.EmitParams { position = new Vector3(3f, 4f, 5f), velocity = new Vector3(6f, 0f, 0f), startLifetime = 9f, startColor = Color.red };
+                ps.Emit(ep, 3);
+                var got = new ParticleSystem.Particle[8]; int gn = ps.GetParticles(got);
+                Check(gn == 3 && got[0].position == new Vector3(3f, 4f, 5f) && got[2].velocity == new Vector3(6f, 0f, 0f) && Mathf.Abs(got[1].startLifetime - 9f) < 1e-4f && got[0].startColor.r == 255 && got[0].startColor.g == 0,
+                    "Emit takes the script's values: " + gn + " at " + got[0].position);
+                got[0].position = new Vector3(-1f, 0f, 0f); got[1].remainingLifetime = 0f; ps.SetParticles(got, 2);
+                Check(ps.particleCount == 2, "SetParticles sets the count: " + ps.particleCount);
+                Frames(1); gn = ps.GetParticles(got);
+                Check(gn == 1 && Mathf.Abs(got[0].position.x - (-1f + 6f * Dt)) < 1e-3f, "written particles move on, the spent one goes: " + gn + " x " + got[0].position.x);
+                var pcopy = UnityEngine.Object.Instantiate(pg).GetComponent<ParticleSystem>(); var cm = pcopy.main; cm.duration = 7f;
+                Check(pcopy.main.duration == 7f && ps.main.duration == 2f, "a copy's modules are its own");
+                var curve = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 5f)); var keys = curve.keys;
+                var vel = ps.velocityOverLifetime; vel.enabled = true; vel.x = new ParticleSystem.MinMaxCurve(2f, curve);
+                Check(keys != null && keys.Length == 2 && keys[1].value == 5f && ps.velocityOverLifetime.x.curve.keys.Length == 2 && ps.velocityOverLifetime.x.curveMultiplier == 2f, "curves give their keys, a module keeps a curve");
+                UnityEngine.Object.Destroy(pg); UnityEngine.Object.Destroy(pcopy.gameObject); Frames(1);
+            }
 
             Console.WriteLine($"SELFTEST {(fails == 0 ? "PASS" : "FAIL")}: {passes} passed, {fails} failed; missing engine methods reached: {Icall.MissingCount}");
             foreach (var kv in Icall.Report()) Console.WriteLine("  missing " + kv.Key + " x" + kv.Value);

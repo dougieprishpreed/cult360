@@ -351,8 +351,9 @@ namespace Unity360.Engine
                         var ct = new ushort[8]; var at = new ushort[8];
                         for (int i = 0; i < 8; i++) ct[i] = (ushort)b.I16();
                         for (int i = 0; i < 8; i++) at[i] = (ushort)b.I16();
-                        int mode = b.I32();
-                        b.I32();   // m_ColorSpace (Unity 2022.2+)
+                        // 2022.3: m_Mode, m_ColorSpace, m_NumColorKeys and m_NumAlphaKeys, a byte each (its type tree)
+                        int mode = b.U8();
+                        b.U8();
                         int nc = b.U8(), na = b.U8(); b.Align();
                         var g = new Gradient();
                         var ck = new GradientColorKey[nc];

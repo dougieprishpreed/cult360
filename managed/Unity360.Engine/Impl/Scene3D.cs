@@ -308,6 +308,8 @@ namespace Unity360.Engine
             public MaterialState Mat;
             public Texture Texture;
             public Color Color = Color.white;
+            /// <summary>The shader's _FillColor times _FillAlpha, and _FillAlpha: the surface becomes texel x (1 - a) + rgb (hit flashes, flames).</summary>
+            public Color Fill;
             public int Queue;
             public float Distance;
             /// <summary>0 mesh, 1 sprite, 2 canvas mesh (world space UI), 3 skinned (posed), 4 outline hull (world-space vertices, front faces culled),
@@ -331,7 +333,7 @@ namespace Unity360.Engine
 
             internal void Reset()
             {
-                Centered = false; Pass = 0; HasMvp = false;
+                Centered = false; Pass = 0; HasMvp = false; Fill = default;
                 Mesh = null; SubMesh = 0; World = default; Material = null; Mat = null; Texture = null; Color = Color.white;
                 Queue = 0; Distance = 0f; Kind = 0; Vertices = null; Uv = null; Colors = null; Triangles = null; Renderer = null;
                 Skin = null; Name = null; Sequence = 0; SortLayer = SortOrder = 0;
@@ -482,6 +484,7 @@ namespace Unity360.Engine
         }
         static readonly ActiveList<NSkinnedMeshRenderer> activeSkinned = new ActiveList<NSkinnedMeshRenderer>();
         static readonly ActiveList<NLineRenderer> activeLines = new ActiveList<NLineRenderer>();
+        static readonly ActiveList<NSpriteShapeRenderer> activeShapes = new ActiveList<NSpriteShapeRenderer>();
         static readonly ActiveList<NSpriteRenderer> activeSprites = new ActiveList<NSpriteRenderer>();
         static Matrix4x4 mvpNow;
         static bool hasMvpNow;
@@ -641,6 +644,8 @@ namespace Unity360.Engine
             for (int i = 0; i < sk.Count; i++) { var r = sk[i]; if (!r.Destroyed && r.Enabled) liveMeshes.Add(r); }
             var ln = activeLines.Of(lines);
             for (int i = 0; i < ln.Count; i++) { var r = ln[i]; if (!r.Destroyed && r.Enabled && r.Positions.Length >= 2) liveMeshes.Add(r); }
+            var sh = activeShapes.Of(shapes);
+            for (int i = 0; i < sh.Count; i++) { var r = sh[i]; if (!r.Destroyed && r.Enabled && r.Data != null) liveMeshes.Add(r); }
             // the playing particle systems' renderers (Particles.Live: few, not the room's every system)
             var pl = Particles.Live;
             for (int i = 0; i < pl.Count; i++)
@@ -836,6 +841,7 @@ namespace Unity360.Engine
 
         public static readonly List<NSkinnedMeshRenderer> skinned = new List<NSkinnedMeshRenderer>();
         public static readonly List<NLineRenderer> lines = new List<NLineRenderer>();
+        public static readonly List<NSpriteShapeRenderer> shapes = new List<NSpriteShapeRenderer>();
 
         /// <summary>U360_DEBUG_HIDE=name[,name]: renderers of those GameObject names are left out (a PC check of what darkens what).</summary>
         static readonly string[] debugHide = Environment.GetEnvironmentVariable("U360_DEBUG_HIDE")?.Split(',');
@@ -881,6 +887,7 @@ namespace Unity360.Engine
                 if (SkinOnHost && sk.Skinned(md = MeshData.Of(sk.Mesh))) skin = sk;
                 else md = sk.Posed();
             }
+            else if (r is NSpriteShapeRenderer shape) md = shape.Data;
             else
             {
                 var go = r.GameObject;
@@ -967,6 +974,7 @@ namespace Unity360.Engine
             // materials so, after a submesh of every triangle), and no submesh beyond its materials (charms carry spare
             // submeshes: Grandma's Purse's third, a coin-textured shell, drawn with its last material fought the purse for
             // depth and turned it yellow as the camera moved, rp09).
+            if (r is NSpriteShapeRenderer ssr) { GatherShape(v, ssr, md, in world, centered, center); return; }
             int subs = md.SubMeshes.Count, draws = r.Materials.Length;
             for (int s = 0; s < draws; s++)
             {
@@ -976,6 +984,7 @@ namespace Unity360.Engine
                 if (mat == null) continue;
                 var ms = r.StateOf(s, mat);
                 int special = Special(ms);
+                if (special == SpecialNotDrawn) continue;
                 if (special == SpecialStencilOnly)
                 {
                     // Quick Outline's mask: the object's own triangles marking the stencil the fill keeps off
@@ -998,15 +1007,62 @@ namespace Unity360.Engine
                 if (hasMvpNow) { d.Mvp = mvpNow; d.HasMvp = true; }
                 d.Texture = ms != null && ms.Textures.TryGetValue(mainTexId, out var tx) ? tx : null;
                 d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? (Color)col : Color.white;
+                if (r.Block != null) ApplyBlock(r.Block, d);
+                d.Fill = FillOf(ms, r.Block);
                 d.Queue = QueueOf(ms, mat); d.Name = r.Name;
                 d.Centered = centered; d.Center = center;
                 Add(v, d);
             }
         }
 
+        static readonly int fillAlphaId = ShaderProps.Id("_FillAlpha"), fillColorId = ShaderProps.Id("_FillColor");
+        /// <summary>UberShader's and the Spine characters' fill (lerp(texel x tint, alpha x _FillColor, _FillAlpha)): the block's values over the material's.</summary>
+        static Color FillOf(MaterialState ms, MaterialState block)
+        {
+            float a = 0f;
+            if ((block == null || !block.Floats.TryGetValue(fillAlphaId, out a)) && (ms == null || !ms.Floats.TryGetValue(fillAlphaId, out a))) return default;
+            a = Mathf.Clamp01(a);
+            if (a <= 0f) return default;
+            Vector4 c = default;
+            if (block == null || !block.Vectors.TryGetValue(fillColorId, out c)) ms?.Vectors.TryGetValue(fillColorId, out c);
+            return new Color(Mathf.Clamp01(c.x) * a, Mathf.Clamp01(c.y) * a, Mathf.Clamp01(c.z) * a, a);
+        }
+
+        /// <summary>A renderer's MaterialPropertyBlock over its material: the texture and colour the draw carries.</summary>
+        static void ApplyBlock(MaterialState block, Draw d)
+        {
+            if (block.Textures.TryGetValue(mainTexId, out var tx) && tx != null) d.Texture = tx;
+            if (block.Vectors.TryGetValue(colorId, out var c)) d.Color = (Color)c;
+        }
+
+        /// <summary>A sprite shape's segments: the fill and its edges, each with its own texture and its slot's material.</summary>
+        static void GatherShape(View v, NSpriteShapeRenderer r, MeshData md, in Matrix4x4 world, bool centered, Vector3 center)
+        {
+            for (int s = 0; s < md.SubMeshes.Count && s < r.Textures.Length; s++)
+            {
+                if (md.SubMeshes[s].Length == 0 || r.Materials.Length == 0) continue;
+                int slot = Math.Min(r.Slots[s], r.Materials.Length - 1);
+                var mat = r.Materials[slot];
+                if (mat == null) continue;
+                var ms = r.StateOf(slot, mat);
+                var d = NewDraw();
+                d.Mesh = md; d.SubMesh = s; d.World = world; d.Material = mat; d.Mat = ms; d.Kind = 0; d.Renderer = (Renderer)r.Managed;
+                if (hasMvpNow) { d.Mvp = mvpNow; d.HasMvp = true; }
+                d.Texture = r.Textures[s];
+                d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? r.Color * (Color)col : r.Color;
+                if (LookOf(ms?.Shader) == SpriteLook.Woods) { d.Color = WoodsColor(); d.Texture = null; }
+                d.Queue = QueueOf(ms, mat); d.Name = r.Name;
+                d.Centered = centered; d.Center = center; d.Sequence = s;
+                Add(v, d);
+            }
+        }
+
         // Shaders drawn otherwise than as a textured, lit surface: Quick Outline's (the asset CloverPit's hover outline uses).
-        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2;
+        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2, SpecialNotDrawn = 3;
         static readonly Dictionary<Shader, int> specialShaders = new Dictionary<Shader, int>();
+        /// <summary>Shaders (by the start of their names) whose surfaces this port doesn't draw: ones the game renders only into
+        /// a buffer for an effect that isn't run here. Set before the first scene.</summary>
+        public static readonly List<string> NotDrawn = new List<string>();
         static int Special(MaterialState ms)
         {
             var sh = ms?.Shader;
@@ -1016,6 +1072,7 @@ namespace Unity360.Engine
             // "Custom/Outline Mask" only marks the stencil (ColorMask 0): drawn as a surface it whitened the hovered object
             // (rp06's computer). "Custom/Outline Fill" draws the outline.
             k = n == "Custom/Outline Mask" ? SpecialStencilOnly : n == "Custom/Outline Fill" ? SpecialOutlineFill : SpecialNone;
+            foreach (var start in NotDrawn) if (n.StartsWith(start, StringComparison.Ordinal)) k = SpecialNotDrawn;
             specialShaders[sh] = k;
             return k;
         }
@@ -1603,7 +1660,17 @@ namespace Unity360.Engine
             var info = Sprites.Of(r.Sprite);
             if (info == null || info.Vertices.Length == 0) return;
             Vector3 spriteCenter;
+            var mat0 = r.Materials.Length > 0 ? r.Materials[0] : null;
+            var ms0 = MaterialState.Of(mat0);
+            var look = LookOf(ms0?.Shader);
+            float reveal = 1f;
+            if (look == SpriteLook.Ice && ((r.Block != null && r.Block.Floats.TryGetValue(iceRevealId, out reveal)) || ms0.Floats.TryGetValue(iceRevealId, out reveal)) && reveal <= 0f)
+                return;   // its reveal mask lets no texel through (the player's ice coat without its relic)
             var world = tr.LocalToWorld;
+            // a room without generated pieces leaves its back sprite 2^33 units wide (GenerateRoom.LimitEast - LimitWest as they
+            // start): its plane is lost to rounding on any GPU, so the game shows none (it would hide the intro's stairs, a
+            // hundredth of a unit under it)
+            if (look == SpriteLook.Woods && Math.Abs(world.m00) + Math.Abs(world.m01) > 1e7f) return;
             {
                 // outside the view: not drawn (the slot's reel symbols' shadow sprites, 150 a camera)
                 var box = info.LocalBounds;   // x0, y0, x1, y1
@@ -1623,11 +1690,11 @@ namespace Unity360.Engine
             if (SpritesAsMeshes)
             {
                 var sm = MeshOf(info, r.FlipX, r.FlipY, uv);
-                var mat1 = r.Materials.Length > 0 ? r.Materials[0] : null;
                 var d1 = NewDraw();
-                d1.Kind = 1; d1.Mesh = sm.Mesh; d1.SubMesh = 0; d1.World = world; d1.Material = mat1; d1.Mat = MaterialState.Of(mat1);
+                d1.Kind = 1; d1.Mesh = sm.Mesh; d1.SubMesh = 0; d1.World = world; d1.Material = mat0; d1.Mat = ms0;
                 d1.Texture = Sprites.BoundTexture(r.Sprite); d1.Color = r.Color; d1.Queue = 3000; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
                 d1.Renderer = (Renderer)r.Managed; d1.Name = r.Name; d1.Centered = true; d1.Center = spriteCenter;
+                Look(d1, look, reveal, ms0, mat0, r.Block);
                 Add(v, d1);
                 return;
             }
@@ -1642,14 +1709,42 @@ namespace Unity360.Engine
                 }
                 sv.Info = info; sv.FlipX = r.FlipX; sv.FlipY = r.FlipY; sv.Verts = verts;
             }
-            var mat = r.Materials.Length > 0 ? r.Materials[0] : null;
-            var ms = MaterialState.Of(mat);
             var d = NewDraw();
-            d.Kind = 1; d.World = world; d.Material = mat; d.Mat = ms; d.Texture = Sprites.BoundTexture(r.Sprite);
+            d.Kind = 1; d.World = world; d.Material = mat0; d.Mat = ms0; d.Texture = Sprites.BoundTexture(r.Sprite);
             d.Color = r.Color; d.Queue = 3000; d.Vertices = sv.Verts; d.Uv = uv; d.Triangles = info.Triangles32; d.Renderer = (Renderer)r.Managed; d.Name = r.Name;
             d.Centered = true; d.Center = spriteCenter;
+            Look(d, look, reveal, ms0, mat0, r.Block);
             Add(v, d);
         }
+
+        // Sprite shaders that do more than texel x tint.
+        enum SpriteLook { Plain, Woods, Ice }
+        static readonly Dictionary<Shader, SpriteLook> looks = new Dictionary<Shader, SpriteLook>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+        static readonly int iceRevealId = ShaderProps.Id("_IceyCoat_Reveal"), woodsColorId = ShaderProps.Id("_ItemInWoodsColor");
+        static SpriteLook LookOf(Shader sh)
+        {
+            if (sh == null) return SpriteLook.Plain;
+            if (looks.TryGetValue(sh, out var k)) return k;
+            string n = Objects.Of(sh)?.Name ?? "";
+            looks[sh] = k = n == "Spriteshape_Unlit" ? SpriteLook.Woods : n == "IceyCoat_VFX_Shader" ? SpriteLook.Ice : SpriteLook.Plain;
+            return k;
+        }
+
+        /// <summary>
+        /// Spriteshape_Unlit fills with the global _ItemInWoodsColor, opaque, whatever its sprite. IceyCoat_VFX_Shader's
+        /// texels come through its mask as _IceyCoat_Reveal goes to 1 (all of them faded in together here). Others: the fill.
+        /// </summary>
+        static void Look(Draw d, SpriteLook look, float reveal, MaterialState ms, Material mat, MaterialState block)
+        {
+            if (look == SpriteLook.Woods)
+            {
+                d.Color = WoodsColor(); d.Queue = QueueOf(ms, mat);
+            }
+            else if (look == SpriteLook.Ice) d.Color *= reveal;
+            else d.Fill = FillOf(ms, block);
+        }
+
+        static Color WoodsColor() => ShaderProps.Globals.Vectors.TryGetValue(woodsColorId, out var c) ? new Color(c.x, c.y, c.z, 1f) : new Color(0f, 0f, 0f, 1f);
     }
 
     public static unsafe partial class Icalls

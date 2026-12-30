@@ -228,7 +228,17 @@ namespace Unity360.Engine
         public static Material L_UnityEngine_Renderer__GetMaterial(Renderer self)
         {
             var r = Rend(self);
-            if (r == null || r.Materials.Length == 0 || r.Materials[0] == null) return null;
+            if (r == null) return null;
+            if (r.Materials.Length == 0 || r.Materials[0] == null)
+            {
+                // never null in Unity: an instance of the default material goes into the slot (a Spine skeleton showing
+                // nothing has no materials; the dodge prompt threw on the null with the game's time stopped)
+                var def = BuiltinResources.Find(typeof(Material), "Default-Material") as Material;
+                if (r.Materials.Length == 0) { r.Materials = new Material[1]; r.Instanced = new bool[1]; }
+                if (def != null) r.Materials[0] = InstanceMaterial(def);
+                else { var m = Lifecycle.NewManaged<Material>(); Objects.Register(m, new NObject(), "Default-Material (Instance)"); MaterialState.Set(m, new MaterialState()); r.Materials[0] = m; }
+                r.Instanced[0] = true;
+            }
             if (!r.Instanced[0]) { r.Materials[0] = InstanceMaterial(r.Materials[0]); r.Instanced[0] = true; }
             return r.Materials[0];
         }

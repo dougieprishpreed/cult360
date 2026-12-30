@@ -11,7 +11,7 @@ namespace Unity360.Engine
     // velocity; there is no collision response (Cuphead moves its actors with
     // its own motors and queries).
 
-    public enum ColliderKind { Box, Circle, Polygon, Edge, Capsule }
+    public enum ColliderKind { Box, Circle, Polygon, Edge, Capsule, Composite }
 
     /// <summary>
     /// The physics queries' index: colliders by the left edge of their world box, so a cast or overlap
@@ -166,6 +166,12 @@ namespace Unity360.Engine
         public Vector2 Offset, Size = Vector2.one;
         public float Radius = 0.5f, EdgeRadius, Density = 1f;
         public bool IsTrigger, UsedByEffector;
+        /// <summary>Its shape goes into its body's CompositeCollider2D; it has none of its own while there is one.</summary>
+        public bool UsedByComposite;
+        /// <summary>Composite: solid polygons (GeometryType.Polygons) or edges only (Outlines); made again only by GenerateGeometry (GenerationType.Manual).</summary>
+        public bool SolidPaths, Manual;
+        /// <summary>Composite, GenerationType.Synchronous: a collider of it changed since its paths were made.</summary>
+        internal bool PathsStale;
         public CapsuleDirection2D Direction;
         public List<Vector2[]> Paths = new List<Vector2[]>();
         public Vector2[] Points = new Vector2[0];
@@ -186,6 +192,7 @@ namespace Unity360.Engine
         public Rect AABB;
 
         public static ColliderKind KindOf(Type t) =>
+            typeof(CompositeCollider2D).IsAssignableFrom(t) ? ColliderKind.Composite :
             typeof(CircleCollider2D).IsAssignableFrom(t) ? ColliderKind.Circle : typeof(PolygonCollider2D).IsAssignableFrom(t) ? ColliderKind.Polygon :
             typeof(EdgeCollider2D).IsAssignableFrom(t) ? ColliderKind.Edge : typeof(CapsuleCollider2D).IsAssignableFrom(t) ? ColliderKind.Capsule : ColliderKind.Box;
 
@@ -195,6 +202,7 @@ namespace Unity360.Engine
             Offset = Tree.Vec2(t, "m_Offset");
             IsTrigger = Tree.Bool(t, "m_IsTrigger");
             UsedByEffector = Tree.Bool(t, "m_UsedByEffector");
+            UsedByComposite = Tree.Bool(t, "m_UsedByComposite");
             Density = Tree.Float(t, "m_Density", 1f);
             Material = b.Resolve(Tree.Ptr(t, "m_Material")) as PhysicsMaterial2D;
             switch (Kind)
@@ -207,6 +215,17 @@ namespace Unity360.Engine
                         EdgeRadius = Tree.Float(t, "m_EdgeRadius");
                         var l = Tree.List(t, "m_Points");
                         Points = l.ConvertAll(p => new Vector2(Tree.Float(p, "x"), Tree.Float(p, "y"))).ToArray();
+                        break;
+                    }
+                case ColliderKind.Composite:
+                    {
+                        EdgeRadius = Tree.Float(t, "m_EdgeRadius");
+                        SolidPaths = Tree.Int(t, "m_GeometryType") == 1;
+                        Manual = Tree.Int(t, "m_GenerationType") == 1;
+                        PathsStale = !Manual;
+                        Paths.Clear();
+                        foreach (var path in Tree.List(Tree.Get(t, "m_CompositePaths"), "m_Paths"))
+                            if (path is List<object> pl) Paths.Add(pl.ConvertAll(p => new Vector2(Tree.Float(p, "x"), Tree.Float(p, "y"))).ToArray());
                         break;
                     }
                 case ColliderKind.Polygon:
@@ -224,15 +243,17 @@ namespace Unity360.Engine
         {
             var s = (NCollider2D)src;
             Kind = s.Kind; Offset = s.Offset; Size = s.Size; Radius = s.Radius; EdgeRadius = s.EdgeRadius; Density = s.Density;
+            UsedByComposite = s.UsedByComposite; SolidPaths = s.SolidPaths; Manual = s.Manual; PathsStale = s.PathsStale;
             IsTrigger = s.IsTrigger; UsedByEffector = s.UsedByEffector; Direction = s.Direction; Material = s.Material;
             Paths = s.Paths.ConvertAll(p => (Vector2[])p.Clone()); Points = (Vector2[])s.Points.Clone();
             Version++;
         }
 
-        public override void Activated(bool on) { if (!on) Physics.ColliderGone(this); }
-        public override void Removed() => Physics.ColliderGone(this);
+        public override void Activated(bool on) { if (!on) Physics.ColliderGone(this); if (UsedByComposite) Composites.Changed(this); }
+        public override void Removed() { Physics.ColliderGone(this); if (UsedByComposite) Composites.Changed(this); }
 
-        public bool Live => !Destroyed && Enabled && GameObject != null && GameObject.ActiveInHierarchy && (Rigidbody == null || Rigidbody.Simulated);
+        public bool Live => !Destroyed && Enabled && GameObject != null && GameObject.ActiveInHierarchy && (Rigidbody == null || Rigidbody.Simulated)
+            && (!UsedByComposite || Composites.Of(this) == null);
 
         // The body found last, kept while no parent changed and no rigidbody came or went (casts and
         // Live asked for it per collider per cast: a walk up the hierarchy through every component).
@@ -260,6 +281,7 @@ namespace Unity360.Engine
             // The transform not invalidated since: no matrix to fetch and compare (each cast asked
             // every collider: 4% of the first run-and-gun level's PC samples).
             var t = GameObject.Transform;
+            if (PathsStale) { PathsStale = false; Composites.Generate(this); }
             if (cached && cachedVersion == Version && cachedT == t && cachedTV == t.WorldVersion) return World;
             var m = t.LocalToWorld;
             cachedT = t; cachedTV = t.WorldVersion;
@@ -333,6 +355,18 @@ namespace Unity360.Engine
                         for (int i = 0; i < segs; i++) { var sh = World[i]; sh.Pts[0] = P(Points[i]); sh.Pts[1] = P(Points[i + 1]); sh.R = EdgeRadius * rs; }
                         break;
                     }
+                case ColliderKind.Composite when !SolidPaths:
+                    {
+                        int segs = 0;
+                        foreach (var p in Paths) segs += p.Length;
+                        if (World.Count != segs) { World.Clear(); for (int i = 0; i < segs; i++) World.Add(new Shape { Pts = new Vector2[2] }); }
+                        localPiecesVersion = -1;
+                        int at = 0;
+                        foreach (var p in Paths)
+                            for (int i = 0; i < p.Length; i++) { var sh = World[at++]; sh.Pts[0] = P(p[i]); sh.Pts[1] = P(p[(i + 1) % p.Length]); sh.R = EdgeRadius * rs; }
+                        break;
+                    }
+                case ColliderKind.Composite:
                 case ColliderKind.Polygon:
                     {
                         if (localPiecesVersion != Version || localPieces == null)
@@ -519,7 +553,7 @@ namespace Unity360.Engine
 
         static float MaxX(Vector2[] p) { float m = float.MinValue; foreach (var v in p) m = Math.Max(m, v.x); return m; }
 
-        static bool Contains(Vector2[] poly, Vector2 p)
+        internal static bool Contains(Vector2[] poly, Vector2 p)
         {
             bool c = false;
             for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
@@ -819,7 +853,8 @@ namespace Unity360.Engine
         static float[] sweepMin = new float[0];
         static readonly List<long> sweepPairs = new List<long>();
         public static bool QueriesHitTriggers = true, QueriesStartInColliders = true, AutoSimulation = true, CallbacksOnDisable = true, AutoSyncTransforms = true, ChangeStopsCallbacks;
-        public static uint[] LayerMatrix = new uint[32];
+        public static uint[] LayerMatrix = AllLayers();
+        static uint[] AllLayers() { var m = new uint[32]; Array.Fill(m, 0xFFFFFFFFu); return m; }   // Unity's default, until the game's settings load
         static readonly HashSet<(NCollider2D, NCollider2D)> ignored = new HashSet<(NCollider2D, NCollider2D)>();
         static readonly List<NRigidbody2D> bodies = new List<NRigidbody2D>();
         static readonly HashSet<NRigidbody2D> bodySet = new HashSet<NRigidbody2D>();
@@ -870,7 +905,7 @@ namespace Unity360.Engine
 
         // ---------------------------------------------------------------- filters
 
-        static bool Accepts(NCollider2D c, ContactFilter2D f)
+        internal static bool Accepts(NCollider2D c, ContactFilter2D f)
         {
             // The managed query wrappers set useTriggers from Physics2D.queriesHitTriggers.
             if (c.IsTrigger && !f.useTriggers) return false;
@@ -1407,6 +1442,19 @@ namespace Unity360.Engine
                 col.m_Rigidbody = orb?.InstanceId ?? 0; col.m_OtherRigidbody = srb?.InstanceId ?? 0;
                 col.m_RelativeVelocity = (orb?.Velocity ?? Vector2.zero) - (srb?.Velocity ?? Vector2.zero);
                 col.m_Enabled = 1;
+                // one contact: the other's point nearest this collider, its normal toward this one (each nesting level's
+                // own array, as Unity reuses its own)
+                int depth = deliverDepth;
+                var pts = depth < contactSets.Length ? contactSets[depth] ??= new ContactPoint2D[1] : new ContactPoint2D[1];
+                Vector2 mid = self.AABB.center, at = Composites.Closest(other, mid), n = mid - at;
+                if (n.sqrMagnitude < 1e-12f) n = mid - (Vector2)other.AABB.center;
+                pts[0] = new ContactPoint2D
+                {
+                    m_Point = at, m_Normal = n.normalized, m_RelativeVelocity = col.m_RelativeVelocity, m_Collider = col.m_Collider,
+                    m_OtherCollider = col.m_OtherCollider, m_Rigidbody = col.m_Rigidbody, m_OtherRigidbody = col.m_OtherRigidbody, m_Enabled = 1,
+                };
+                if (phase != 2) { col.m_ReusedContacts = pts; col.m_ContactCount = 1; }
+                else col.m_ReusedContacts = noContacts;   // apart by now
                 arg = col;
             }
             var first = self.GameObject;
@@ -1420,6 +1468,8 @@ namespace Unity360.Engine
         // components, and the exit callbacks of the colliders it destroys deliver in turn): a list and
         // an array per delivery were the largest allocation site of the run-and-gun levels.
         static NComponent[][] deliverSnaps = new NComponent[8][];
+        static readonly ContactPoint2D[][] contactSets = new ContactPoint2D[8][];
+        static readonly ContactPoint2D[] noContacts = new ContactPoint2D[0];
         static int deliverDepth;
 
         static void DeliverTo(NGameObject go, bool trigger, int phase, object arg)

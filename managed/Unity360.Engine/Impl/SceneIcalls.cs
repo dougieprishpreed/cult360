@@ -415,7 +415,9 @@ namespace Unity360.Engine
         {
             if (CollectEveryBytes <= 0) return;
             if (!always && GC.GetTotalMemory(false) < collectAt) return;
-            if (AssetUnload.LightHeap()) return;   // a menu's load: nothing worth the pause
+            if (AssetUnload.LightHeap()) return;   // a menu's load, or plenty free: nothing worth the pause
+            // the unload pass of this activation just collected everything (its collections compact too)
+            if (always && AssetUnload.LastFrame == Clock.FrameCount) { collectAt = GC.GetTotalMemory(false) + CollectEveryBytes; return; }
             GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
             collectAt = GC.GetTotalMemory(false) + CollectEveryBytes;
         }

@@ -24,6 +24,8 @@ namespace Unity360.Engine
         static readonly bool off = Environment.GetEnvironmentVariable("U360_NO_UNLOAD") == "1";
         public static int Released, Passes;
         static int lastFrame = -100000;
+        /// <summary>The frame of the last pass.</summary>
+        public static int LastFrame => lastFrame;
         static bool passedThisLoad;
 
         /// <summary>
@@ -61,8 +63,22 @@ namespace Unity360.Engine
         {
             if (LightHeapBytes <= 0 || HeapAfterPass == 0) return false;
             long h = GC.GetTotalMemory(false);
-            return h < LightHeapBytes && h - HeapAfterPass < (16L << 20);
+            return (h < LightHeapBytes && h - HeapAfterPass < (16L << 20)) || Roomy(h);
         }
+
+        /// <summary>
+        /// The console has U360_ROOMY_MB (120; 0: never) free and the heap grew less than 40 MB since the last pass or
+        /// forced collection: nothing is worth stopping for. Paging the code left 170-230 MB free up to Game Biome
+        /// Intro, and each scene on the way (the loader's empty ones too) still stopped 3 to 6 s for 3 or 4 full
+        /// collections that let go 1 to 345 of 42,000 assets (run 15). Game Biome Intro's own load falls under the
+        /// limit, and its pass lets go what the scenes before it left.
+        /// </summary>
+        public static readonly int RoomyMB = int.TryParse(Environment.GetEnvironmentVariable("U360_ROOMY_MB"), out var rm) ? rm : 120;
+        public static bool Roomy(long heap) =>
+            RoomyMB > 0 && HeapAfterPass != 0 && ChobFile.FreeMemoryMB != null && heap - HeapAfterPass < (40L << 20) && ChobFile.FreeMemoryMB() >= RoomyMB;
+
+        /// <summary>A round that let go fewer than this leaves too little behind it for another full collection (1.2-1.7 s on the console).</summary>
+        const int RoundWorth = 500;
 
         /// <summary>
         /// A scene coming from the loader's black just activated, the screen still black: a full, compacting
@@ -220,7 +236,7 @@ namespace Unity360.Engine
                 released += now;
                 // the records it released leave every list (the registries, the colliders' query index) before the next
                 if (now > 0) { Typed.CleanAll(); Physics.ForgetScene(); Physics3D.ForgetScene(); }
-                if (now == 0) break;
+                if (now < RoundWorth) break;
             }
             if (traceUnload != null) TraceKept(cands, alive);
             int files = AssetDb.RestoreFiles(weakFiles);   // first: nothing may load a file while the table is empty

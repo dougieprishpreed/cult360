@@ -431,6 +431,8 @@ namespace Cult360.Player
             f[34] = d.Color.r; f[35] = d.Color.g; f[36] = d.Color.b; f[37] = d.Color.a;
             f[38] = (d.Kind == 0 || d.Kind == 3 || d.Kind == 4) && PsxSnapped(ms) ? SnapCells(ms) : 0f;
             f[43] = (d.Kind == 0 || d.Kind == 3) && d.Pass == 0 ? PolyOffset(ms) : 0f;
+            if ((flags & 32) == 0) { f[40] = d.Fill.r; f[41] = d.Fill.g; f[42] = d.Fill.b; }   // the fill (cut out draws, meshcut.frag); SDF text's own fields below
+            f[44] = (flags & 32) == 0 ? d.Fill.a : 0f;
             a[39] = d.Kind == 4 && d.Pass == 0 ? 2 : 0;   // cull: the old hull's front faces
             // a PS1Shader material culling faces (keyword BFC, Cull [_Cul]: Unity's 1 front, 2 back): the alarm siren's dome
             // hid its light behind its own back faces (rp07)
