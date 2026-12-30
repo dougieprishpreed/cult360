@@ -68,13 +68,20 @@ Set these environment variables for a run:
   they yield, and what they wait for every 30 frames.
 - `U360_TRACE_ACT=1`: what each instantiation allocates during a scene's activation (slow).
 
+Work kept from one frame to the next has checks that do it again and compare (PC only, each logs a running count):
+
+- `U360_KEPT_CHECK=1`: each sprite's kept draw (`KEPT ... wrong`).
+- `U360_HOST_CHECK=1`: what the console's player kept for each draw (`HOST DRAW ... wrong`).
+- `U360_PHYS_CHECK=1`: the collision tests skipped for bodies at rest.
+- `U360_GATHER_FAST=0` turns the sprites' keeping off, to compare times.
+
 ## The console build
 
 ```
 python tools\convert_textures.py --game "game\Cult of the Lamb" --out work\GameData --bundles
 python tools\convert_console.py --data work\GameData --workers 4
 python tools\convert_audio.py --game "game\Cult of the Lamb" --out work\GameData --bundles
-python tools\build_managed.py --stage wasm,c --all-cold
+python tools\build_managed.py --stage wasm,c
 python tools\build_console.py --stage native --jobs 3
 python tools\stage_console.py --to work\stage_pc --no-xex
 python tools\build_console.py --stage xsdk --jobs 4
@@ -91,7 +98,9 @@ python tools\stage_console.py --to E:\Apps\cult360
   pack.
 - `build_managed.py --stage wasm,c` compiles the game and the engine ahead of time to WebAssembly (about 145 MB, 18
   minutes) and translates it to C (`work\managed\c`, about 760 MB in 400 files, and `PLAYER.DAT`, the module's data).
-  `--all-cold` builds every function for size until a sampled list of the hot ones exists.
+  The functions that `work\managed\hot_functions.txt` marks hot compile for speed (`-O2`), the rest for size. To make the
+  list again: sample `host_native_map.exe` over a few routes with `tools/sample_native.py --raw --save-stacks`, then
+  `tools/hot_functions.py` on the stacks. Without a list, pass `--all-cold` (everything for size).
   The C stage also pages code out (`tools/paging.py`): the functions that never ran in a coverage run, listed in
   `work\managed\ran_functions.txt`, move to `work\managed\c\paged` in groups the console loads when first called. The
   XEX keeps about 23 MB of code instead of about 150 MB. Without the list, or with `--no-paged`, every function stays in
@@ -102,7 +111,8 @@ python tools\stage_console.py --to E:\Apps\cult360
   `MSYS_NO_PATHCONV=1 work/console/native/host_native.exe --root work/stage_pc --frames 3000 -- run --console 1 --data /GameData --save /save`
   should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
 - `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
-  `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB). With paged code it also
+  `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB). The build runs in a memory
+  limit of 12 GB, since other projects share the distro (`--no-cap` for one without systemd). With paged code it also
   writes `CODE.PAK` (`console/xsdk/page_pack.py`), the groups ready to load.
 - `stage_console.py` puts `default.xex`, `GameData` (objects, the texture pack `CTEX0.PAK`, the audio pack, videos,
   the Addressables catalog, `PLAYER.DAT`, `CODE.PAK`, the FMOD banks' programs) and the licences in one folder: about
