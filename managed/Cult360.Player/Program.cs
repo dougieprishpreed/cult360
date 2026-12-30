@@ -327,7 +327,7 @@ namespace Cult360.Player
                 if (tmpWatch != null && PlayerLoop.AnimationStep == null) PlayerLoop.AnimationStep = () => TmpWatch("after Update");
                 PlayerLoop.Frame(f >= stepFrom ? step : 1f / 60f);
                 // U360_TRACE_BUILD=1 (PC): the 3D views built every frame as the console host does, for Scene3D's BUILD3D lines
-                if (traceBuild) { Scene3D.EveryFrame = true; RenderList.Build(); Scene3D.Build(); int stale = Scene3D.StaleWorlds(); if (stale > 0) Console.WriteLine($"STALE frame {f}: {stale} mesh draws"); }
+                if (traceBuild) { Scene3D.EveryFrame = true; if (Scene3D.CheckKept) Scene3D.SpritesAsMeshes = true; RenderList.Build(); Scene3D.Build(); int stale = Scene3D.StaleWorlds(); if (stale > 0) Console.WriteLine($"STALE frame {f}: {stale} mesh draws"); }
                 if (tmpWatch != null) TmpWatch("after frame");
                 if (f == censusAt) { if (Environment.GetEnvironmentVariable("U360_CENSUS_PATH") is string cp) HeapCensus.Paths(cp); HeapCensus.Run(f); Console.WriteLine($"LAZY prefabs {AssetDb.ShellsMade}, built when looked at {AssetDb.ShellsBuilt}, copies from their data {AssetDb.ShellCopies}; indexes on the drive {ChobFile.LazyFiles} files ({ChobFile.LazyRecords} records), {ChobFile.LazyRecordReads} records read"); }
                 if (Preview3D.Frames.Contains(f)) { Preview3D.Dir ??= System.IO.Path.GetFullPath("work/preview3d"); Preview3D.Write(f); }

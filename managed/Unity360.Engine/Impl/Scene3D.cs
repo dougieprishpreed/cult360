@@ -372,16 +372,21 @@ namespace Unity360.Engine
             /// <summary>The world centre of its bounds when known: transparent draws sort by it, as Unity's do (not by the pivot).</summary>
             public bool Centered;
             public Vector3 Center;
+            /// <summary>A sprite's draw kept from frame to frame (KeptSprite): bumped whenever it was made again, 0 for a pooled
+            /// draw. The host keeps what it worked out for a stamp (Host, HostStamp).</summary>
+            public int Stamp, HostStamp, HostMeshVersion;
+            public int[] Host;
             /// <summary>Quick Outline's passes: 0 a plain draw; 1 its mask (the stencil marked over the object, nothing drawn,
             /// depth ignored); 2 its fill (drawn on top where the mask is not, depth ignored, both faces).</summary>
             public int Pass;
 
+            internal Draw Copy() => (Draw)MemberwiseClone();
             internal void Reset()
             {
                 Centered = false; Pass = 0; HasMvp = false; Fill = default;
                 Mesh = null; SubMesh = 0; World = default; Material = null; Mat = null; Texture = null; Color = Color.white;
                 Queue = 0; Distance = 0f; Kind = 0; Vertices = null; Uv = null; Colors = null; Triangles = null; Renderer = null;
-                Skin = null; Name = null; Sequence = 0; SortLayer = SortOrder = 0;
+                Skin = null; Name = null; Sequence = 0; SortLayer = SortOrder = 0; Stamp = 0;
             }
             /// <summary>Canvas meshes: hierarchy order within their canvas (drawn back to front by canvas, then in order).</summary>
             public int Sequence;
@@ -575,6 +580,85 @@ namespace Unity360.Engine
         static int sceneMeshesBuilt, activeMeshesAt = -1, activeHierAt = -1, activeMeshesOf = -1, sceneMeshesCreated = -1;
         static readonly List<NMeshRenderer> activeMeshes = new List<NMeshRenderer>();
 
+        // Transparent draws by layer, order, queue, then far to near, as whole numbers: List.Sort called transparentOrder
+        // thousands of times a frame for 800 draws. A merge sort, so equal ones stay in the order they were gathered.
+        static ulong[] sortKeys = new ulong[256], sortKeys2 = new ulong[256];
+        static int[] sortAt = new int[256], sortAt2 = new int[256];
+        static Draw[] sortDraws = new Draw[256];
+
+        static void SortTransparent(List<Draw> l)
+        {
+            int n = l.Count;
+            if (n < 2) return;
+            if (sortKeys.Length < n)
+            {
+                int cap = sortKeys.Length; while (cap < n) cap *= 2;
+                sortKeys = new ulong[cap]; sortKeys2 = new ulong[cap]; sortAt = new int[cap]; sortAt2 = new int[cap]; sortDraws = new Draw[cap];
+            }
+            var keys = sortKeys; var at = sortAt; var keys2 = sortKeys2; var at2 = sortAt2; var draws = sortDraws;
+            for (int i = 0; i < n; i++)
+            {
+                var d = l[i];
+                draws[i] = d; d.Sequence = i;
+                uint layer = (uint)Math.Clamp(d.SortLayer + 1, 0, 255), order = (uint)Math.Clamp(d.SortOrder + 32768, 0, 65535), queue = (uint)Math.Clamp(d.Queue, 0, 8191);
+                keys[i] = ((ulong)layer << 56) | ((ulong)order << 40) | ((ulong)queue << 27) | ((uint)(0x7FFFFFFF - BitConverter.SingleToInt32Bits(Math.Max(0f, d.Distance))) >> 4);
+                at[i] = i;
+            }
+            const int Run = 8;
+            for (int lo = 0; lo < n; lo += Run)
+            {
+                int hi = Math.Min(lo + Run, n);
+                for (int i = lo + 1; i < hi; i++)
+                {
+                    ulong k = keys[i]; int a = at[i], j = i - 1;
+                    while (j >= lo && keys[j] > k) { keys[j + 1] = keys[j]; at[j + 1] = at[j]; j--; }
+                    keys[j + 1] = k; at[j + 1] = a;
+                }
+            }
+            for (int w = Run; w < n; w *= 2)
+            {
+                for (int lo = 0; lo < n; lo += 2 * w)
+                {
+                    int mid = Math.Min(lo + w, n), hi = Math.Min(lo + 2 * w, n), i = lo, j = mid;
+                    for (int o = lo; o < hi; o++)
+                    {
+                        if (i < mid && (j >= hi || keys[i] <= keys[j])) { keys2[o] = keys[i]; at2[o] = at[i++]; }
+                        else { keys2[o] = keys[j]; at2[o] = at[j++]; }
+                    }
+                }
+                (keys, keys2) = (keys2, keys); (at, at2) = (at2, at);
+            }
+            // the key drops the distance's last 4 bits: neighbours it calls equal go by the whole comparison
+            for (int i = 1; i < n; i++)
+            {
+                if (keys[i] != keys[i - 1]) continue;
+                int a = at[i], j = i - 1;
+                while (j >= 0 && keys[j] == keys[i] && transparentOrder(draws[at[j]], draws[a]) > 0) { at[j + 1] = at[j]; j--; }
+                at[j + 1] = a;
+            }
+            for (int i = 0; i < n; i++) l[i] = draws[at[i]];
+            Array.Clear(draws, 0, n);
+        }
+
+        // U360_KEPT_CHECK=1 (PC): every kept sprite made anew as well, and the two compared.
+        public static readonly bool CheckKept = Environment.GetEnvironmentVariable("U360_KEPT_CHECK") == "1";
+        static long keptChecked; static int keptWrong;
+        static void CompareKept(Draw was, Draw d, NSpriteRenderer r)
+        {
+            string bad = !ReferenceEquals(was.Texture, d.Texture) ? "texture" : !ReferenceEquals(was.Mesh, d.Mesh) ? "mesh" : !ReferenceEquals(was.Uv, d.Uv) ? "uv"
+                : was.World != d.World ? "world" : was.Color != d.Color ? "colour" : was.Fill != d.Fill ? "fill" : was.Center != d.Center ? "centre"
+                : Math.Abs(was.Distance - d.Distance) > 1e-5f * d.Distance ? "distance " + was.Distance + " now " + d.Distance : was.SortLayer != d.SortLayer || was.SortOrder != d.SortOrder ? "order" : was.Queue != d.Queue ? "queue"
+                : !ReferenceEquals(was.Mat, d.Mat) || !ReferenceEquals(was.Material, d.Material) ? "material" : null;
+            if (bad != null && ++keptWrong <= 40) Log.Line($"KEPT WRONG frame {Clock.FrameCount} {r.Name}: {bad}");
+            if (++keptChecked % 1000000 == 0) Log.Line($"KEPT frame {Clock.FrameCount}: {keptChecked} checked, {keptWrong} wrong");
+        }
+
+        static float SortDistance(View v, Vector3 c)
+        {
+            if (v.Camera != null && v.Camera.Ortho) { float z = v.ViewM.MultiplyPoint3x4(c).z; return z * z; }
+            return (c - v.Eye).sqrMagnitude;
+        }
+
         static void Add(View v, Draw d)
         {
             // Unity sorts transparent renderers by their bounds' centres: by pivots, the ticket machine's wall shadow (a
@@ -583,8 +667,7 @@ namespace Unity360.Engine
             // an orthographic camera sorts along its view (Unity's TransparencySortMode.Default): the slot screen's camera,
             // whose scoring squares sorted by their straight distance came under the next columns' glows (one of three
             // shown, rp08)
-            if (v.Camera != null && v.Camera.Ortho) { float z = v.ViewM.MultiplyPoint3x4(c).z; d.Distance = z * z; }
-            else d.Distance = (c - v.Eye).sqrMagnitude;
+            d.Distance = SortDistance(v, c);
             if (d.Queue >= 2500)
             {
                 if (d.Renderer != null && Objects.Of(d.Renderer) is NRenderer nr) { d.SortLayer = SortingLayers.Index(nr.SortingLayerID); d.SortOrder = nr.SortingOrder; }
@@ -744,7 +827,7 @@ namespace Unity360.Engine
                 for (int i = 0; i < liveMeshes.Count; i++) { var r = liveMeshes[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) { Gather(v, r); passed++; } }
                 for (int i = 0; i < liveSprites.Count; i++) { var r = liveSprites[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) GatherSprite(v, r); }
                 for (int i = 0; i < liveCanvases.Count; i++) { var cv = liveCanvases[i]; if ((mask & (1 << cv.GameObject.Layer)) != 0) GatherCanvas(v, cv); }
-                v.Transparent.Sort(transparentOrder);
+                SortTransparent(v.Transparent);
                 v.Opaque.Sort(opaqueOrder);
                 SplitOverUi(v);
                 views.Add(v);
@@ -1694,23 +1777,77 @@ namespace Unity360.Engine
         sealed class SpriteCull
         {
             public Sprite Sprite; public bool FlipX, FlipY, HasCenter; public int WorldVer = -1;
+            public SpriteDrawMode Mode; public Vector2 Size;   // sliced and tiled: their box follows the renderer's size
             public readonly int[] Stamp = { -1, -1, -1, -1, -1, -1, -1, -1 };   // the view slot's stamp its bit was made for
             public int Culled;   // a bit per view slot
-            public Vector3 Center;
+            public Vector3 Center; public float Radius;   // its box's world sphere
+            public int Epoch;    // bumped when any of these changed
+            public KeptSprite[] Kept;
+        }
+
+        /// <summary>
+        /// A plain sprite's finished draw in one view slot, used again while its picture, place, material and texture stay:
+        /// the intro room's 333 sprites were each looked up and filled in anew every frame (8.9 ms on the console).
+        /// </summary>
+        sealed class KeptSprite
+        {
+            public readonly Draw D = new Draw();
+            public int Epoch = -1, Props, Version, Replaced, Bind, Runtime, VpStamp, BlockProps, LayerId, LayerIndex;
+            public Material Mat; public MaterialState Ms, Block; public Texture Tex; public Sprites.Info Info; public Vector2[] Verts;
+
+            public bool Same(SpriteCull sc, NSpriteRenderer r) =>
+                Epoch == sc.Epoch && r.Materials.Length > 0 && ReferenceEquals(r.Materials[0], Mat) && Mat.m_CachedPtr != IntPtr.Zero
+                && Replaced == MaterialState.Replaced && Ms.Props == Props && Ms.Version == Version
+                && ReferenceEquals(r.Block, Block) && (Block == null || Block.Props == BlockProps)
+                && Bind == Atlases.Version && Runtime == Icalls.RuntimeVersion && Tex.m_CachedPtr != IntPtr.Zero && ReferenceEquals(Info.Vertices, Verts);
+
+            public void Keep(SpriteCull sc, NSpriteRenderer r, Sprites.Info info, int vp)
+            {
+                Epoch = sc.Epoch; Mat = D.Material; Ms = D.Mat; Props = Ms.Props; Version = Ms.Version; Replaced = MaterialState.Replaced;
+                Block = r.Block; BlockProps = Block != null ? Block.Props : 0; Bind = Atlases.Version; Runtime = Icalls.RuntimeVersion;
+                Tex = D.Texture; Info = info; Verts = info.Vertices; VpStamp = vp; LayerId = r.SortingLayerID; LayerIndex = D.SortLayer;
+                D.Stamp = ++stamps;
+            }
+            static int stamps;
         }
 
         static void GatherSprite(View v, NSpriteRenderer r)
         {
             int slot = views.Count & 7, bit = 1 << slot;
+            Draw was = null;
             var tr = r.GameObject.Transform;
             var sc = r.CullCache as SpriteCull;
-            if (sc == null || !gatherFast || sc.WorldVer != tr.WorldVersion || !ReferenceEquals(sc.Sprite, r.Sprite) || sc.FlipX != r.FlipX || sc.FlipY != r.FlipY)
+            if (sc == null || !gatherFast || sc.WorldVer != tr.WorldVersion || !ReferenceEquals(sc.Sprite, r.Sprite) || sc.FlipX != r.FlipX || sc.FlipY != r.FlipY
+                || sc.Mode != r.DrawMode || (r.DrawMode != SpriteDrawMode.Simple && (sc.Size.x != r.Size.x || sc.Size.y != r.Size.y)))
             {
                 if (sc == null) r.CullCache = sc = new SpriteCull();
-                sc.Sprite = r.Sprite; sc.FlipX = r.FlipX; sc.FlipY = r.FlipY; sc.WorldVer = tr.WorldVersion; sc.HasCenter = false; sc.Culled = 0;
+                sc.Sprite = r.Sprite; sc.FlipX = r.FlipX; sc.FlipY = r.FlipY; sc.WorldVer = tr.WorldVersion; sc.HasCenter = false; sc.Culled = 0; sc.Epoch++;
+                sc.Mode = r.DrawMode; sc.Size = r.Size;
                 for (int k = 0; k < 8; k++) sc.Stamp[k] = -1;
             }
-            else if (sc.Stamp[slot] == vpStamp[slot] && (sc.Culled & bit) != 0) { CulledDraws++; return; }
+            else
+            {
+                if (sc.Stamp[slot] == vpStamp[slot]) { if ((sc.Culled & bit) != 0) { CulledDraws++; return; } }
+                // the camera moved: its sphere against the view first (surely out), the whole test only for one not kept
+                else if (sc.HasCenter && v.SphereOut(sc.Center.x, sc.Center.y, sc.Center.z, sc.Radius))
+                {
+                    sc.Stamp[slot] = vpStamp[slot]; sc.Culled |= bit; CulledDraws++;
+                    return;
+                }
+                var kept = sc.Kept != null && views.Count < 8 ? sc.Kept[slot] : null;
+                if (kept != null && kept.Same(sc, r))
+                {
+                    var k = kept.D;
+                    if (sc.Stamp[slot] != vpStamp[slot]) { sc.Stamp[slot] = vpStamp[slot]; sc.Culled &= ~bit; }
+                    r.VisibleFrame = Clock.FrameCount;
+                    k.Color = r.Color;
+                    if (kept.VpStamp != vpStamp[slot]) { kept.VpStamp = vpStamp[slot]; k.Distance = SortDistance(v, k.Center); }
+                    if (kept.LayerId != r.SortingLayerID) { kept.LayerId = r.SortingLayerID; kept.LayerIndex = SortingLayers.Index(kept.LayerId); }
+                    k.SortLayer = kept.LayerIndex; k.SortOrder = r.SortingOrder;
+                    if (!CheckKept) { v.Transparent.Add(k); return; }
+                    was = k.Copy();
+                }
+            }
             var info = Sprites.Of(r.Sprite);
             if (info == null || info.Vertices.Length == 0) return;
             Vector3 spriteCenter;
@@ -1729,27 +1866,57 @@ namespace Unity360.Engine
                 // outside the view: not drawn (the slot's reel symbols' shadow sprites, 150 a camera)
                 var box = info.LocalBounds;   // x0, y0, x1, y1
                 var lb = new Bounds(new Vector3((box.x + box.z) * 0.5f, (box.y + box.w) * 0.5f, 0f), new Vector3(box.z - box.x, box.w - box.y, 0.0001f));
+                if (r.DrawMode != SpriteDrawMode.Simple) lb = SizedBounds(r, info);
                 if (r.FlipX || r.FlipY) { var c = lb.center; lb.center = new Vector3(r.FlipX ? -c.x : c.x, r.FlipY ? -c.y : c.y, c.z); }
+                if (!sc.HasCenter)
+                {
+                    sc.Center = world.MultiplyPoint3x4(lb.center); sc.HasCenter = true;
+                    var he = lb.extents;
+                    float ax = world.m00 * he.x, ay = world.m10 * he.x, az = world.m20 * he.x, bx = world.m01 * he.y, by = world.m11 * he.y, bz = world.m21 * he.y;
+                    float p0 = ax + bx, p1 = ay + by, p2 = az + bz, q0 = ax - bx, q1 = ay - by, q2 = az - bz;
+                    sc.Radius = MathF.Sqrt(Math.Max(p0 * p0 + p1 * p1 + p2 * p2, q0 * q0 + q1 * q1 + q2 * q2)) * 1.001f + 1e-3f;
+                }
                 if (sc.Stamp[slot] != vpStamp[slot])
                 {
                     sc.Stamp[slot] = vpStamp[slot];
                     if (Culled(v.VP, world, lb)) sc.Culled |= bit; else sc.Culled &= ~bit;
                 }
                 if ((sc.Culled & bit) != 0) { CulledDraws++; return; }
-                if (!sc.HasCenter) { sc.Center = world.MultiplyPoint3x4(lb.center); sc.HasCenter = true; }
                 spriteCenter = sc.Center;
                 r.VisibleFrame = Clock.FrameCount;
             }
             var uv = Sprites.RenderUvs(r.Sprite);
+            if (r.DrawMode != SpriteDrawMode.Simple)
+            {
+                var z = SizedOf(r, info, uv);
+                if (z == null) return;
+                var ds = NewDraw();
+                ds.Kind = 1; ds.Mesh = SpritesAsMeshes ? z.Mesh : null; ds.World = world; ds.Material = mat0; ds.Mat = ms0; ds.Texture = Sprites.BoundTexture(r.Sprite);
+                ds.Color = r.Color; ds.Queue = 3000; ds.Vertices = z.Verts; ds.Uv = z.Uv; ds.Triangles = z.Tris; ds.Renderer = (Renderer)r.Managed; ds.Name = r.Name;
+                ds.Centered = true; ds.Center = spriteCenter;
+                Look(ds, look, reveal, ms0, mat0, r.Block);
+                Add(v, ds);
+                return;
+            }
             if (SpritesAsMeshes)
             {
                 var sm = MeshOf(info, r.FlipX, r.FlipY, uv);
-                var d1 = NewDraw();
+                var btex = Sprites.BoundTexture(r.Sprite);
+                KeptSprite ks = null;
+                if (gatherFast && look == SpriteLook.Plain && ms0 != null && (object)btex != null && views.Count < 8)
+                {
+                    sc.Kept ??= new KeptSprite[8];
+                    ks = sc.Kept[slot] ??= new KeptSprite();
+                    ks.D.Reset();
+                }
+                var d1 = ks != null ? ks.D : NewDraw();
                 d1.Kind = 1; d1.Mesh = sm.Mesh; d1.SubMesh = 0; d1.World = world; d1.Material = mat0; d1.Mat = ms0;
-                d1.Texture = Sprites.BoundTexture(r.Sprite); d1.Color = r.Color; d1.Queue = 3000; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
+                d1.Texture = btex; d1.Color = r.Color; d1.Queue = 3000; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
                 d1.Renderer = (Renderer)r.Managed; d1.Name = r.Name; d1.Centered = true; d1.Center = spriteCenter;
                 Look(d1, look, reveal, ms0, mat0, r.Block);
                 Add(v, d1);
+                ks?.Keep(sc, r, info, vpStamp[slot]);
+                if (was != null) CompareKept(was, d1, r);
                 return;
             }
             var sv = spriteVerts.GetOrCreateValue(r);

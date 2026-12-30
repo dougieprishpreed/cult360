@@ -295,6 +295,9 @@ namespace Unity360.Engine
         }
         NTransform cachedT;
         int cachedTV;
+        /// <summary>Physics.Tick when its world shapes last changed, and since when it has blocked bodies as it does now (Resolve).</summary>
+        public int ChangedAt, SolidSince, SolidSeen = -1;
+        public int SolidLayer, SolidInclude, SolidExclude; public bool SolidEffector; public NRigidbody2D SolidBody;
 
         // The polygon's convex pieces in its own space (the offset applied), cut once per shape version:
         // an affine map keeps a piece convex, so a move maps their points (a mirroring map reverses
@@ -394,7 +397,8 @@ namespace Unity360.Engine
                     }
             }
             float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
-            foreach (var s in World) { var r = s.Bounds(); x0 = Math.Min(x0, r.xMin); y0 = Math.Min(y0, r.yMin); x1 = Math.Max(x1, r.xMax); y1 = Math.Max(y1, r.yMax); }
+            foreach (var s in World) { s.Box(); x0 = Math.Min(x0, s.X0); y0 = Math.Min(y0, s.Y0); x1 = Math.Max(x1, s.X1); y1 = Math.Max(y1, s.Y1); }
+            ChangedAt = Physics.Tick;
             AABB = World.Count == 0 ? new Rect(P(Vector2.zero), Vector2.zero) : Rect.MinMaxRect(x0, y0, x1, y1);
         }
     }
@@ -412,6 +416,8 @@ namespace Unity360.Engine
         public PhysicsMaterial2D Material;
         public Vector2? MoveTo;
         public float? RotateTo;
+        public float RestTime;                          // under Box2D's sleeping speed for this long
+        public int ClearAt = -1, ClearRules = -1;       // Resolve: nothing pushed it at that Physics.Tick, under those pair rules
 
         public override void Load(ChobObject co, SceneBuild b)
         {
@@ -452,8 +458,14 @@ namespace Unity360.Engine
         public static Shape Poly(Vector2[] p, float r) => new Shape { Pts = Geometry.Ccw(p), R = r };
         public static Shape Circle(Vector2 c, float r) => new Shape { Pts = new[] { c }, R = r };
 
+        /// <summary>A collider's own piece (NCollider2D.Recompute): its box, kept until the collider moves.</summary>
+        public float X0, Y0, X1, Y1;
+        bool boxed;
+        public void Box() { boxed = false; var r = Bounds(); X0 = r.xMin; Y0 = r.yMin; X1 = r.xMax; Y1 = r.yMax; boxed = true; }
+
         public Rect Bounds()
         {
+            if (boxed) return Rect.MinMaxRect(X0, Y0, X1, Y1);
             float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
             foreach (var p in Pts) { x0 = Math.Min(x0, p.x); y0 = Math.Min(y0, p.y); x1 = Math.Max(x1, p.x); y1 = Math.Max(y1, p.y); }
             return Rect.MinMaxRect(x0 - R, y0 - R, x1 + R, y1 + R);
@@ -872,6 +884,7 @@ namespace Unity360.Engine
             ChangeStopsCallbacks = Tree.Bool(t, "m_ChangeStopsCallbacks");
             var m = Tree.List(t, "m_LayerCollisionMatrix");
             for (int i = 0; i < 32; i++) LayerMatrix[i] = i < m.Count && m[i] is long v ? (uint)v : 0xFFFFFFFFu;
+            PairRules++;
         }
 
         public static void Track(NRigidbody2D b) { if (bodySet.Add(b)) bodies.Add(b); }
@@ -887,7 +900,25 @@ namespace Unity360.Engine
         }
 
         static (NCollider2D, NCollider2D) Key(NCollider2D a, NCollider2D b) => a.InstanceId < b.InstanceId ? (a, b) : (b, a);
-        public static void Ignore(NCollider2D a, NCollider2D b, bool on) { if (on) ignored.Add(Key(a, b)); else ignored.Remove(Key(a, b)); }
+        /// <summary>
+        /// Steps' halves counted (moving and pushing apart; contacts). A pair of colliders neither of which changed since
+        /// its last test needs none: the intro room's outline is one collider of 46 pieces, and every corpse, guard, bush
+        /// and grass patch standing in its box was tested against each piece, twice a step (11 ms a frame on the console).
+        /// </summary>
+        public static int Tick = 1;
+        /// <summary>Bumped by layer matrix and ignored pair changes.</summary>
+        public static int PairRules;
+        static int resolveTick = -2;
+        static readonly Dictionary<long, int> pairTests = new Dictionary<long, int>();   // two Seqs: the tick tested x 2, + 1 touching
+        // U360_PHYS_CHECK=1 (PC): the tests left out are made all the same, and those that would have mattered said.
+        static readonly bool checkSkips = Environment.GetEnvironmentVariable("U360_PHYS_CHECK") == "1";
+        static int skipsWrong, skips;
+        static void SkipWrong(string what, NCollider2D a, NCollider2D b)
+        {
+            if (++skipsWrong <= 40) Log.Line($"PHYS CHECK WRONG frame {Clock.FrameCount} {what}: {Describe(a)} / {Describe(b)}");
+        }
+
+        public static void Ignore(NCollider2D a, NCollider2D b, bool on) { PairRules++; if (on) ignored.Add(Key(a, b)); else ignored.Remove(Key(a, b)); }
         public static bool Ignored(NCollider2D a, NCollider2D b) => ignored.Contains(Key(a, b));
 
         public static List<NCollider2D> Colliders() => LiveColliders(new List<NCollider2D>(Typed.Colliders.Count));
@@ -1120,6 +1151,7 @@ namespace Unity360.Engine
 
         public static void Simulate(float dt)
         {
+            Tick++;
             // Bodies.
             bodies.RemoveAll(b => { if (b.Destroyed) { bodySet.Remove(b); return true; } return false; });
             foreach (var b in bodies)
@@ -1133,7 +1165,21 @@ namespace Unity360.Engine
                     if ((b.Constraints & RigidbodyConstraints2D.FreezePositionX) != 0) b.Velocity.x = 0;
                     if ((b.Constraints & RigidbodyConstraints2D.FreezePositionY) != 0) b.Velocity.y = 0;
                 }
-                if (b.MoveTo.HasValue) { SetWorld(t, b.MoveTo.Value); b.MoveTo = null; }
+                // a body slower than Box2D's linear sleep tolerance for half a second stops (b2_linearSleepTolerance, b2_timeToSleep)
+                if (b.GravityScale == 0f && b.BodyType == RigidbodyType2D.Dynamic && b.SleepMode != RigidbodySleepMode2D.NeverSleep
+                    && b.Velocity != Vector2.zero && b.Velocity.sqrMagnitude < 1e-4f && !b.MoveTo.HasValue)
+                {
+                    b.RestTime += dt;
+                    if (b.RestTime >= 0.5f) b.Velocity = Vector2.zero;
+                }
+                else b.RestTime = 0f;
+                if (b.MoveTo.HasValue)
+                {
+                    // to where it is already (units standing still ask for it each step): nothing under it moves
+                    var p = t.Position; var to = b.MoveTo.Value;
+                    if (p.x != to.x || p.y != to.y) SetWorld(t, to);
+                    b.MoveTo = null;
+                }
                 else if (b.BodyType != RigidbodyType2D.Static && b.Velocity != Vector2.zero)
                 {
                     var p = t.Position;
@@ -1152,6 +1198,8 @@ namespace Unity360.Engine
             // hierarchy per pair, every step); nothing here changes the hierarchy.
             var cols = LiveColliders(stepColliders);
             foreach (var c in cols) c.Shapes();
+            Tick++;
+            if (pairTests.Count > 8192) pairTests.Clear();
             if (TraceContact != null)
                 foreach (var c in cols) if (Traced(c)) Log.Line($"TRACE contact frame {Clock.FrameCount} collider {Describe(c)}");
             var bodyOf = BodiesOf(cols);
@@ -1206,7 +1254,19 @@ namespace Unity360.Engine
                     if (Ignored(a, b)) continue;
                     bool touch = false;
                     if (StatsEvery > 0) { statTests++; var pk = StatName(a) + " / " + StatName(b); statBy[pk] = statBy.TryGetValue(pk, out var na) ? na + 1 : 1; }
-                    foreach (var sa in a.World) { foreach (var sb in b.World) if (Geometry.Overlap(sa, sb)) { touch = true; break; } if (touch) break; }
+                    // many pieces: as last time while neither changed since
+                    bool many = a.World.Count + b.World.Count > 4;
+                    long pk2 = many ? ((long)a.Seq << 32) | (uint)b.Seq : 0;
+                    if (many && pairTests.TryGetValue(pk2, out int was) && a.ChangedAt < (was >> 1) && b.ChangedAt < (was >> 1))
+                    {
+                        touch = (was & 1) != 0;
+                        if (checkSkips) { skips++; if (Touch(a, b) != touch) SkipWrong("contact " + touch, a, b); }
+                    }
+                    else
+                    {
+                        touch = Touch(a, b);
+                        if (many) pairTests[pk2] = Tick * 2 + (touch ? 1 : 0);
+                    }
                     if (TraceContact != null && (Traced(a) || Traced(b)))
                         Log.Line($"TRACE contact frame {Clock.FrameCount} {(touch ? "touch" : "boxes meet, shapes don't")}: {Describe(a)} / {Describe(b)}");
                     if (!touch) continue;
@@ -1256,6 +1316,26 @@ namespace Unity360.Engine
             // Kept for the next step; a nested step's last set is the outer one's current set.
             if (simulating == 0) { old.Clear(); spareContacts = old; }
             if (StatsEvery > 0) { statTouch += now.Count; if (Clock.FrameCount >= statNext) Stats(); }
+        }
+
+        /// <summary>Do two colliders' shapes meet? Pieces whose boxes are apart are passed over.</summary>
+        static bool Touch(NCollider2D a, NCollider2D b)
+        {
+            const float m = 2e-3f;   // more than Geometry.Overlap's own tolerance
+            float bx0 = b.AABB.xMin - m, by0 = b.AABB.yMin - m, bx1 = b.AABB.xMax + m, by1 = b.AABB.yMax + m;
+            var wa = a.World; var wb = b.World;
+            for (int i = 0; i < wa.Count; i++)
+            {
+                var sa = wa[i];
+                if (sa.X0 > bx1 || sa.X1 < bx0 || sa.Y0 > by1 || sa.Y1 < by0) continue;
+                for (int j = 0; j < wb.Count; j++)
+                {
+                    var sb = wb[j];
+                    if (sb.X0 > sa.X1 + m || sb.X1 < sa.X0 - m || sb.Y0 > sa.Y1 + m || sb.Y1 < sa.Y0 - m) continue;
+                    if (Geometry.Overlap(sa, sb)) return true;
+                }
+            }
+            return false;
         }
 
         // U360_PHYS_STATS=N: every N frames, the contact pass's counts per step and the objects in the most shape tests.
@@ -1353,23 +1433,43 @@ namespace Unity360.Engine
                     all = LiveColliders(stepColliders); bodyOf = BodiesOf(all);
                     solid.Clear(); solidBody.Clear();
                     for (int k = 0; k < all.Count; k++)
-                        if (!all[k].IsTrigger) { solid.Add(all[k]); solidBody.Add(bodyOf[k]); }
+                        if (!all[k].IsTrigger)
+                        {
+                            var s = all[k]; var sb = bodyOf[k]; int layer = s.GameObject.Layer;
+                            solid.Add(s); solidBody.Add(sb);
+                            s.Shapes();
+                            // new here, or what it blocks may have changed: tested against every body again
+                            if (s.SolidSeen != resolveTick || s.SolidBody != sb || s.SolidLayer != layer || s.SolidEffector != s.UsedByEffector
+                                || s.SolidInclude != s.IncludeLayers || s.SolidExclude != s.ExcludeLayers)
+                            {
+                                s.SolidSince = Tick; s.SolidBody = sb; s.SolidLayer = layer; s.SolidEffector = s.UsedByEffector;
+                                s.SolidInclude = s.IncludeLayers; s.SolidExclude = s.ExcludeLayers;
+                            }
+                            s.SolidSeen = Tick;
+                        }
+                    resolveTick = Tick;
                 }
                 if (StatsEvery > 0) statBodies++;
                 mine.Clear();
                 for (int k = 0; k < solid.Count; k++) if (solidBody[k] == b) mine.Add(solid[k]);
                 if (mine.Count == 0) continue;
                 var t = b.GameObject.Transform;
+                int clearAt = b.ClearRules == PairRules ? b.ClearAt : -1;
+                bool clear = false;
                 for (int iter = 0; iter < 4; iter++)
                 {
                     Vector2 push = Vector2.zero;
                     foreach (var c in mine)
                     {
                         c.Shapes();
+                        bool still = c.ChangedAt < clearAt && c.SolidSince < clearAt;
                         for (int k = 0; k < solid.Count; k++)
                         {
                             var o = solid[k];
                             if (solidBody[k] == b || o.UsedByEffector) continue;
+                            // neither changed since nothing pushed this body: nothing does now
+                            bool skip = still && o.ChangedAt < clearAt && o.SolidSince < clearAt && push == Vector2.zero;
+                            if (skip) { if (!checkSkips) continue; skips++; }
                             o.Shapes();
                             if (StatsEvery > 0) statResolve++;
                             if (!c.AABB.Overlaps(o.AABB)) continue;
@@ -1377,7 +1477,10 @@ namespace Unity360.Engine
                             foreach (var sa in c.World)
                                 foreach (var sb in o.World)
                                 {
+                                    // the pieces' boxes apart, wherever this step's push has taken it
+                                    if (sb.X0 > sa.X1 + push.x || sb.X1 < sa.X0 + push.x || sb.Y0 > sa.Y1 + push.y || sb.Y1 < sa.Y0 + push.y) continue;
                                     var sep = Geometry.Separation(push == Vector2.zero ? sa : MovedInto(resolveMoved, resolveByCount, sa, push), sb);
+                                    if (skip && sep.sqrMagnitude > 1e-12f) SkipWrong("push", c, o);
                                     if (sep.sqrMagnitude > 1e-12f) push += sep;
                                     if (TraceContact != null && Traced(c) && sep.sqrMagnitude > 1e-12f)
                                         Log.Line($"TRACE resolve frame {Clock.FrameCount}: {Describe(c)} pushed ({sep.x:0.###},{sep.y:0.###}) out of {Describe(o)}");
@@ -1386,13 +1489,15 @@ namespace Unity360.Engine
                     }
                     if (freezeX) push.x = 0;
                     if (freezeY) push.y = 0;
-                    if (push.sqrMagnitude < 1e-12f) break;
+                    if (push.sqrMagnitude < 1e-12f) { clear = true; break; }
                     var p = t.Position;
                     SetWorld(t, new Vector2(p.x, p.y) + push);
                     var n = push.normalized;
                     float into = Vector2.Dot(b.Velocity, n);
                     if (into < 0) b.Velocity -= n * into;
                 }
+                b.ClearAt = clear ? Tick : -1; b.ClearRules = PairRules;
+                if (!clear) foreach (var c in mine) c.Shapes();   // where the last push left it, for the bodies after it
             }
             mine.Clear(); solid.Clear(); solidBody.Clear();
         }
@@ -1574,6 +1679,7 @@ namespace Unity360.Engine
         public static void UnityEngine_Physics2D__SyncTransforms() { }
         public static void UnityEngine_Physics2D__IgnoreLayerCollision_Internal(int layer1, int layer2, bool ignore)
         {
+            Physics.PairRules++;
             if (ignore) { Physics.LayerMatrix[layer1] &= ~(1u << layer2); Physics.LayerMatrix[layer2] &= ~(1u << layer1); }
             else { Physics.LayerMatrix[layer1] |= 1u << layer2; Physics.LayerMatrix[layer2] |= 1u << layer1; }
         }

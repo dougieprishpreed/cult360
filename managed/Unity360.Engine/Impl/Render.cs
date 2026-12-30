@@ -739,6 +739,8 @@ namespace Unity360.Engine
         static readonly Dictionary<string, Binding> byKey = new Dictionary<string, Binding>(StringComparer.Ordinal);
         // Bumped whenever byKey changes: a sprite's Bound result is kept until then (it read the tree each frame).
         static int version = 1;
+        /// <summary>Bumped when any sprite's atlas binding may have changed.</summary>
+        internal static int Version => version;
         static readonly bool noBoundCache = Environment.GetEnvironmentVariable("U360_NO_BOUND_CACHE") == "1";
         static readonly HashSet<string> requested = new HashSet<string>(StringComparer.Ordinal);
         /// <summary>Atlases asked for (SpriteAtlasManager.atlasRequested) and not registered yet.</summary>
@@ -880,12 +882,25 @@ namespace Unity360.Engine
     }
 
     /// <summary>Material property state (from the asset's saved properties, then set at run time).</summary>
+    /// <summary>A material's values of one kind; every change counts in its MaterialState.Props (kept draws look there).</summary>
+    public sealed class PropTable<T> : Dictionary<int, T>
+    {
+        readonly MaterialState owner;
+        public PropTable(MaterialState owner) { this.owner = owner; }
+        public new T this[int id] { get => base[id]; set { base[id] = value; owner.Props++; } }
+        public new void Clear() { base.Clear(); owner.Props++; }
+    }
+
     public sealed class MaterialState
     {
-        public Shader Shader;
-        public readonly Dictionary<int, float> Floats = new Dictionary<int, float>();
-        public readonly Dictionary<int, Vector4> Vectors = new Dictionary<int, Vector4>();   // colors and vectors
-        public readonly Dictionary<int, Texture> Textures = new Dictionary<int, Texture>();
+        Shader shader;
+        public Shader Shader { get => shader; set { shader = value; Props++; } }
+        /// <summary>Bumped by every change of its shader, floats, vectors and textures.</summary>
+        public int Props;
+        public readonly PropTable<float> Floats;
+        public readonly PropTable<Vector4> Vectors;   // colors and vectors
+        public readonly PropTable<Texture> Textures;
+        public MaterialState() { Floats = new PropTable<float>(this); Vectors = new PropTable<Vector4>(this); Textures = new PropTable<Texture>(this); }
         public readonly Dictionary<int, Vector4> TexST = new Dictionary<int, Vector4>();     // scale xy, offset zw
         public readonly List<string> Keywords = new List<string>();
         public readonly Dictionary<int, Matrix4x4> Matrices = new Dictionary<int, Matrix4x4>();
@@ -1038,7 +1053,8 @@ namespace Unity360.Engine
             ret = default;
             if (Objects.Of(self) is NSpriteRenderer sr && sr.Sprite != null)
             {
-                var lb = Sprites.LocalBounds(Sprites.Of(sr.Sprite));
+                var si = Sprites.Of(sr.Sprite);
+                var lb = sr.DrawMode != SpriteDrawMode.Simple && si != null ? Scene3D.SizedBounds(sr, si) : Sprites.LocalBounds(si);
                 ret = TransformBounds(sr.GameObject.Transform.LocalToWorld, lb);
             }
             // A skinned mesh's m_AABB in its root bone's space (the renderer's without one), a mesh's own box in the

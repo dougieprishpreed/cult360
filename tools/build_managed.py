@@ -207,6 +207,16 @@ def find_w2c2(a):
     found = shutil.which("w2c2")
     if found:
         return found
+    # built here from Spire360's copy of its source (that repository's own build was cleaned away)
+    src = os.path.join(os.path.dirname(ROOT), "spire360", "third_party", "w2c2", "w2c2")
+    build = os.path.join(ROOT, "work", "w2c2-build")
+    built = [os.path.join(build, "Release", "w2c2.exe"), os.path.join(build, "w2c2")]
+    if not any(os.path.exists(b) for b in built) and os.path.isdir(src) and shutil.which("cmake"):
+        run(["cmake", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=Release"])
+        run(["cmake", "--build", build, "--config", "Release", "--target", "w2c2"])
+    for b in built:
+        if os.path.exists(b):
+            return b
     sys.exit("w2c2 not found: pass --w2c2")
 
 
@@ -607,6 +617,8 @@ def main():
             sys.exit(f"unknown stage {s}; stages: {', '.join(STAGES)}")
     os.makedirs(OUT, exist_ok=True)
     past_outputs()
+    if "c" in stages:
+        find_w2c2(a)   # before the wasm stage's quarter of an hour
     for s in stages:
         print(f"== {s}", flush=True)
         try:

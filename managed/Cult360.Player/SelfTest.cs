@@ -244,6 +244,15 @@ namespace Cult360.Player
                 var tex = new Texture2D(4, 4); var sp1 = Sprite.Create(tex, new Rect(0, 0, 4, 4), Vector2.zero); var sr = a1.AddComponent<SpriteRenderer>();
                 sr.sprite = sp1; bool set = sr.sprite == sp1; sr.sprite = null;
                 Check(sp1 == null || (set && sr.sprite == null), "a sprite set by script is the renderer's");
+                // 1 x 1 units with a quarter's border all round, 3 x 2 units large: 3 x 3 stretches sliced; tiled, the middle
+                // (half a unit) 5 x 3 times inside the borders
+                var sp9 = Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0f), 4f, 0, SpriteMeshType.FullRect, new Vector4(1, 1, 1, 1));
+                sr.sprite = sp9; sr.drawMode = SpriteDrawMode.Sliced; sr.size = new Vector2(3f, 2f);
+                int sliced = Unity360.Engine.Scene3D.SizedQuads(sr, out var sbox);
+                sr.drawMode = SpriteDrawMode.Tiled; int tiled = Unity360.Engine.Scene3D.SizedQuads(sr, out var tbox);
+                Check(sliced == 9 && tiled == 35 && sbox == tbox && Mathf.Abs(sbox.min.x + 1.5f) < 1e-4f && Mathf.Abs(sbox.max.y - 2f) < 1e-4f && Mathf.Abs(sbox.min.y) < 1e-4f,
+                    "sliced and tiled sprites fill their size: " + sliced + ", " + tiled + ", " + sbox);
+                sr.sprite = null;
                 UnityEngine.Object.Destroy(a1); UnityEngine.Object.Destroy(a2); UnityEngine.Object.Destroy(mover);
             }
             {

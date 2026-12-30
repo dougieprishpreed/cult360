@@ -381,12 +381,30 @@ namespace Cult360.Player
             DrawEnv(e);
         }
 
+        // U360_HOST_CHECK=1 (PC): what was kept for a sprite's draw against the same worked out again
+        static readonly bool checkHost = Environment.GetEnvironmentVariable("U360_HOST_CHECK") == "1";
+        static long hostChecked; static int hostWrong;
+
         static void Draw3D(Scene3D.Draw d, Matrix4x4 vp, int* a)
         {
             var f = (float*)a;
             int tex = -1;
             if (d.Texture is RenderTexture drt && !Effects.WasDrawn(drt)) return;   // never drawn into: transparent
             if (d.Texture != null && (tex = TextureId(d.Texture)) < 0) tex = -1;
+            // a kept sprite's draw (Scene3D.KeptSprite): all but its place on the screen and its colour as it was worked out
+            bool ready = d.Stamp != 0 && d.HostStamp == d.Stamp && d.Host[3] == tex && d.HostMeshVersion == d.Mesh.Version;
+            if (ready && traceDraw == null && !traceModes && !checkHost)
+            {
+                MathX.Mul(in vp, in d.World, out var kmvp);
+                fixed (int* k = d.Host)
+                {
+                    var kf = (float*)k;
+                    *(Matrix4x4*)(kf + 6) = kmvp;
+                    kf[34] = d.Color.r; kf[35] = d.Color.g; kf[36] = d.Color.b; kf[37] = d.Color.a;
+                    DrawMesh(k);
+                }
+                return;
+            }
             var ms = d.Mat;
             int flags;
             if (ms == null) flags = ShaderFlags(null);
@@ -458,7 +476,24 @@ namespace Cult360.Player
                 a[0] = d.Skin != null ? PoseOnHost(d, u) : d.Mesh.Id; a[1] = u.SubFirst[d.SubMesh]; a[2] = u.SubCount[d.SubMesh];
                 a[4] = flags;
                 if ((flags & 32) != 0) SdfDraw(d, mvp, a, f, false);
-                else DrawMesh(a);
+                else
+                {
+                    DrawMesh(a);
+                    if (ready && checkHost)
+                    {
+                        hostChecked++;
+                        for (int i = 0; i < 46; i++)   // but the matrix and the colour, written for each draw
+                            if ((i < 6 || i > 21) && (i < 34 || i > 37) && d.Host[i] != a[i] && ++hostWrong <= 40)
+                                Unity360.Engine.Log.Line($"HOST DRAW WRONG {d.Name}: slot {i} kept {d.Host[i]:x} now {a[i]:x}");
+                        if (hostChecked % 1000000 == 0) Unity360.Engine.Log.Line($"HOST DRAW {hostChecked} checked, {hostWrong} wrong");
+                    }
+                    if (d.Stamp != 0)
+                    {
+                        d.Host ??= new int[52];
+                        for (int i = 0; i < 52; i++) d.Host[i] = a[i];
+                        d.HostStamp = d.Stamp; d.HostMeshVersion = d.Mesh.Version;
+                    }
+                }
                 return;
             }
             if (d.Vertices == null || d.Triangles == null || d.Triangles.Length == 0) return;
