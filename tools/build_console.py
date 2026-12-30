@@ -145,7 +145,10 @@ def stage_xsdk(a):
     env = dict(os.environ, MSYS_NO_PATHCONV="1", JOBS=str(a.jobs), U360_TEST64="1" if a.test64 else "0",
                U360_RELEASE="1" if a.release else "0")
     env["WSLENV"] = ":".join(v for v in (os.environ.get("WSLENV", ""), "JOBS/u", "U360_TEST64/u", "U360_RELEASE/u") if v)
-    run(["wsl.exe", "-d", a.distro, "--", "bash", wsl_root + "/console/xsdk/build.sh"], env=env)
+    # other projects build in the same distro (16 GB): this one in a group of its own, slowed at 10 GB and stopped at 12
+    cap = ["systemd-run", "--scope", "--quiet", "--collect", "--slice=cult360.slice", "-p", "MemoryHigh=10G", "-p", "MemoryMax=12G",
+           "-p", "MemorySwapMax=0", "-p", "CPUWeight=40", "nice", "-n", "10"] if not a.no_cap else []
+    run(["wsl.exe", "-d", a.distro, "--"] + cap + ["bash", wsl_root + "/console/xsdk/build.sh"], env=env)
     dst = os.path.join(OUT, "xsdk")
     os.makedirs(dst, exist_ok=True)
     name = "cult360_test.xex" if a.test64 else "default.xex"
@@ -159,6 +162,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--release", action="store_true",
                     help="xsdk stage: the release build (quiet log, no diagnostic lines or development switch files)")
+    ap.add_argument("--no-cap", action="store_true", help="xsdk stage: without the memory limit (a distro without systemd)")
     ap.add_argument("--lhs-sim", action="store_true", help="native stage: host_native_lhs, float accesses stalled as the console's")
     ap.add_argument("--coverage", action="store_true", help="native stage: host_native_cov, each function's calls counted (tools/coverage.py)")
     ap.add_argument("--cc")
