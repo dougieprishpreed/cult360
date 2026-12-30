@@ -19,6 +19,7 @@ an offset in the group) and its functions (u32 slot, u32 offset). Fixup types: 0
 3 ADDR16_HA.
 """
 import argparse
+import multiprocessing
 import os
 import re
 import struct
@@ -329,6 +330,90 @@ def branch_dest(code, base, p, follow):
     return follow(t)
 
 
+VERIFY = None
+
+
+def verify_group(g):
+    """1 when group g as the console loads it is not what ld makes of its object."""
+    a, objs, pak, image, base = VERIFY
+    with tempfile.TemporaryDirectory() as tmp:
+        code, funcs = load_like_console(pak, g, base)
+        e = Elf(objs[g])
+        # the XEX's symbols, less the group's own (a function with a stub is called directly inside its group, as
+        # the packer resolves it; a script's assignment would override the object's definition)
+        own = set(x["name"] for x in e.syms if x["shndx"] != 0 and x["name"])
+        syms = os.path.join(tmp, "image.ld")
+        with open(syms, "w") as f:
+            for n, v in image.items():
+                if n not in own and re.match(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$", n):
+                    f.write("%s = 0x%08x;\n" % (n, v))
+        lbase, size = layout(e)
+        # ld: the object's sections in the same order at base, the XEX's symbols defined absolutely
+        script = os.path.join(tmp, "g.ld")
+        with open(script, "w") as f:
+            f.write("SECTIONS {\n . = 0x%08x;\n" % base)
+            for i in sorted(lbase, key=lambda i: lbase[i]):
+                s = e.sh[i]
+                f.write(" . = 0x%08x;\n .s%d : { *(%s) }\n" % (base + lbase[i], i, s["sname"]))
+            f.write(" .stubs : { *(.text.*stub*) *(.branch_lt) *(.glink) }\n /DISCARD/ : { *(.comment) *(.gnu.attributes) }\n}\n")
+        out = os.path.join(tmp, "g.elf")
+        r = subprocess.run([a.ld, "-o", out, "-T", script, syms, objs[g], "--no-warn-mismatch", "-e", "0",
+                            "--no-relax"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print("group %d: ld: %s" % (g, (r.stderr or r.stdout).strip()[:400]))
+            return 1
+        le = Elf(out)
+        lmem = {}
+        for s in le.sh:
+            if s["flags"] & SHF_ALLOC and s["type"] == SHT_PROGBITS:
+                for k in range(0, s["size"], 4):
+                    lmem[s["addr"] + k] = struct.unpack_from(">I", le.data, s["off"] + k)[0]
+
+        def ld_follow(t):
+            # ld's long-branch stub: lis r12,hi; addi r12,r12,lo; mtctr r12; bctr (or lis/ori)
+            w = [lmem.get(t + 4 * k) for k in range(4)]
+            if None not in w and w[2] == 0x7D8903A6 and w[3] == 0x4E800420 and w[0] >> 16 == 0x3D80:
+                hi = w[0] & 0xFFFF
+                lo = w[1] & 0xFFFF
+                if w[1] >> 16 == 0x398C:
+                    return ((hi << 16) + (lo - 0x10000 if lo & 0x8000 else lo)) & 0xFFFFFFFF
+                if w[1] >> 16 == 0x618C:
+                    return (hi << 16) | lo
+            return t
+
+        def our_follow(t):
+            off = t - base
+            if 0 <= off <= len(code) - 16:
+                w = struct.unpack_from(">4I", code, off)
+                if w[2] == 0x7D8903A6 and w[3] == 0x4E800420 and w[0] >> 16 == 0x3D80 and w[1] >> 16 == 0x398C:
+                    lo = w[1] & 0xFFFF
+                    return (((w[0] & 0xFFFF) << 16) + (lo - 0x10000 if lo & 0x8000 else lo)) & 0xFFFFFFFF
+            return t
+
+        diffs = 0
+        for p in range(0, size - size % 4, 4):
+            mine = struct.unpack_from(">I", code, p)[0]
+            theirs = lmem.get(base + p)
+            if theirs is None:
+                # padding between sections (ld places nothing there): ours must be zero
+                if mine != 0:
+                    if diffs < 5:
+                        print("group %d: +%#x ours %08x, nothing in ld's" % (g, p, mine))
+                    diffs += 1
+                continue
+            if mine == theirs:
+                continue
+            d1 = branch_dest(code, base, p, our_follow)
+            d2 = branch_dest(struct.pack(">I", theirs), base + p, 0, ld_follow) if (theirs >> 26) in (16, 18) else None
+            if d1 is not None and d1 == d2 and (mine & 0xFC000003) == (theirs & 0xFC000003):
+                continue
+            if diffs < 5:
+                print("group %d: +%#x ours %08x ld %08x (%s / %s)" % (g, p, mine, theirs, d1, d2))
+            diffs += 1
+        print("group %d: %d bytes, %d words differ" % (g, size, diffs), flush=True)
+        return 1 if diffs else 0
+
+
 def cmd_verify(a):
     build, nslots, ngroups, groups = read_list(a.list)
     objs = objects(a.objdir)
@@ -338,86 +423,10 @@ def cmd_verify(a):
     # where the console puts groups: the region's start (in reach of the XEX's code once paging has shrunk it, so ld
     # links calls directly where ours go through trampolines)
     base = image.get("u360_page_region", 0x8C000000)
-    bad = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        for g in picks:
-            code, funcs = load_like_console(pak, g, base)
-            e = Elf(objs[g])
-            # the XEX's symbols, less the group's own (a function with a stub is called directly inside its group, as
-            # the packer resolves it; a script's assignment would override the object's definition)
-            own = set(x["name"] for x in e.syms if x["shndx"] != 0 and x["name"])
-            syms = os.path.join(tmp, "image.ld")
-            with open(syms, "w") as f:
-                for n, v in image.items():
-                    if n not in own and re.match(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$", n):
-                        f.write("%s = 0x%08x;\n" % (n, v))
-            lbase, size = layout(e)
-            # ld: the object's sections in the same order at base, the XEX's symbols defined absolutely
-            script = os.path.join(tmp, "g.ld")
-            with open(script, "w") as f:
-                f.write("SECTIONS {\n . = 0x%08x;\n" % base)
-                for i in sorted(lbase, key=lambda i: lbase[i]):
-                    s = e.sh[i]
-                    f.write(" . = 0x%08x;\n .s%d : { *(%s) }\n" % (base + lbase[i], i, s["sname"]))
-                f.write(" .stubs : { *(.text.*stub*) *(.branch_lt) *(.glink) }\n /DISCARD/ : { *(.comment) *(.gnu.attributes) }\n}\n")
-            out = os.path.join(tmp, "g.elf")
-            r = subprocess.run([a.ld, "-o", out, "-T", script, syms, objs[g], "--no-warn-mismatch", "-e", "0",
-                                "--no-relax"], capture_output=True, text=True)
-            if r.returncode != 0:
-                print("group %d: ld: %s" % (g, (r.stderr or r.stdout).strip()[:400]))
-                bad += 1
-                continue
-            le = Elf(out)
-            lmem = {}
-            for s in le.sh:
-                if s["flags"] & SHF_ALLOC and s["type"] == SHT_PROGBITS:
-                    for k in range(0, s["size"], 4):
-                        lmem[s["addr"] + k] = struct.unpack_from(">I", le.data, s["off"] + k)[0]
-
-            def ld_follow(t):
-                # ld's long-branch stub: lis r12,hi; addi r12,r12,lo; mtctr r12; bctr (or lis/ori)
-                w = [lmem.get(t + 4 * k) for k in range(4)]
-                if None not in w and w[2] == 0x7D8903A6 and w[3] == 0x4E800420 and w[0] >> 16 == 0x3D80:
-                    hi = w[0] & 0xFFFF
-                    lo = w[1] & 0xFFFF
-                    if w[1] >> 16 == 0x398C:
-                        return ((hi << 16) + (lo - 0x10000 if lo & 0x8000 else lo)) & 0xFFFFFFFF
-                    if w[1] >> 16 == 0x618C:
-                        return (hi << 16) | lo
-                return t
-
-            def our_follow(t):
-                off = t - base
-                if 0 <= off <= len(code) - 16:
-                    w = struct.unpack_from(">4I", code, off)
-                    if w[2] == 0x7D8903A6 and w[3] == 0x4E800420 and w[0] >> 16 == 0x3D80 and w[1] >> 16 == 0x398C:
-                        lo = w[1] & 0xFFFF
-                        return (((w[0] & 0xFFFF) << 16) + (lo - 0x10000 if lo & 0x8000 else lo)) & 0xFFFFFFFF
-                return t
-
-            diffs = 0
-            for p in range(0, size - size % 4, 4):
-                mine = struct.unpack_from(">I", code, p)[0]
-                theirs = lmem.get(base + p)
-                if theirs is None:
-                    # padding between sections (ld places nothing there): ours must be zero
-                    if mine != 0:
-                        if diffs < 5:
-                            print("group %d: +%#x ours %08x, nothing in ld's" % (g, p, mine))
-                        diffs += 1
-                    continue
-                if mine == theirs:
-                    continue
-                d1 = branch_dest(code, base, p, our_follow)
-                d2 = branch_dest(struct.pack(">I", theirs), base + p, 0, ld_follow) if (theirs >> 26) in (16, 18) else None
-                if d1 is not None and d1 == d2 and (mine & 0xFC000003) == (theirs & 0xFC000003):
-                    continue
-                if diffs < 5:
-                    print("group %d: +%#x ours %08x ld %08x (%s / %s)" % (g, p, mine, theirs, d1, d2))
-                diffs += 1
-            if diffs:
-                bad += 1
-            print("group %d: %d bytes, %d words differ" % (g, size, diffs))
+    global VERIFY
+    VERIFY = (a, objs, pak, image, base)    # (the workers are forks: they share it)
+    with multiprocessing.get_context("fork").Pool(max(1, a.jobs)) as pool:
+        bad = sum(pool.imap_unordered(verify_group, picks))
     print("page_pack verify: %d of %d groups checked, %d with differences" % (len(picks), ngroups, bad))
     if bad:
         sys.exit(1)
@@ -442,6 +451,7 @@ def main():
     p.add_argument("--list", required=True)
     p.add_argument("--groups", type=int, default=40)
     p.add_argument("--ld", default="powerpc-xsdk-elf-ld")
+    p.add_argument("--jobs", type=int, default=6)
     a = ap.parse_args()
     {"extern": cmd_extern, "pack": cmd_pack, "verify": cmd_verify}[a.cmd](a)
 
