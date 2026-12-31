@@ -143,8 +143,8 @@ endif()
 target_link_libraries(cult360 PRIVATE u360_player "${VULKAN4XENON}/build/libvulkan4xenon.a")
 set_property(TARGET cult360 APPEND PROPERTY LINK_DEPENDS "${VULKAN4XENON}/build/libvulkan4xenon.a")
 target_link_options(cult360 PRIVATE "-Wl,--gc-sections,--no-warn-execstack,-Map,${CMAKE_CURRENT_BINARY_DIR}/cult360.map")
-# Big blocks from the kernel's pages, given back whole (big_alloc.c).
-target_link_options(cult360 PRIVATE "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc")
+# Big blocks from the kernel's pages, given back whole; newlib's heap with a cap on its address space (big_alloc.c).
+target_link_options(cult360 PRIVATE "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=sbrk")
 # The runtime's waits, sleeps and file calls pass through main.cpp, which marks
 # and counts them in the log's heartbeat.
 target_link_options(cult360 PRIVATE "-Wl,--wrap=srt_clock_wait_until,--wrap=srt_plat_sleep_ns"

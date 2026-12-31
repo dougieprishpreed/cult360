@@ -9,11 +9,13 @@
  * block (its buffers are small), and a block this file did not make goes
  * to newlib's free. Without the kernel's pages (address space gone) a big
  * block comes from the heap as before. */
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include <xsdk/kernel.h>
+#include <xsdk/log.h>
 
 void* __real_malloc(size_t n);
 void __real_free(void* p);
@@ -126,4 +128,74 @@ void* __wrap_realloc(void* p, size_t n) {
     memcpy(q, p, n < had ? n : had);
     __wrap_free(p);
     return q;
+}
+
+/* newlib's heap with a cap on its address space (the link wraps sbrk, which
+ * newlib's _sbrk_r calls; from Spire360's xsdk/big_alloc.c). xsdk's own sbrk
+ * reserves as much address space as the title has memory free at the first
+ * malloc, before the player's linear memory is reserved: with never-run code
+ * paged out of the XEX (build 47 on) that is 422 MB of the title's 767, and
+ * the linear memory got 320 MB of the 448 it asks for. Run 16 stopped there:
+ * 309 MB in use, the collector's next 16 MB block refused, an
+ * OutOfMemoryException with 93 MB free. The host's own heap uses 10 MB; big
+ * blocks take the kernel's pages (above). */
+enum { SBRK_MAX = 128u << 20, SBRK_COMMIT = 64 * 1024 };
+static uintptr_t s_base, s_end, s_break, s_committed;
+
+size_t spire_sbrk_reserved(void) { return (size_t)(s_end - s_base); }
+
+static int sbrk_reserve(void) {
+    MM_QUERY_STATISTICS_RESULT st;
+    memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    if (!NT_SUCCESS(MmQueryStatistics(&st))) return 0;
+    uint32_t size = st.title.available_pages * 4096u;
+    if (size > SBRK_MAX) size = SBRK_MAX;
+    size = (size + SBRK_COMMIT - 1) & ~(uint32_t)(SBRK_COMMIT - 1);
+    void* base = NULL;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_RESERVE, PAGE_READWRITE, 0))) return 0;
+    s_base = s_break = s_committed = (uintptr_t)base;
+    s_end = s_base + size;
+    return 1;
+}
+
+void* __wrap_sbrk(ptrdiff_t increment) {
+    if (!s_base && !sbrk_reserve()) {
+        errno = ENOMEM;
+        return (void*)-1;
+    }
+    if (increment < 0 && 0 - (uintptr_t)increment > s_break - s_base) {
+        errno = EINVAL;
+        return (void*)-1;
+    }
+    if (increment > 0 && (uintptr_t)increment > s_end - s_break) {
+        errno = ENOMEM;
+        return (void*)-1;
+    }
+    uintptr_t next = s_break + increment;
+    if (next > s_committed) {
+        void* base = (void*)s_committed;
+        uint32_t size = (uint32_t)((next - s_committed + SBRK_COMMIT - 1) & ~(uintptr_t)(SBRK_COMMIT - 1));
+        NTSTATUS status = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+        if (!NT_SUCCESS(status)) {
+            xsdk_log_write("sbrk: NtAllocateVirtualMemory(commit) failed: 0x%08X", (unsigned)status);
+            errno = ENOMEM;
+            return (void*)-1;
+        }
+        s_committed += size;
+    }
+    /* newlib's trim: the pages past the new top go back */
+    uintptr_t kept = (next + SBRK_COMMIT - 1) & ~(uintptr_t)(SBRK_COMMIT - 1);
+    if (kept < s_committed) {
+        void* base = (void*)kept;
+        uint32_t size = (uint32_t)(s_committed - kept);
+        if (!NT_SUCCESS(NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0))) {
+            errno = ENOMEM;
+            return (void*)-1;
+        }
+        s_committed = kept;
+    }
+    void* old = (void*)s_break;
+    s_break = next;
+    return old;
 }

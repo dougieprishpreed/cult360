@@ -1167,7 +1167,9 @@ namespace Cult360.Player
             }
         }
 
-        const int ItemSlots = 46;   // 45: the logo effect's sixteenth value (u360_imports.c)
+        // 45: the logo effect's sixteenth value; 46: a UGUI mask's stencil state; from 47 the particle shader's (u360_imports.c)
+        const int ItemSlots = 47 + ParticleFx.Slots;
+        static readonly Func<Texture, int> textureIds = TextureId;
         static readonly int shadowTex = ShaderProps.Id("_ShadowTex"), skyGlowTex = ShaderProps.Id("_SkyGlowTex");
         static readonly int rayT = ShaderProps.Id("t"), rayWidth = ShaderProps.Id("textureWidth"), raySpeed = ShaderProps.Id("textureSpeed");
 
@@ -1182,8 +1184,8 @@ namespace Cult360.Player
             // a playing video's target: its frame instead (NVideoPlayer.FrameFor)
             var itTex = it.Texture is RenderTexture vrt && NVideoPlayer.FrameFor(vrt) is Texture vf ? vf : it.Texture;
             if (it.Effect < 0 && itTex is RenderTexture irt && !Effects.WasDrawn(irt)) return;   // never drawn into: transparent
-            bool clipped = MaskClip(it, out var clip, out bool stencilOnly);
-            if (stencilOnly) return;
+            bool clipped = MaskClip(it, out var clip, out bool stencilOnly, out uint test, out uint write);
+            if (stencilOnly && write == 0) return;
             int tex = -1;
             if (itTex != null && (tex = TextureId(itTex)) < 0) return;   // not drawable
             if (Clock.FrameCount <= NAnimator.WindowUntil && it.Name.StartsWith("Cuphead ["))
@@ -1205,8 +1207,19 @@ namespace Cult360.Player
             float gamma = Gamma;
             if (mode == 39 && ScreenOverlay && gamma < 0.999f) mode = 49;
             var tint = it.Tint;
-            bool blend = mode >= 1 && mode <= 3;
             var f = (float*)a;
+            a[46] = (int)test;
+            if (write != 0)
+            {
+                // a mask's own draw: the stencil alone, where the graphic is not clear (mask.frag: its texel times its
+                // vertex's alpha against the tint's), then the graphic itself if it shows (Mask.showMaskGraphic)
+                a[46] = (int)write;
+                float ta = tint.a;
+                if (ta > 0.002f) DrawMaskItem(it, a, f, tex, clipped, clip, mode == (uint)Effects.Sdf ? 0.5f : Math.Max(1f / 255f, 0.001f / ta));
+                if (stencilOnly) return;
+                a[46] = (int)test;
+            }
+            bool blend = mode >= 1 && mode <= 3;
             a[26] = a[27] = -1;
             f[28] = f[29] = f[30] = 0f;
             f[45] = 0f;
@@ -1218,7 +1231,12 @@ namespace Cult360.Player
                 f[29] = ms.Floats.TryGetValue(rayWidth, out var rw) ? rw : 1f;
                 f[30] = ms.Floats.TryGetValue(raySpeed, out var rs) ? rs : 0f;
             }
-            if (mode >= Effects.KnightGlow)
+            if (mode == Effects.Particle)
+            {
+                if (!ParticleFx.Fill(ms, a + 47, textureIds)) return;
+                for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = 0f;
+            }
+            else if (mode >= Effects.KnightGlow)
             {
                 var p = it.Effect >= 0 ? it.P : effectParams;
                 if (it.Effect < 0) Effects.Params(it, (int)mode, p);
@@ -1237,6 +1255,7 @@ namespace Cult360.Player
             f[16] = it.A00; f[17] = it.A01; f[18] = it.B0; f[19] = it.A10; f[20] = it.A11; f[21] = it.B1;
             f[22] = clip.x; f[23] = clip.y; f[24] = clip.z; f[25] = clip.w;
             a[31] = it.SpriteStencil | (Icalls.PointFiltered(it.Texture) ? 256 : 0);   // bit 8: sampled nearest (u360_item.filter)
+            if (mode == Effects.Particle && it.Texture != null) a[31] |= Icalls.RepeatBits(it.Texture) << 9;   // 9 and 10: repeats (its trails scroll)
             a[44] = it.Key;
             fixed (int* tri = it.Triangles)
             fixed (Vector2* p = pos)
@@ -1269,17 +1288,63 @@ namespace Cult360.Player
             DrawItem(a);
         }
 
-        // UGUI masks: a mask's graphic writes the stencil (its children test it;
-        // a "pop" after them writes it back), and the console has no stencil
-        // here, so the stencil values are kept as nested screen rectangles and
-        // an item that tests one is clipped to it: exact for rectangular masks,
-        // which is what UGUI's Mask on an Image mostly is (the results board's
-        // banner wipe). The stack is per view, innermost last: (value, x0 y0 x1 y1).
-        static readonly List<(int value, Vector4 rect)> masks = new List<(int, Vector4)>();
-
-        static bool MaskClip(RenderList.Item it, out Vector4 clip, out bool stencilOnly)
+        /// <summary>A mask graphic's stencil draw (mode 7), cutoff the alpha under which it writes nothing.</summary>
+        static void DrawMaskItem(RenderList.Item it, int* a, float* f, int tex, bool clipped, Vector4 clip, float cutoff)
         {
-            clip = default; stencilOnly = false;
+            var pos = it.Screen ?? it.Local;
+            a[0] = tex; a[1] = 7;
+            f[2] = f[3] = f[4] = 1f; f[5] = Math.Min(1f, cutoff);
+            a[6] = (it.Screen == null ? 2 : 0) | (clipped ? 4 : 0);
+            f[7] = 1f;
+            a[9] = it.Triangles.Length; a[11] = pos.Length; a[13] = it.Uv?.Length ?? 0; a[15] = it.Colors?.Length ?? 0;
+            f[16] = it.A00; f[17] = it.A01; f[18] = it.B0; f[19] = it.A10; f[20] = it.A11; f[21] = it.B1;
+            f[22] = clip.x; f[23] = clip.y; f[24] = clip.z; f[25] = clip.w;
+            a[26] = a[27] = -1;
+            f[28] = f[29] = f[30] = 0f;
+            a[31] = 0;
+            for (int k = 32; k < 46; k++) a[k] = 0;
+            fixed (int* tri = it.Triangles)
+            fixed (Vector2* p = pos)
+            fixed (Vector2* uv = it.Uv)
+            fixed (Color32* c = it.Colors)
+            {
+                a[8] = (int)tri; a[10] = (int)p; a[12] = (int)uv; a[14] = (int)c;
+                DrawItem(a);
+            }
+        }
+
+        // UGUI masks: a mask's graphic writes the stencil, its children test it, a "pop" after them writes it back. The
+        // stencil values are kept as nested screen rectangles and an item that tests one is clipped to it, which is all
+        // there is to do for an untextured upright rectangle. Any other mask (a round one: the loading ring's, whose
+        // square showed) is drawn into the console's stencil and tested there too. The stack is per view, innermost
+        // last: (value, x0 y0 x1 y1, drawn into the stencil).
+        static readonly List<(int value, Vector4 rect, bool drawn)> masks = new List<(int, Vector4, bool)>();
+
+        // U360_UI_STENCIL's word (u360_host.h): Unity's CompareFunction and StencilOp are Vulkan's plus one, and the same for keep, zero, replace
+        static uint StencilWord(int comp, int op, int rf, int read, int write) =>
+            0x80u | (uint)(comp - 1) | (uint)op << 3 | (uint)(rf & 255) << 8 | (uint)(read & 255) << 16 | (uint)(write & 255) << 24;
+
+        // U360_TRACE_MASKS=1: each mask's first draw, and what is hidden for want of one
+        static readonly bool traceMasks = Environment.GetEnvironmentVariable("U360_TRACE_MASKS") == "1";
+        static readonly HashSet<string> maskSeen = new HashSet<string>(), maskHidden = new HashSet<string>();
+
+        /// <summary>An untextured mask over an upright rectangle: clipping to its box is exact.</summary>
+        static bool BoxMask(RenderList.Item it)
+        {
+            if (it.Texture != null || it.Screen == null || it.Screen.Length != 4 || it.Triangles.Length != 6) return false;
+            var b = Bounds(it.Screen);
+            foreach (var s in it.Screen)
+                if ((Math.Abs(s.x - b.x) > 0.5f && Math.Abs(s.x - b.z) > 0.5f) || (Math.Abs(s.y - b.y) > 0.5f && Math.Abs(s.y - b.w) > 0.5f)) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Where the item is clipped by the masks around it, and its stencil state: test for its own picture, write for
+        /// a mask's (or its pop's) draw into the stencil, 0 for none; stencilOnly: nothing of it is seen.
+        /// </summary>
+        static bool MaskClip(RenderList.Item it, out Vector4 clip, out bool stencilOnly, out uint test, out uint write)
+        {
+            clip = default; stencilOnly = false; test = write = 0;
             var st = it.Stencil;   // ref, comp, op, readMask, writeMask, colorMask
             if (st == null) return false;
             int rf = st[0], comp = st[1], op = st[2];
@@ -1294,14 +1359,41 @@ namespace Cult360.Player
             else if (op == 1) value = 0;
             else if (op == 3 || op == 6) value = top + 1;
             else if (op == 4 || op == 7) value = Math.Max(0, top - 1);
+            int drawnBits = 0;   // the stencil's bits masks were drawn into (each level of UGUI's masks has a bit of its own)
+            for (int i = 0, under = 0; i < masks.Count; under |= masks[i].value, i++) if (masks[i].drawn) drawnBits |= masks[i].value & ~under;
+            int read = st[3] & drawnBits;
+            if (comp == 3 && read != 0) test = StencilWord(3, 0, rf & read, read, 0);
+            else if (comp != 3 && comp != 8 && drawnBits != 0) test = StencilWord(comp, 0, rf, st[3], 0);
+            // tests a mask that drew nothing (a radial fill at 0, a graphic out of the view): Unity's stencil is 0 there
+            if (comp == 3 && !clipped && (rf & st[3]) != 0 && it.Kind == "ui")
+            {
+                if (traceMasks && maskHidden.Add(it.Name)) Console.WriteLine($"MASK frame {Clock.FrameCount}: {it.Name} hidden, no mask of {rf & st[3]} drawn");
+                stencilOnly = true;
+                return false;
+            }
             if (value >= 0)
             {
-                while (masks.Count > 0 && masks[masks.Count - 1].value > value) masks.RemoveAt(masks.Count - 1);
+                int gone = 0;   // the levels this pop ends: their bits cleared where their graphic drew
+                while (masks.Count > 0 && masks[masks.Count - 1].value > value)
+                {
+                    var last = masks[masks.Count - 1];
+                    if (last.drawn) gone |= last.value & ~value;
+                    masks.RemoveAt(masks.Count - 1);
+                }
+                if (gone != 0) write = StencilWord(8, 1, 0, 255, gone);
                 if (value > 0 && (masks.Count == 0 || masks[masks.Count - 1].value != value) && it.Screen != null && it.Screen.Length > 0)
                 {
                     var r = Bounds(it.Screen);
                     if (clipped) r = new Vector4(Math.Max(r.x, clip.x), Math.Max(r.y, clip.y), Math.Min(r.z, clip.z), Math.Min(r.w, clip.w));
-                    masks.Add((value, r));
+                    bool drawn = op == 2 && it.Kind == "ui" && !BoxMask(it);
+                    if (drawn)
+                    {
+                        int own = value & ~top;   // this level's bit
+                        write = test != 0 ? (test & 0x00FFFFC7u) | 2u << 3 | (uint)own << 24 : StencilWord(8, 2, own, 255, own);
+                        if (test != 0) write = (write & 0xFFFF00FFu) | (uint)((rf & read) | own) << 8;
+                    }
+                    if (traceMasks && maskSeen.Add(it.Name)) Console.WriteLine($"MASK frame {Clock.FrameCount}: {it.Name} value {value}, {(drawn ? "in the stencil" : "a box")}, {it.Triangles.Length / 3} triangles, shown {st[5] != 0}");
+                    masks.Add((value, r, drawn));
                 }
             }
             stencilOnly = st[5] == 0;

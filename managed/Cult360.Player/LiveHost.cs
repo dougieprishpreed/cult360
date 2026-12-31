@@ -923,6 +923,7 @@ void main() {
                 col[i * 4] = c.r; col[i * 4 + 1] = c.g; col[i * 4 + 2] = c.b; col[i * 4 + 3] = c.a;
             }
             int mode = Effects.ModeOf(it);
+            if (mode == Effects.Particle) mode = texMode;   // drawn as a sprite here
             if (mode >= 20 && mode <= 38) { DrawPasses(it, mode, n, tex); return; }
             if (mode == Effects.Sprite || mode == Effects.LightRay) mode = texMode;   // (the light ray drawn as a sprite here)
             if (it.Texture == null && mode < Effects.KnightGlow) mode = 6;

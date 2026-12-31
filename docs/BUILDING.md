@@ -110,6 +110,10 @@ python tools\stage_console.py --to E:\Apps\cult360
   headless PC program (about 10 minutes). Check it before every console build: from Git Bash,
   `MSYS_NO_PATHCONV=1 work/console/native/host_native.exe --root work/stage_pc --frames 3000 -- run --console 1 --data /GameData --save /save`
   should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
+  To see what the console's renderer is handed, set `U360_DUMP_DRAW=work/runs/x/frames.bin:60` (every 60th frame) and
+  draw the file with `tools/draw_dump.py work/runs/x/frames.bin --out work/runs/x`: sprites, canvas graphics with their
+  masks, text and the game's particle shader, not the meshes the GPU transforms. `U360_TRACE_MASKS=1` in the guest's
+  environment prints each canvas mask once, and what stays hidden because its mask drew nothing.
 - `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
   `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB). The build runs in a memory
   limit of 12 GB, since other projects share the distro (`--no-cap` for one without systemd). With paged code it also

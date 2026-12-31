@@ -74,6 +74,37 @@ static void close_one(u360_video* s) {
     memset(s, 0, sizeof(*s));
 }
 
+/* A frame as opaque RGBA (BT.601, the numbers of plm_frame_to_rgba). pl_mpeg's own leaves the alpha bytes as they were,
+ * 0 in the guest's new array: every video was drawn wholly transparent (the Devolver logo black through run 16), where
+ * the PC previews' ffmpeg writes 255. A pixel is one 32-bit store. */
+static U32 rgba_pixel(int y, int r, int g, int b) {
+    r += y; g = y - g; b += y;
+    if ((unsigned)r > 255u) r = r < 0 ? 0 : 255;
+    if ((unsigned)g > 255u) g = g < 0 ? 0 : 255;
+    if ((unsigned)b > 255u) b = b < 0 ? 0 : 255;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return ((U32)r << 24) | ((U32)g << 16) | ((U32)b << 8) | 255u;
+#else
+    return (U32)r | ((U32)g << 8) | ((U32)b << 16) | 0xFF000000u;
+#endif
+}
+static void frame_rgba(const plm_frame_t* f, U8* dest, int stride) {
+    int cols = (int)f->width >> 1, rows = (int)f->height >> 1, yw = (int)f->y.width, cw = (int)f->cb.width, row, col;
+    for (row = 0; row < rows; row++) {
+        const U8 *y0 = f->y.data + row * 2 * yw, *y1 = y0 + yw, *crp = f->cr.data + row * cw, *cbp = f->cb.data + row * cw;
+        U8 *d0 = dest + row * 2 * stride, *d1 = d0 + stride;
+        for (col = 0; col < cols; col++, y0 += 2, y1 += 2, d0 += 8, d1 += 8) {
+            int cr = crp[col] - 128, cb = cbp[col] - 128;
+            int r = (cr * 104597) >> 16, g = (cb * 25674 + cr * 53278) >> 16, b = (cb * 132201) >> 16;
+            /* (the guest's array: on a word boundary) */
+            ((U32*)d0)[0] = rgba_pixel(((y0[0] - 16) * 76309) >> 16, r, g, b);
+            ((U32*)d0)[1] = rgba_pixel(((y0[1] - 16) * 76309) >> 16, r, g, b);
+            ((U32*)d1)[0] = rgba_pixel(((y1[0] - 16) * 76309) >> 16, r, g, b);
+            ((U32*)d1)[1] = rgba_pixel(((y1[1] - 16) * 76309) >> 16, r, g, b);
+        }
+    }
+}
+
 /* video_open(path, length, info): a converted video's handle, or -1; info gets width, height, frames, fps x 1000.
  * The guest's "/" is the runtime's root folder (as ogg_open's clips). */
 U32 i4_u36010_videoX5Fopen(wasmModuleInstance* inst, U32 path, U32 len, U32 info) {
@@ -139,7 +170,7 @@ U32 i4_u36011_videoX5Fframe(wasmModuleInstance* inst, U32 h, U32 index, U32 rgba
         s->next++;
     }
     if (s->last == NULL) return 0;
-    plm_frame_to_rgba(s->last, srt_mem_ptr(rgba), s->w * 4);
+    frame_rgba(s->last, srt_mem_ptr(rgba), s->w * 4);
     return s->next - 1 == want ? 1 : 0;
 }
 

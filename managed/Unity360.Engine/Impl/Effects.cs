@@ -89,6 +89,8 @@ namespace Unity360.Engine
         /// </summary>
         public const int Logo = 51;
         public const int ParamCountMax = 16;
+        /// <summary>COTL/FX_ParticleMaster_A and its UI twin on a canvas or a 2D camera (its values: ParticleFx).</summary>
+        public const int Particle = 52;
 
         static readonly Dictionary<string, int> passModes = new Dictionary<string, int>
         {
@@ -129,6 +131,7 @@ namespace Unity360.Engine
             else if (shader == "Cuphead/Sprites/FastBlurSprites") mode = BlurSprite;
             else if (passModes.TryGetValue(shader, out int pm)) mode = pm;
             else if (shader == "LogoDesaturate_ScreenSpace") mode = Logo;
+            else if (shader.StartsWith("COTL/FX_ParticleMaster_A", StringComparison.Ordinal)) mode = Particle;
             modes[sh] = mode;
             return mode;
         }

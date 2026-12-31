@@ -550,6 +550,8 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     int tex;
     u360_item* it;
     unsigned mode;
+    float fx_colour[4];
+    int fx_data = 0;
     const mesh3d* m = NULL;
     /* sprites' and canvas meshes' own vertices */
     U32 own_n = 0, own_tris = 0;
@@ -567,6 +569,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     cull = le32(p + 156);
     vtx_poly = lef(p + 172);   /* PS1Shader's depth offset factor (0: none) */
     if (!(vtx_poly > 0.0f && vtx_poly < 64.0f)) vtx_poly = 0.0f;
+    if ((flags & 32768) && !srt_mem_ok(args, (52 + FX_SLOTS) * 4)) return;
     if (flags & 32) { sdf_scale = lef(p + 160); sdf_du = lef(p + 164); sdf_dv = lef(p + 168); }
     else if (lef(p + 176) > 0.0f) for (k = 0; k < 4; k++) fill[k] = lef(p + (k < 3 ? 160 + k * 4 : 176));
     fold_view_rect(mvp);
@@ -591,7 +594,9 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     if (count == 0) return;
     if (!draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + 1, sizeof(u360_item))) return;
     /* 45: blended and writing depth (flags 512: a material's _ZWrite 1 with alpha blending) */
-    mode = (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
+    /* 32768: the particle shader (slots 52 on: fx_read), drawn from vertices made here: its four textures leave no
+     * descriptor set for the GPU meshes' constants */
+    mode = (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
          : (flags & 4) ? ((flags & 1024) ? 46u : (flags & 512) ? 45u : 41u) : (flags & 16384) ? 50u : (flags & 2) ? 42u : 40u;
     if (mode != 42) fill[0] = fill[1] = fill[2] = fill[3] = 0.0f;
     if (mode == 50 && !(flags & 2)) cutoff = 0.0f;   /* meshcut.frag: nothing cut */
@@ -599,7 +604,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     if (check3d < 0) check3d = getenv("U360_CHECK3D") && *getenv("U360_CHECK3D") == '1';
 #endif
     /* SDF text's edge and sharpness ride on its vertices (below); culling only for the modes with culling pipelines */
-    if (m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50)) {
+    if (mode < 52 && m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50)) {
         /* the GPU's draw: the mesh, its index range and its constants (u360_mesh.vert) */
         float* b;
         int env = env_block(snap);
@@ -681,6 +686,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     it->first = draw_vert3d_count;
     it->x0 = 1.0f; it->x1 = 0.0f;   /* no box: drawn wherever it lands */
     it->textures[0] = it->textures[1] = -1;
+    if (mode >= 52) {
+        int at = fx_read(p + 208, fx_colour, &fx_data);
+        if (at < 0) { draw_item_count--; return; }
+        it->block = (unsigned)at;
+    }
     for (t = 0; t < count; t += 3) {
         u360_vertex3d* o = draw_verts3d + draw_vert3d_count;
         for (k = 0; k < 3; k++) {
@@ -704,7 +714,12 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
                 if ((flags & 2048) && vc) { under[0] = under[1] = under[2] = 255; under[3] = vc[3]; vc = under; }
                 vertex3d(&o[k], mvp, w, tint, flags & ~1u, snap, pp, NULL, up, vc);
             }
-            if (mode == 44) {
+            if (mode >= 52) {
+                float vc4[4];
+                int c4;
+                for (c4 = 0; c4 < 4; c4++) vc4[c4] = o[k].color[c4] / 255.0f;
+                fx_vertex(o[k].color, o[k].blend, vc4, fx_colour, fx_data);
+            } else if (mode == 44) {
                 /* meshsdf.frag: the edge, and the sharpness in quarter steps */
                 float sq = sdf_scale * 4.0f + 0.5f;
                 o[k].blend[0] = unorm8(cutoff);

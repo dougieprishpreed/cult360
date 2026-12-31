@@ -98,7 +98,20 @@ typedef struct u360_item {
     /* bit 0: sample the texture's nearest texel (its FilterMode.Point: most of CloverPit's, the PS1 look), else bilinear;
      * bits 1-2 its U and V repeat; bits 4-5 (GPU mesh items) the faces culled: 1 back, 2 front (Unity's winding) */
     unsigned filter;
+    /* UGUI's masks (a Mask's graphic writes the stencil, its children test it, a last draw puts it back): 0 none, else
+     * U360_UI_STENCIL | the compare op (bits 0-2, Vulkan's numbers) | the pass op (3-5: 0 keep, 1 zero, 2 replace) |
+     * the reference << 8 | the read mask << 16 | the write mask << 24. A mode 7 item with it writes the stencil alone. */
+    unsigned uistencil;
 } u360_item;
+#define U360_UI_STENCIL 0x80u
+
+/* Items of modes 52 (2D), 53 and 54 (3D, the second writing depth): Cult of the Lamb's COTL/FX_ParticleMaster_A
+ * shaders (particle.frag, particlepolar.frag). item.block is its place in u360_frame.fx: the gradient's, noise A's and
+ * noise B's textures (-1 none: white) and the fragment program's seven vectors (ParticleFx.cs). */
+typedef struct u360_fx {
+    int textures[3];
+    float v[28];
+} u360_fx;
 
 /* A view: its rect in its target's pixels (from the bottom left), clear (1
  * the colour, 2 depth and stencil, 4 go on in the target with what it held:
@@ -160,6 +173,8 @@ typedef struct u360_frame {
     unsigned block3d_count;
     const float* envs3d; /* U360_ENV3D floats a view's lights and fog (u360_item.env) */
     unsigned env3d_count;
+    const u360_fx* fx; /* the particle shader's draws (u360_item.block) */
+    unsigned fx_count;
     double build_ms; /* the glue's time writing it */
     unsigned loading; /* the game's loading screen, its hourglass faded in (the host may draw it again while the game is held up):
                          0 if not, else 0x80000000 | the hourglass's cycle in ms << 16 | where it is in its cycle, ms */

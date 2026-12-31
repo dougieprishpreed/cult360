@@ -960,6 +960,49 @@ static void sdf_item(u360_item* it, const U8* blend) {
     }
 }
 
+/* ---- the particle shader's draws (u360_fx) ----
+ * Read from the host's slots: three textures, 28 values, the material's colour (4), what the vertex colour carries
+ * (_DATA_NONE 0: its alpha scales the cutoff, its rgb the colour; _DATA_VCOLOR 1: r the cutoff, g the softness, b noise
+ * A's place, a the alpha; _DATA_CUSTOM 2: those from a vertex stream the particle systems here don't make, so whole). */
+#define FX_SLOTS 36
+static u360_fx* draw_fxs;
+static unsigned draw_fx_cap, draw_fx_count;
+static int fx_read(const U8* p, float* colour, int* data) {
+    u360_fx* x;
+    int k;
+    if (!draw_grow((void**)&draw_fxs, &draw_fx_cap, draw_fx_count + 1, sizeof(u360_fx))) return -1;
+    x = &draw_fxs[draw_fx_count];
+    for (k = 0; k < 3; k++) x->textures[k] = draw_texture((int)le32(p + 4 * k));
+    for (k = 0; k < 28; k++) x->v[k] = lef(p + 12 + 4 * k);
+    for (k = 0; k < 4; k++) colour[k] = lef(p + 124 + 4 * k);
+    *data = (int)le32(p + 140);
+    return (int)draw_fx_count++;
+}
+/* A vertex's colour times its draw's (vc), as particle.frag reads them. */
+static void fx_vertex(U8* color, U8* blend, const float* vc, const float* m, int data) {
+    float rgb = data == 1 ? 0.0f : 1.0f;
+    int k;
+    for (k = 0; k < 3; k++) color[k] = unorm8(m[k] * (rgb > 0.0f ? vc[k] : 1.0f));
+    color[3] = unorm8(m[3] * (data == 0 ? 1.0f : vc[3]));
+    blend[0] = data == 0 ? unorm8(vc[3]) : data == 1 ? unorm8(vc[0]) : 255;
+    blend[1] = data == 1 ? unorm8(vc[1]) : 255;
+    blend[2] = data == 1 ? unorm8(vc[2]) : 0;
+    blend[3] = 255;
+}
+static void fx_item(u360_item* it, const U8* p) {
+    u360_vertex* v = draw_verts + it->first;
+    float colour[4], vc[4];
+    int data, at = fx_read(p, colour, &data);
+    unsigned k;
+    int c;
+    if (at < 0) { it->mode = 0; return; }
+    it->block = (unsigned)at;
+    for (k = 0; k < it->count; k++, v++) {
+        for (c = 0; c < 4; c++) vc[c] = (float)v->color[c] * (float)v->blend[c] / 65025.0f;
+        fx_vertex(v->color, v->blend, vc, colour, data);
+    }
+}
+
 void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     static const U8 white[4] = { 255, 255, 255, 255 };
     const U8 *a, *tri, *pos, *uv = NULL, *col = NULL;
@@ -971,7 +1014,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     U32 key, kept_from = draw_item_count;
     double t0 = draw_now_ms();
     (void)inst;
-    if (draw_view_count == 0 || !srt_mem_ok(args, 45 * 4)) return;
+    if (draw_view_count == 0 || !srt_mem_ok(args, (47 + FX_SLOTS) * 4)) return;
     a = srt_mem_ptr(args);
     key = le32(a + 176);
     flags = le32(a + 24);
@@ -1014,11 +1057,14 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     /* mode 51 (LogoDesaturate_ScreenSpace): its last four values in slots 28-30 and 45 (ConsoleHost.HostItem) */
     for (k = 12; k < 16; k++) it->params[k] = mode == 51 ? lef(a + (k < 15 ? 112 + 4 * (k - 12) : 180)) : 0.0f;
     it->stencil = le32(a + 124) & 0xFFu;
-    it->filter = (le32(a + 124) >> 8) & 1u;   /* the stencil word's bit 8: FilterMode.Point */
+    it->filter = (le32(a + 124) >> 8) & 7u;   /* the stencil word's bit 8: FilterMode.Point, 9 and 10: U and V repeat */
+    it->uistencil = le32(a + 184);
+    it->mesh = it->block = it->env = 0;
     if (u360_cover_path != NULL) cover_mesh(it, tri, ntri, uv, nuv < npos ? nuv : npos);
     if (!clipped) {
         draw_item_unclipped(it, tri, ntri, pos, npos, uv, nuv, col, ncol, affine ? m : NULL, blend);
         if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
+        if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
         if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
         draw_build_ms += draw_now_ms() - t0;
         return;
@@ -1066,6 +1112,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     }
     draw_item_done(it);
     if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
+    if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
     if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
     draw_build_ms += draw_now_ms() - t0;
 }
@@ -1551,6 +1598,8 @@ void i4_u3608_drawX5Fend(wasmModuleInstance* inst) {
     f.block3d_count = draw_block3d_count;
     f.envs3d = draw_envs3d;
     f.env3d_count = draw_env3d_count;
+    f.fx = draw_fxs;
+    f.fx_count = draw_fx_count;
     f.build_ms = draw_build_ms;
     u360_plat_draw(&f);
     if (f.loading == 0) learn_drawn();
@@ -1568,7 +1617,7 @@ void i4_u3608_drawX5Fend(wasmModuleInstance* inst) {
     tween_gen[tween_cur]++;
     draw_view_count = draw_item_count = draw_vert_count = 0;
     draw_vert3d_count = 0;
-    draw_block3d_count = draw_env3d_count = 0;
+    draw_block3d_count = draw_env3d_count = draw_fx_count = 0;
     draw_env_cur = -1;
     draw_build_ms = 0;
 }
@@ -1619,6 +1668,7 @@ void i4_u3606_submit(wasmModuleInstance* inst, U32 data, U32 len) {
             memset(it->params, 0, sizeof(it->params));
             it->stencil = 0;
             it->filter = 0;
+            it->uistencil = it->mesh = it->block = it->env = 0;
             for (k = 0; k < n; k++) {
                 const U8* s = d + p + 28 + k * 20;
                 u360_vertex* out = &draw_verts[draw_vert_count++];
@@ -2254,7 +2304,17 @@ U32 u360_gc_grow(wasmModuleInstance* inst, U32 n, U32 align) {
     u360_growth_left = 0;
     got = wasmMemoryGrow(m, (U32)((end - old) / GC_PAGE));
     u360_growth_bare = 0;
-    if (got == (U32)-1) return 0;   /* no room: malloc tries (and fails as it did) */
+    if (got == (U32)-1) {   /* no room: malloc tries (and fails as it did) */
+        static unsigned told;
+        srt_stats st;
+        char line[200];
+        int len;
+        srt_get_stats(&st);
+        len = snprintf(line, sizeof(line), "memory: the collector's block of %u KB refused: linear memory %u MB of %u MB reserved\n",
+                       (unsigned)(n / 1024u), (unsigned)(old >> 20), (unsigned)(st.memory_capacity >> 20));
+        if (told++ < 8 && len > 0) u360_plat_log(line, (size_t)len);
+        return 0;
+    }
     if ((U64)got * GC_PAGE != old) abort();   /* the guest is single-threaded: nothing grew it meanwhile */
     gc_bare_kb += (unsigned)((end - old) / 1024u);
     if (u360_growth_left) {

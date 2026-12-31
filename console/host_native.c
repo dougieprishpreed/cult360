@@ -353,6 +353,9 @@ int u360_plat_pad(int index, u360_pad* out) {
 static FILE* dump_file;
 static FILE* dump_keys;   /* <file>.keys: "id key" for each texture as the platform got it */
 static long dump_every;
+static FILE* dump_px;     /* <file>.px: the runtime textures' pixels (fonts, videos) the dumped frames draw, as last given:
+                           * "frame id width height" u32 each, then RGBA */
+static struct { unsigned char* px; int w, h, fresh; } dump_tex[TRACE_IDS];
 
 void u360_plat_render_wait(void) {}
 
@@ -389,7 +392,7 @@ void u360_plat_draw(const u360_frame* f) {
                 for (v = 0; v < f->view_count; v++)
                     for (i = f->views[v].first_item; i < f->views[v].first_item + f->views[v].items && i < f->item_count; i++) {
                         const u360_item* it = &f->items[i];
-                        if (it->mode < 40 || it->mode > 50 || it->mesh) continue;
+                        if (it->mode < 40 || it->mode > 54 || it->mode == 51 || it->mode == 52 || it->mesh) continue;
                         if (it->first + it->count > f->vertex3d_count || it->count == 0) continue;
                         {
                             const u360_vertex3d* q = &f->vertices3d[it->first];
@@ -401,17 +404,32 @@ void u360_plat_draw(const u360_frame* f) {
         }
     }
     if (dump_file && dump_every > 0 && frame_no % dump_every == 0) {
-        unsigned head[5];
+        unsigned head[7];   /* tools/draw_dump.py reads it */
         head[0] = (unsigned)frame_no;
-        head[1] = 12 + f->view_count * (unsigned)sizeof(u360_view) + f->item_count * (unsigned)sizeof(u360_item) +
-                  f->vertex_count * (unsigned)sizeof(u360_vertex);
+        head[1] = 20 + f->view_count * (unsigned)sizeof(u360_view) + f->item_count * (unsigned)sizeof(u360_item) +
+                  f->vertex_count * (unsigned)sizeof(u360_vertex) + f->fx_count * (unsigned)sizeof(u360_fx) +
+                  f->vertex3d_count * (unsigned)sizeof(u360_vertex3d);
         head[2] = f->view_count;
         head[3] = f->item_count;
         head[4] = f->vertex_count;
-        fwrite(head, 4, 5, dump_file);
+        head[5] = f->fx_count;
+        head[6] = f->vertex3d_count;
+        fwrite(head, 4, 7, dump_file);
         fwrite(f->views, sizeof(u360_view), f->view_count, dump_file);
         fwrite(f->items, sizeof(u360_item), f->item_count, dump_file);
         fwrite(f->vertices, sizeof(u360_vertex), f->vertex_count, dump_file);
+        fwrite(f->fx, sizeof(u360_fx), f->fx_count, dump_file);
+        fwrite(f->vertices3d, sizeof(u360_vertex3d), f->vertex3d_count, dump_file);
+        for (i = 0; i < f->item_count; i++) {
+            int id = f->items[i].texture;
+            if (id >= 0 && id < TRACE_IDS && dump_px && dump_tex[id].fresh) {
+                unsigned ph[4];
+                ph[0] = (unsigned)frame_no; ph[1] = (unsigned)id; ph[2] = (unsigned)dump_tex[id].w; ph[3] = (unsigned)dump_tex[id].h;
+                fwrite(ph, 4, 4, dump_px);
+                fwrite(dump_tex[id].px, 4, (size_t)dump_tex[id].w * dump_tex[id].h, dump_px);
+                dump_tex[id].fresh = 0;
+            }
+        }
     }
     {
         unsigned drawn[64], nd = 0, cur = 0, k;
@@ -444,7 +462,8 @@ void u360_plat_draw(const u360_frame* f) {
                 draw_meshes3d++;
                 continue;
             }
-            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50) {   /* 3D items index the clip-space vertices */
+            if (it->mode >= 52 && it->mode <= 54 && it->block >= f->fx_count) { bad_lists++; return; }
+            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || it->mode == 53 || it->mode == 54) {   /* 3D items index the clip-space vertices */
                 if (it->count % 3 != 0 || it->first + it->count > f->vertex3d_count) { bad_lists++; return; }
                 draw_items++;
                 draw_vertices3d += it->count;
@@ -617,7 +636,14 @@ void u360_plat_texture_file(int id, const char* key) {
 }
 
 void u360_plat_texture_pixels(int id, int width, int height, const unsigned char* bgra) {
-    (void)bgra;
+    if (dump_px && id >= 0 && id < TRACE_IDS) {
+        size_t n = (size_t)width * height * 4;
+        unsigned char* p = (unsigned char*)realloc(dump_tex[id].px, n ? n : 1);
+        if (p) {
+            memcpy(p, bgra, n);
+            dump_tex[id].px = p; dump_tex[id].w = width; dump_tex[id].h = height; dump_tex[id].fresh = 1;
+        }
+    }
     textures_pixels++;
     if (drawn_trace) fprintf(drawn_trace, "P %d\n", id);
     if (id >= 0 && id < TRACE_IDS) {
@@ -698,7 +724,7 @@ int main(int argc, char** argv) {
     int guestc = 0, i, code;
     const char* root = ".";
     const char* wav_path = NULL;
-    unsigned memory_mb = 1024;
+    unsigned memory_mb = 448;   /* the console's reservation (console/xsdk/CMakeLists.txt, U360_MEMORY_MB): what does not fit there stops here too */
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_left = atol(argv[++i]);
@@ -740,6 +766,8 @@ int main(int argc, char** argv) {
                 static char kp[1100];
                 sprintf(kp, "%s.keys", path);
                 dump_keys = fopen(kp, "w");
+                sprintf(kp, "%s.px", path);
+                dump_px = fopen(kp, "wb");
             }
         }
     }
@@ -771,6 +799,7 @@ int main(int argc, char** argv) {
     u360_check3d_report();
     if (wav) { wav_header(wav, audio_frames); fclose(wav); }
     if (dump_file) fclose(dump_file);
+    if (dump_px) fclose(dump_px);
     u360_cover_write();
     if (drawn_trace) {
         for (i = 0; i < TRACE_IDS; i++)

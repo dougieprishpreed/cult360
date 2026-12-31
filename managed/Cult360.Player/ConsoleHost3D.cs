@@ -290,6 +290,7 @@ namespace Cult360.Player
                 k |= 1;
             if (n.Contains("Additive") || n.EndsWith("/Add", StringComparison.Ordinal)) k |= 8;
             if (n.StartsWith("TextMeshPro/Distance", StringComparison.Ordinal) || n.StartsWith("TextMeshPro/Mobile/Distance", StringComparison.Ordinal)) k |= 32;
+            if (Effects.ModeOf(s) == Effects.Particle) k |= 32768;
             shaderKind[s] = k;
             return k;
         }
@@ -385,6 +386,8 @@ namespace Cult360.Player
         static readonly bool checkHost = Environment.GetEnvironmentVariable("U360_HOST_CHECK") == "1";
         static long hostChecked; static int hostWrong;
 
+        const int MeshSlots = 52 + ParticleFx.Slots;   // from 52: the particle shader's (u360_draw3d.inc)
+
         static void Draw3D(Scene3D.Draw d, Matrix4x4 vp, int* a)
         {
             var f = (float*)a;
@@ -436,6 +439,16 @@ namespace Cult360.Player
             // one texel of its atlas through the console's clamping samplers, the LED line's scanlines (a RawImage of uv
             // height 2) one row over the letters' tops (rp06); sprites stay clamped (sprite pages)
             if (d.Texture != null && d.Kind != 1 && d.Kind != 4 && (flags & 32) == 0) flags |= Icalls.RepeatBits(d.Texture) << 7;   // 128 U, 256 V
+            var color = d.Color;
+            if ((flags & 32768) != 0)
+            {
+                if (d.Pass != 0 || d.Kind == 4 || !ParticleFx.Fill(ms, a + 52, textureIds)) flags &= ~32768;
+                else
+                {
+                    flags = 32768 | 4 | (flags & 448) | (ParticleFx.WritesDepth(ms) ? 512 : 0);
+                    if (d.Kind != 1 && d.Kind != 2) color = ParticleFx.Without(ms, color);   // (sprites' and canvas meshes' colours come without it)
+                }
+            }
             Matrix4x4 mvp;
             if (d.HasMvp) mvp = d.Mvp; else MathX.Mul(in vp, in d.World, out mvp);
             a[0] = 0; a[1] = 0; a[2] = 0; a[3] = tex;
@@ -446,7 +459,7 @@ namespace Cult360.Player
             f[22] = w.m00; f[23] = w.m01; f[24] = w.m02; f[25] = w.m03;
             f[26] = w.m10; f[27] = w.m11; f[28] = w.m12; f[29] = w.m13;
             f[30] = w.m20; f[31] = w.m21; f[32] = w.m22; f[33] = w.m23;
-            f[34] = d.Color.r; f[35] = d.Color.g; f[36] = d.Color.b; f[37] = d.Color.a;
+            f[34] = color.r; f[35] = color.g; f[36] = color.b; f[37] = color.a;
             f[38] = (d.Kind == 0 || d.Kind == 3 || d.Kind == 4) && PsxSnapped(ms) ? SnapCells(ms) : 0f;
             f[43] = (d.Kind == 0 || d.Kind == 3) && d.Pass == 0 ? PolyOffset(ms) : 0f;
             if ((flags & 32) == 0) { f[40] = d.Fill.r; f[41] = d.Fill.g; f[42] = d.Fill.b; }   // the fill (cut out draws, meshcut.frag); SDF text's own fields below
@@ -487,7 +500,7 @@ namespace Cult360.Player
                                 Unity360.Engine.Log.Line($"HOST DRAW WRONG {d.Name}: slot {i} kept {d.Host[i]:x} now {a[i]:x}");
                         if (hostChecked % 1000000 == 0) Unity360.Engine.Log.Line($"HOST DRAW {hostChecked} checked, {hostWrong} wrong");
                     }
-                    if (d.Stamp != 0)
+                    if (d.Stamp != 0 && (flags & 32768) == 0)   // (the particle shader's values move with the time)
                     {
                         d.Host ??= new int[52];
                         for (int i = 0; i < 52; i++) d.Host[i] = a[i];
@@ -542,8 +555,8 @@ namespace Cult360.Player
         {
             float* vh = stackalloc float[13];
             float* env = stackalloc float[11 + 8 * 12 + 16 + 3 + 4];   // the view-projection at 107, the snap anchor at 123, the eye and pixel angle at 126 (u360_draw3d.inc)
-            int* a = stackalloc int[ItemSlots > 52 ? ItemSlots : 52];
-            int* m = stackalloc int[52];
+            int* a = stackalloc int[ItemSlots];
+            int* m = stackalloc int[MeshSlots];
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var views = Scene3D.Build();
             long t1 = System.Diagnostics.Stopwatch.GetTimestamp();

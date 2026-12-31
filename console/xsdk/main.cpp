@@ -462,9 +462,10 @@ const size_t LOAD_ARENA = 8u << 20;
 
 // 3D items: modes 40-48, and 50 (opaque or cut out, depth tested, not written: PS1Shader's _ZWrite 0, the alarm siren);
 // their pipelines' index (9 for mode 50), -1 for other items
-static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : -1; }
+static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m == 53 || m == 54 ? (int)m - 43 : -1; }
+// (53 and 54, the game's particle shader in the scene: 10 and 11, their pipelines made when first drawn, particle3d)
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_PREMULTEX, MODE_PREMULGAMMA, MODE_LIGHTRAY,
-       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
+       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_PARTICLE, MODE_PARTICLEPOLAR, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
        MODE_GRAIN, MODE_BLUR7A, MODES };
 // The effects (items' modes 8-17, Unity360.Engine's Effects): a second
 // texture and twelve floats; the blits (from MODE_COPY) replace their target.
@@ -477,7 +478,7 @@ const signed char PIPE_MODE[20] = { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MOD
 // Sprite masks (u360_item.stencil): a pipeline per mode for drawing where the
 // stencil is 1 or more (inside) or 0 (outside); the masks' own two (add, remove).
 enum { STENCIL_NONE, STENCIL_INSIDE, STENCIL_OUTSIDE, STENCIL_TESTS, STENCIL_ADD = STENCIL_TESTS, STENCIL_REMOVE,
-       STENCIL_WRITE, STENCIL_EQUAL, STENCIL_GREATER };   // the game's stencil masks: write a value / draw where it is
+       STENCIL_WRITE, STENCIL_EQUAL, STENCIL_GREATER, STENCIL_UI };   // the game's stencil masks: write a value / draw where it is
                                                           // that value / under it
 // Blend states (Unity's factors and ops) of the game's blend and mask shaders' passes.
 enum { BLEND_PREMUL, BLEND_REPLACE, BLEND_MASK_WRITE, BLEND_MASKED0, BLEND_MASKED1, BLEND_REV_DA, BLEND_ADD_DA,
@@ -893,6 +894,12 @@ private:
     VkDescriptorPool desc_pool_;
     VkPipelineLayout pipe_layout_;
     VkPipelineLayout ray_layout_;   // the light ray: three textures, its floats for the fragment stage
+    VkPipelineLayout particle_layout_;   // the particle shader: four textures, twenty-eight floats (u360_fx)
+    VkPipeline particle3d_[2][2];        // [polar noises][writing depth]
+    VkPipeline particle3d(int polar, int zwrite);
+    bool bind_fx(VkCommandBuffer cmd, const u360_frame* f, const u360_item& it, VkDescriptorSet tset);
+    std::map<unsigned long long, VkPipeline> ui_pipes_;   // UGUI masks' pipelines: a mode (-1 a mask's own draw) and u360_item.uistencil
+    VkPipeline ui_pipeline(int mode, unsigned uistencil);
     VkPipelineLayout fx_layout_;    // the effects: two textures, twelve floats for the fragment stage
     VkShaderModule vert_;
     // 3D (Cult360): the pass-through vertex shader, its fragment shaders and pipelines
@@ -903,7 +910,9 @@ private:
     VkBuffer vbuf3d_ = VK_NULL_HANDLE;
     VkDeviceMemory vmem3d_ = VK_NULL_HANDLE;
     unsigned char* vmap3d_ = NULL;
-    VkPipeline make_pipeline3d(VkShaderModule frag, int kind, bool gpu = false, VkShaderModule vert = VK_NULL_HANDLE, int drop = 0);
+    VkPipeline make_pipeline3d(VkShaderModule frag, int kind, bool gpu = false, VkShaderModule vert = VK_NULL_HANDLE, int drop = 0,
+                               VkPipelineLayout layout = VK_NULL_HANDLE);
+    VkPipelineLayout layout_of(int mode) const;
     VkDeviceSize vring3d_ = VERTEX3D_RING;
     // GPU meshes: what of the glue's meshes (u360_mesh3d_at) has a copy where (by mesh id); the heap starts over when
     // full, once the GPU is done with every frame (mesh_gen_ then tells the copies made before from those after).
@@ -1354,6 +1363,12 @@ bool Renderer::init() {
     ray_push[1].size = 64;   // the effects' twelve floats; the logo's sixteen (item mode 51)
     pli.setLayoutCount = 2;
     if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &fx_layout_), "vkCreatePipelineLayout (effects)")) return false;
+    VkDescriptorSetLayout four[4] = { set_layout_, set_layout_, set_layout_, set_layout_ };
+    ray_push[1].size = 112;
+    pli.setLayoutCount = 4;
+    pli.pSetLayouts = four;
+    if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &particle_layout_), "vkCreatePipelineLayout (particles)")) return false;
+    memset(particle3d_, 0, sizeof(particle3d_));
     VkDescriptorPoolSize ps;
     ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     ps.descriptorCount = 4096;
@@ -1397,6 +1412,8 @@ bool Renderer::init() {
     frags_[MODE_DARK] = module(darkness_frag_spirv, DARKNESS_FRAG_SPIRV_BYTES);
     frags_[MODE_BLURSPRITE] = module(blursprite_frag_spirv, BLURSPRITE_FRAG_SPIRV_BYTES);
     frags_[MODE_LOGO] = module(logo_frag_spirv, LOGO_FRAG_SPIRV_BYTES);   // item mode 51: Cult of the Lamb's LogoDesaturate_ScreenSpace
+    frags_[MODE_PARTICLE] = module(particle_frag_spirv, PARTICLE_FRAG_SPIRV_BYTES);   // modes 52-54: COTL/FX_ParticleMaster_A
+    frags_[MODE_PARTICLEPOLAR] = module(particlepolar_frag_spirv, PARTICLEPOLAR_FRAG_SPIRV_BYTES);
     frags_[MODE_COPY] = module(copy_frag_spirv, COPY_FRAG_SPIRV_BYTES);
     frags_[MODE_DOWN4] = module(down4_frag_spirv, DOWN4_FRAG_SPIRV_BYTES);
     frags_[MODE_BLUR7] = module(blur7_frag_spirv, BLUR7_FRAG_SPIRV_BYTES);
@@ -1475,9 +1492,45 @@ bool Renderer::init() {
 // A mode's pipeline with a stencil test, made the first time a frame asks for it.
 VkPipeline Renderer::pipeline(int mode, int stencil) {
     if (!pipes_[mode][stencil])
-        pipes_[mode][stencil] = make_pipeline(frags_[mode], mode == MODE_LIGHTRAY ? ray_layout_ : mode >= FIRST_FX ? fx_layout_ : pipe_layout_,
-                                              stencil, mode >= FIRST_BLIT ? BLEND_REPLACE : BLEND_PREMUL);
+        pipes_[mode][stencil] = make_pipeline(frags_[mode], layout_of(mode), stencil, mode >= FIRST_BLIT ? BLEND_REPLACE : BLEND_PREMUL);
     return pipes_[mode][stencil];
+}
+VkPipelineLayout Renderer::layout_of(int mode) const {
+    return mode == MODE_LIGHTRAY ? ray_layout_ : mode == MODE_PARTICLE || mode == MODE_PARTICLEPOLAR ? particle_layout_
+         : mode >= FIRST_FX ? fx_layout_ : pipe_layout_;
+}
+
+// A UGUI mask's own draw (mode -1: the stencil alone, where its texel times its vertex's alpha is not clear) or a
+// draw under masks, with the stencil state its material asks for (u360_item.uistencil), made the first time.
+VkPipeline Renderer::ui_pipeline(int mode, unsigned uistencil) {
+    unsigned long long key = ((unsigned long long)(mode + 1) << 32) | uistencil;
+    std::map<unsigned long long, VkPipeline>::iterator i = ui_pipes_.find(key);
+    if (i != ui_pipes_.end()) return i->second;
+    VkPipeline pipe = make_pipeline(mode < 0 ? mask_frag_ : frags_[mode], mode < 0 ? pipe_layout_ : layout_of(mode), STENCIL_UI,
+                                    mode < 0 ? BLEND_NO_COLOR : BLEND_PREMUL, (int)uistencil);
+    ui_pipes_[key] = pipe;
+    return pipe;
+}
+
+VkPipeline Renderer::particle3d(int polar, int zwrite) {
+    VkPipeline& p = particle3d_[polar][zwrite];
+    if (!p) p = make_pipeline3d(frags_[polar ? MODE_PARTICLEPOLAR : MODE_PARTICLE], zwrite ? 5 : 1, false, VK_NULL_HANDLE, 0, particle_layout_);
+    return p;
+}
+
+// The particle shader's textures (its own, the gradient held at its ends, the two noises repeating) and values.
+bool Renderer::bind_fx(VkCommandBuffer cmd, const u360_frame* f, const u360_item& it, VkDescriptorSet tset) {
+    if (!f->fx || it.block >= f->fx_count) return false;
+    const u360_fx& x = f->fx[it.block];
+    VkDescriptorSet sets[4] = { tset, white_.set, white_.set, white_.set };
+    for (int k = 0; k < 3; ++k) {
+        Tex* t = x.textures[k] >= 0 ? sampled(x.textures[k]) : NULL;
+        if (t && t->image) sets[1 + k] = k == 0 ? t->set : variant_set(t, 6);
+        else if (x.textures[k] >= 0) return false;   // not loaded yet: not drawn, rather than white
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particle_layout_, 0, 4, sets, 0, NULL);
+    vkCmdPushConstants(cmd, particle_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 16, sizeof(x.v), x.v);
+    return true;
 }
 
 // A pass of the game's blend and mask shaders: its pipeline, made on first use
@@ -1598,6 +1651,14 @@ VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout,
         so.compareMask = 0xFF;
         so.writeMask = stencil == STENCIL_ADD || stencil == STENCIL_REMOVE || stencil == STENCIL_WRITE ? 0xFF : 0;
         so.reference = (uint32_t)ref;
+        if (stencil == STENCIL_UI) {   // UGUI's own state (u360_item.uistencil)
+            unsigned u = (unsigned)ref;
+            so.compareOp = (VkCompareOp)(u & 7u);
+            so.passOp = ((u >> 3) & 7u) == 1u ? VK_STENCIL_OP_ZERO : ((u >> 3) & 7u) == 2u ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP;
+            so.reference = (u >> 8) & 0xFFu;
+            so.compareMask = (u >> 16) & 0xFFu;
+            so.writeMask = (u >> 24) & 0xFFu;
+        }
         dss.stencilTestEnable = VK_TRUE;
         dss.front = dss.back = so;
     }
@@ -1629,7 +1690,7 @@ VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout,
 
 // The 3D pipelines: u360_vertex3d in, depth tested (LEQUAL); opaque and cut-out write depth and
 // replace, alpha blended (premultiplied over) and additive test without writing.
-VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, VkShaderModule vert, int drop) {
+VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, VkShaderModule vert, int drop, VkPipelineLayout layout) {
     VkPipelineShaderStageCreateInfo st[2];
     memset(st, 0, sizeof(st));
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1746,7 +1807,7 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
     ci.pColorBlendState = &cb;
     ci.pDepthStencilState = &dss;
     ci.pDynamicState = &ds;
-    ci.layout = gpu ? mesh_layout_ : pipe_layout_;
+    ci.layout = layout ? layout : gpu ? mesh_layout_ : pipe_layout_;
     ci.renderPass = pass_;
     VkPipeline p = VK_NULL_HANDLE;
     vk(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &ci, NULL, &p), gpu ? "vkCreateGraphicsPipelines (GPU meshes)" : "vkCreateGraphicsPipelines (3D)");
@@ -3454,6 +3515,8 @@ void Renderer::frame(const u360_frame* f) {
             load_for(it.texture);
             if (it.mode == 6 || it.mode == 17)   // the light ray's two more textures, the film grain's overlay
                 for (int k = 0; k < 2; ++k) load_for(it.textures[k]);
+            if (it.mode >= 52 && it.mode <= 54 && f->fx && it.block < f->fx_count)
+                for (int k = 0; k < 3; ++k) load_for(f->fx[it.block].textures[k]);
         }
     }
     finish_waits();
@@ -3787,6 +3850,25 @@ void Renderer::frame(const u360_frame* f) {
                     vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf3d_, &base3d);
                     vbs = 1;
                 }
+                if (mode == 53 || mode == 54) {   // the particle shader: four textures and its values, a draw of its own
+                    const float* v = f->fx && it.block < f->fx_count ? f->fx[it.block].v : NULL;
+                    VkPipeline pp = v ? particle3d(v[24] + v[25] > 0.0f ? 1 : 0, mode == 54 ? 1 : 0) : VK_NULL_HANDLE;
+                    if (!pp) continue;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pp);
+                    pushed = VK_NULL_HANDLE;
+                    use_layout(particle_layout_);
+                    bool ok = bind_fx(cmd, f, it, tset);
+                    bound = VK_NULL_HANDLE;
+                    bound_set = VK_NULL_HANDLE;
+                    pushed = VK_NULL_HANDLE;
+                    if (!ok) continue;
+                    g_memcpy(&ring3d[used3d], &f->vertices3d[it.first], it.count * sizeof(u360_vertex3d));
+                    vkCmdDraw(cmd, it.count, 1, (uint32_t)used3d, 0);
+                    ++draws;
+                    used3d += it.count;
+                    if (mode == 54) stencil_dirty = true;
+                    continue;
+                }
                 VkPipeline p3 = pipes3d_[mode3d(mode)];
                 if (p3 != bound) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p3); bound = p3; }
                 use_layout(pipe_layout_);
@@ -3845,8 +3927,18 @@ void Renderer::frame(const u360_frame* f) {
             // 51: Cult of the Lamb's LogoDesaturate_ScreenSpace (logo.frag, sixteen floats)
             int m = mode < 20 ? (int)PIPE_MODE[mode] : mode == 39 ? (int)MODE_PREMULTEX : mode == 49 ? (int)MODE_PREMULGAMMA
                   : mode == 51 ? (int)MODE_LOGO : (int)MODE_SPRITE;
+            // 52: Cult of the Lamb's COTL/FX_ParticleMaster_A_UI (particle.frag, u360_fx)
+            if (mode == 52) {
+                if (!f->fx || it.block >= f->fx_count) continue;
+                const float* v = f->fx[it.block].v;
+                m = v[24] + v[25] > 0.0f ? (int)MODE_PARTICLEPOLAR : (int)MODE_PARTICLE;
+            }
             VkPipeline pipe;
-            if (mode == 7) {   // a sprite mask: the stencil alone
+            if (it.uistencil) {   // a UGUI mask's own draw, or one under masks
+                pipe = ui_pipeline(mode == 7 ? -1 : m, it.uistencil);
+                if (!pipe) continue;
+                if (mode == 7) stencil_dirty = true;
+            } else if (mode == 7) {   // a sprite mask: the stencil alone
                 if (it.stencil != 1 && it.stencil != 2) continue;
                 pipe = mask_pipes_[it.stencil - 1];
                 stencil_dirty = true;
@@ -3870,6 +3962,22 @@ void Renderer::frame(const u360_frame* f) {
                 // three floats; the effects two and twelve).
                 flush();
                 bool ray = m == MODE_LIGHTRAY;
+                if (mode == 52) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                    pushed = VK_NULL_HANDLE;
+                    use_layout(particle_layout_);
+                    bool ok = bind_fx(cmd, f, it, tset);
+                    pushed = VK_NULL_HANDLE;
+                    bound = VK_NULL_HANDLE;
+                    bound_set = VK_NULL_HANDLE;
+                    if (!ok) continue;
+                    g_memcpy(&ring[used], &f->vertices[it.first], it.count * sizeof(u360_vertex));
+                    vkCmdDraw(cmd, it.count, 1, (uint32_t)used, 0);
+                    ++draws;
+                    used += it.count;
+                    batch_start = used;
+                    continue;
+                }
                 VkPipelineLayout layout = ray ? ray_layout_ : fx_layout_;
                 Tex* e[2];
                 for (int k = 0; k < 2; ++k) {
@@ -4094,6 +4202,7 @@ struct Recorded {
     std::vector<u360_view> views;
     std::vector<u360_item> items;
     std::vector<u360_vertex> verts;
+    std::vector<u360_fx> fx;
 };
 Recorded g_rec[RECORD];
 unsigned g_rec_count = 0, g_rec_head = 0;   // slots holding a frame, the newest frame's slot
@@ -4117,6 +4226,7 @@ void forget_loading() {
         std::vector<u360_view>().swap(g_rec[k].views);
         std::vector<u360_item>().swap(g_rec[k].items);
         std::vector<u360_vertex>().swap(g_rec[k].verts);
+        std::vector<u360_fx>().swap(g_rec[k].fx);
     }
     g_rec_count = 0;
 }
@@ -4161,6 +4271,7 @@ void record_loading(const u360_frame* f) {
     r.views.assign(f->views, f->views + f->view_count);
     r.items.assign(f->items, f->items + f->item_count);
     r.verts.assign(f->vertices, f->vertices + f->vertex_count);
+    r.fx.assign(f->fx, f->fx + f->fx_count);
     if (ahead) return;
     g_rec_head = slot;
     g_loading_screen = true;
@@ -4229,6 +4340,8 @@ void* replay_thread(void*) {
             f.item_count = (unsigned)r.items.size();
             f.vertices = r.verts.empty() ? NULL : &r.verts[0];
             f.vertex_count = (unsigned)r.verts.size();
+            f.fx = r.fx.empty() ? NULL : &r.fx[0];
+            f.fx_count = (unsigned)r.fx.size();
             f.vertices3d = NULL;
             f.vertex3d_count = 0;
             f.loading = 0x80000000u;
@@ -4508,6 +4621,7 @@ bool g_tween_off = false;
 bool g_invincible = false;
 std::vector<u360_view> g_tw_views;
 std::vector<u360_item> g_tw_items;
+std::vector<u360_fx> g_tw_fx;
 std::vector<u360_vertex> g_tw_verts;
 bool g_tw_ready = false;   // under g_gpu_lock
 unsigned g_tweens_drawn = 0;
@@ -4530,6 +4644,8 @@ static void draw_tween_locked() {
     f.view_count = (unsigned)g_tw_views.size();
     f.items = g_tw_items.empty() ? NULL : &g_tw_items[0];
     f.item_count = (unsigned)g_tw_items.size();
+    f.fx = g_tw_fx.empty() ? NULL : &g_tw_fx[0];
+    f.fx_count = (unsigned)g_tw_fx.size();
     f.vertices = g_tw_verts.empty() ? NULL : &g_tw_verts[0];
     f.vertex_count = (unsigned)g_tw_verts.size();
     f.vertices3d = NULL;
@@ -4543,6 +4659,7 @@ extern "C" void u360_plat_draw_tween(const u360_frame* n, const float* shifts) {
     GpuLock lock;
     g_tw_views.assign(n->views, n->views + n->view_count);
     g_tw_items.assign(n->items, n->items + n->item_count);
+    g_tw_fx.assign(n->fx, n->fx + n->fx_count);
     g_tw_verts.assign(n->vertices, n->vertices + n->vertex_count);
     for (unsigned i = 0; i < n->item_count; ++i) {
         float dx = shifts[2 * i], dy = shifts[2 * i + 1];
@@ -4579,6 +4696,7 @@ std::vector<u360_item> g_rt_items;
 std::vector<u360_vertex> g_rt_verts;
 std::vector<u360_vertex3d> g_rt_verts3d;
 std::vector<float> g_rt_blocks, g_rt_envs;
+std::vector<u360_fx> g_rt_fx;
 
 void* render_thread(void*) {
     xsdk_thread_move(3);   // beside the replay thread (asleep in play), off the game's core (hardware threads 0-1)
@@ -4654,6 +4772,7 @@ extern "C" void u360_plat_draw(const u360_frame* f) {
     g_rt_frame.vertices3d = rt_copy(g_rt_verts3d, f->vertices3d, f->vertex3d_count);
     g_rt_frame.blocks3d = rt_copy(g_rt_blocks, f->blocks3d, f->block3d_count * U360_BLOCK3D);
     g_rt_frame.envs3d = rt_copy(g_rt_envs, f->envs3d, f->env3d_count * U360_ENV3D);
+    g_rt_frame.fx = rt_copy(g_rt_fx, f->fx, f->fx_count);
     pthread_mutex_lock(&g_rt_lock);
     g_rt_busy = true;
     pthread_cond_broadcast(&g_rt_cond);
@@ -5151,6 +5270,12 @@ static unsigned game_stack_kb() {
     const uint32_t floor = g_stack_floor, top = g_stack_top;
     uint32_t low = g_stack_low;
     if (!floor) return 0;
+    // the player has stopped and its thread's stack is gone (run 16: after its OutOfMemoryException the heartbeat
+    // line read it and faulted, a crash report over the real one)
+    if (!MmIsAddressValid((const void*)(uintptr_t)floor) || !MmIsAddressValid((const void*)(uintptr_t)(low - 4096))) {
+        g_stack_floor = 0;
+        return (top - low) >> 10;
+    }
     for (;;) {
         uint32_t used = 0;
         for (uint32_t page = low - 4096; page >= floor && page + 16 * 4096 >= low; page -= 4096) {
@@ -5373,6 +5498,10 @@ int main() {
         }
         logf("linear memory at 0x%08X: %u MB reserved, a %u MB guard behind it; stores masked to 512 MB",
              (unsigned)base, (unsigned)(reserved >> 20), (unsigned)(guard >> 20));
+        if (reserved < ((uint32_t)U360_MEMORY_MB << 20))
+            logf("LINEAR MEMORY SHORT: %u MB of address space, not the %u MB asked for: the player stops with an "
+                 "OutOfMemoryException there, whatever memory is free (big_alloc.c, SBRK_MAX)", (unsigned)(reserved >> 20),
+                 (unsigned)U360_MEMORY_MB);
     }
     memory_mb(&f, &t);
     logf("player module ready: %u MB free", f);

@@ -912,6 +912,8 @@ namespace Unity360.Engine
         public Shader QueueKeyShader;
         /// <summary>The console host's draw flags for it (ConsoleHost3D), kept the same way.</summary>
         public int HostFlags, HostFlagsVersion = -1;
+        /// <summary>The particle shader's keywords as bits (ParticleFx), kept while Version stays.</summary>
+        public int FxFlags, FxVersion = -1;
         public Shader HostFlagsShader;
 
         static readonly ConditionalWeakTable<Material, MaterialState> states = new ConditionalWeakTable<Material, MaterialState>();
