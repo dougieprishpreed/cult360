@@ -105,6 +105,15 @@ namespace Unity360.Engine
         public static bool UnityEngine_Screen__get_fullScreen() => true;
         public static void UnityEngine_Screen__set_fullScreen(bool value) { }
         static Resolution CurrentResolution() { var r = new Resolution(); r.width = ScreenWidth; r.height = ScreenHeight; r.refreshRate = 60; return r; }
+        public static bool UnityEngine_Matrix4x4__IsIdentity_Injected(ref Matrix4x4 self) => self == Matrix4x4.identity;
+        public static float UnityEngine_Matrix4x4__GetDeterminant_Injected(ref Matrix4x4 m)
+        {
+            float a = m.m00 * m.m11 - m.m01 * m.m10, b = m.m00 * m.m12 - m.m02 * m.m10, c = m.m00 * m.m13 - m.m03 * m.m10;
+            float d = m.m01 * m.m12 - m.m02 * m.m11, e = m.m01 * m.m13 - m.m03 * m.m11, f = m.m02 * m.m13 - m.m03 * m.m12;
+            float g = m.m20 * m.m31 - m.m21 * m.m30, h = m.m20 * m.m32 - m.m22 * m.m30, i = m.m20 * m.m33 - m.m23 * m.m30;
+            float j = m.m21 * m.m32 - m.m22 * m.m31, k = m.m21 * m.m33 - m.m23 * m.m31, l = m.m22 * m.m33 - m.m23 * m.m32;
+            return a * l - b * k + c * j + d * i - e * h + f * g;
+        }
         public static void UnityEngine_Screen__get_safeArea_Injected(out Rect ret) => ret = new Rect(0, 0, ScreenWidth, ScreenHeight);
         public static int UnityEngine_Screen__get_sleepTimeout() => -1;
         public static void UnityEngine_Screen__set_sleepTimeout(int value) { }

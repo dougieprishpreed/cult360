@@ -532,6 +532,26 @@ static void gpu_vs_ref(const float* D, const float* E, const float* pos, const f
     for (i = 0; i < 4; i++) out[4 + i] = (c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i]) * (i < 3 ? 1.0f - D[43] : 1.0f);
     out[8] = D[34];
 }
+/* A GPU mesh item's vertices as the console's renderer would shade them: the mesh as it is once the frame's list is
+ * done (the renderer copies it then), u360_mesh.vert's arithmetic. For host_native's U360_DUMP_DRAW. */
+void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* out) {
+    const u360_mesh3d* m = u360_mesh3d_at(it->mesh - 1);
+    unsigned t, k;
+    memset(out, 0, it->count * sizeof(*out));
+    if (!m || it->first + it->count > m->ni || it->block >= f->block3d_count || it->env >= f->env3d_count) return;
+    for (t = 0; t < it->count; t++) {
+        const float* D = f->blocks3d + (size_t)it->block * U360_BLOCK3D;
+        const float* E = f->envs3d + (size_t)it->env * U360_ENV3D;
+        unsigned v = m->idx[it->first + t];
+        float g[9];
+        gpu_vs_ref(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, m->col ? m->col + v * 4 : NULL, g);
+        out[t].x = g[0]; out[t].y = g[1]; out[t].z = g[2]; out[t].w = g[3];
+        out[t].u = (m->uv ? m->uv[v * 2] : 0.0f) + D[38];
+        out[t].v = (m->uv ? m->uv[v * 2 + 1] : 0.0f) + D[39];
+        for (k = 0; k < 4; k++) out[t].color[k] = unorm8(g[4 + k]);
+        out[t].blend[0] = unorm8(D[36]); out[t].blend[1] = unorm8(D[37]); out[t].blend[2] = unorm8(D[42]); out[t].blend[3] = unorm8(g[8]);
+    }
+}
 static int check3d = -1;
 static double check3d_pos, check3d_col;
 static unsigned long check3d_verts, check3d_draws, check3d_snaps;

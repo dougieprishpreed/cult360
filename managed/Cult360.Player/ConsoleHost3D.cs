@@ -35,10 +35,8 @@ namespace Cult360.Player
         {
             public int Version = -1, WeightsVersion = -1;
             public int[] SubFirst, SubCount;
-            // what the last upload sent, kept while the mesh's submeshes and uvs are the same arrays (a mesh posed on
-            // the managed side keeps its source's)
-            public List<int[]> Subs; public int SubsTotal; public int[] Idx;
-            public Vector4[] UvFrom; public float[] Uv;
+            // the last upload's buffers, filled again at every new version
+            public int[] Idx; public float[] Uv;
         }
         static readonly Dictionary<int, Uploaded> uploaded = new Dictionary<int, Uploaded>();
         static float[] skinMats;
@@ -108,6 +106,10 @@ namespace Cult360.Player
             return detail > 0f ? 2048f / detail : 0f;
         }
 
+        // U360_MESH_CHECK=1: counts the uploads whose triangles changed while their number stayed the same
+        static readonly bool checkMesh = Environment.GetEnvironmentVariable("U360_MESH_CHECK") == "1";
+        static long meshUploads; static int meshReindexed;
+
         static Uploaded Upload(MeshData d)
         {
             if (!uploaded.TryGetValue(d.Id, out var u)) uploaded[d.Id] = u = new Uploaded();
@@ -116,23 +118,29 @@ namespace Cult360.Player
             int n = d.Vertices.Length;
             int total = 0;
             for (int s = 0; s < d.SubMeshes.Count; s++) total += d.SubMeshes[s].Length;
-            bool sameSubs = u.Subs != null && u.Subs.Count == d.SubMeshes.Count && u.SubsTotal == total;
-            for (int s = 0; sameSubs && s < d.SubMeshes.Count; s++) sameSubs = ReferenceEquals(u.Subs[s], d.SubMeshes[s]);
-            if (!sameSubs)
+            // Copied at every new version, as the uvs below: Mesh.SetTriangles writes a list of the same length into the
+            // array it has (MeshData.Take), so an array that is still the same one can hold other triangles. Kept by the
+            // array's identity, the Lamb's skeleton was drawn with the triangles of an earlier pose (run 17).
+            int subs = d.SubMeshes.Count, len = Math.Max(1, total);
+            var idx = u.Idx != null && u.Idx.Length == len ? u.Idx : new int[len];
+            if (u.SubFirst == null || u.SubFirst.Length != subs) { u.SubFirst = new int[subs]; u.SubCount = new int[subs]; }
+            int at = 0, moved = 0;
+            for (int s = 0; s < subs; s++)
             {
-                var idx = new int[Math.Max(1, total)];
-                u.SubFirst = new int[d.SubMeshes.Count];
-                u.SubCount = new int[d.SubMeshes.Count];
-                int at = 0;
-                for (int s = 0; s < d.SubMeshes.Count; s++)
-                {
-                    u.SubFirst[s] = at; u.SubCount[s] = d.SubMeshes[s].Length;
-                    Array.Copy(d.SubMeshes[s], 0, idx, at, d.SubMeshes[s].Length);
-                    at += d.SubMeshes[s].Length;
-                }
-                u.Idx = idx;
-                u.Subs = new List<int[]>(d.SubMeshes);
-                u.SubsTotal = total;
+                var from = d.SubMeshes[s];
+                if (checkMesh && ReferenceEquals(idx, u.Idx) && u.SubFirst[s] == at && u.SubCount[s] == from.Length)
+                    for (int i = 0; i < from.Length; i++) if (idx[at + i] != from[i]) moved++;
+                u.SubFirst[s] = at; u.SubCount[s] = from.Length;
+                Array.Copy(from, 0, idx, at, from.Length);
+                at += from.Length;
+            }
+            u.Idx = idx;
+            if (checkMesh)
+            {
+                meshUploads++;
+                if (moved > 0 && ++meshReindexed <= 20)
+                    Unity360.Engine.Log.Line($"MESH CHECK mesh {d.Id} v{d.Version}: {n} vertices, {total} indices, {moved} of them new in a list of the same length");
+                if (meshUploads % 100000 == 0) Unity360.Engine.Log.Line($"MESH CHECK {meshUploads} uploads, {meshReindexed} with new triangles in a list of the same length");
             }
             float[] uv = null;
             var u0 = d.Uv[0];
@@ -143,7 +151,7 @@ namespace Cult360.Player
                 // kept its old glyphs when the array's identity said the uvs were the same (rp06)
                 uv = u.Uv != null && u.Uv.Length == n * 2 ? u.Uv : new float[n * 2];
                 for (int i = 0; i < n; i++) { uv[i * 2] = u0[i].x; uv[i * 2 + 1] = u0[i].y; }
-                u.UvFrom = u0; u.Uv = uv;
+                u.Uv = uv;
             }
             var nrm = d.Normals != null && d.Normals.Length >= n ? d.Normals : null;
             var col = d.Colors != null && d.Colors.Length >= n ? d.Colors : null;
@@ -309,7 +317,10 @@ namespace Cult360.Player
             if (sf == null) return 0;
             int k = sf.Cutout ? 2 : 0;
             int src = sf.SrcBlend(ms), dst = sf.DstBlend(ms);
-            if (src < 0 || dst < 0 || (src == 1 && dst == 0)) return k;   // not known, or opaque
+            // opaque without a depth write (16384: mode 50): the Spriteshape ground shapes, laid over each other by their
+            // sorting orders alone: written, the shapes in one plane fought for each row of pixels (run 17's black strip)
+            if (src == 1 && dst == 0) return sf.ZWrite(ms) == 0 ? k | 16384 : k;
+            if (src < 0 || dst < 0) return k;   // not known
             k |= 4;
             if (dst == 1) k |= 8;
             else if (src == 1 && dst == 10 && PremultipliedTextures(ms)) k |= 1024;
@@ -636,7 +647,14 @@ namespace Cult360.Player
                 lastMaterial = null;
                 ScreenOverlay = rv.Target == null;
                 long te = System.Diagnostics.Stopwatch.GetTimestamp();
-                foreach (var it in rv.Items) { HostItem(it, a); uiItems++; }
+                bool onLoading = false;
+                foreach (var it in rv.Items)
+                {
+                    if (loadCover != null && rv.Target == null) LoadingItem(it, ref onLoading);
+                    HostItem(it, a);
+                    uiItems++;
+                }
+                ParticleFx.ClockSeconds = -1.0;
                 parts[4] += System.Diagnostics.Stopwatch.GetTimestamp() - te;
                 ScreenOverlay = false;
             }

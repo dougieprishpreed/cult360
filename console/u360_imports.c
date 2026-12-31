@@ -119,6 +119,8 @@ static unsigned tween_cur;
 /* A move larger than this (pixels) is a jump, not a move: not carried on (a teleport, a respawn, a new camera). */
 #define TWEEN_MAX_MOVE 96.0f
 static void tween_item(unsigned idx, U32 key, int affine, float b0, float b1);
+static void spin_items(unsigned from);
+static int draw_spin_set;   /* the items drawn now move by themselves (the loading screen's) */
 static u360_vertex* draw_verts;
 static unsigned draw_view_count, draw_view_cap, draw_item_count, draw_item_cap, draw_vert_count, draw_vert_cap;
 static double draw_build_ms;
@@ -233,7 +235,7 @@ static unsigned rm_page_count, rm_box_count, rm_target_count, rm_misses;
 static int* plat_of_player;   /* the player's texture id -> the platform's */
 static int* page_of_plat;     /* the platform's id -> remap page + 1, 0 none */
 static unsigned player_cap, plat_cap;
-static int next_plat;
+static int next_plat = U360_HOST_TEXTURES;
 
 static int grow_ints(int** p, unsigned* cap, unsigned need, int fill) {
     unsigned c = *cap, i;
@@ -1073,6 +1075,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
         if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
         if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
         if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
+        if (draw_spin_set) spin_items(kept_from);
         draw_build_ms += draw_now_ms() - t0;
         return;
     } else {
@@ -1121,6 +1124,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
     if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
     if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
+    if (draw_spin_set) spin_items(kept_from);
     draw_build_ms += draw_now_ms() - t0;
 }
 
@@ -1170,12 +1174,44 @@ static void tween_item(unsigned idx, U32 key, int affine, float b0, float b1) {
     draw_shift[2 * idx + 1] = dy;
 }
 
-/* ConsoleHost: this frame is the loading screen with its hourglass faded in (0 if not; else
- * 0x80000000 | the hourglass's cycle in ms << 16 | where it is in it, ms: u360_frame.loading). */
-static unsigned draw_loading;
+/* ConsoleHost: this frame shows the loading screen (0 if not: u360_frame.loading). */
+static unsigned draw_loading, draw_cover, draw_spin_count;
+static u360_spin draw_spins[U360_SPINS];
+static u360_spin draw_spin_next;   /* the next items', when draw_spin_set */
+static double draw_spin_at;
 void i4_u36014_loadingX5Fscreen(wasmModuleInstance* inst, U32 on) {
     (void)inst;
     draw_loading = on;
+    draw_cover = draw_spin_count = 0;
+    draw_spin_set = 0;
+    draw_spin_at = draw_now_ms();
+}
+/* The next item drawn is the loading screen's black image, over the whole screen. */
+void i4_u36013_loadingX5Fcover(wasmModuleInstance* inst) {
+    (void)inst;
+    draw_cover = draw_item_count + 1;
+}
+/* The items drawn from here on (until the next call) turn about (x, y) at rate degrees a second and their noises scroll
+ * at a0 a1 b0 b1 widths a second (u360_spin); they are given where they were age ms ago. All 0: they stand. */
+void i4_u36012_loadingX5Fspin(wasmModuleInstance* inst, F32 x, F32 y, F32 rate, F32 a0, F32 a1, F32 b0, F32 b1, F32 age) {
+    (void)inst;
+    draw_spin_next.x = x;
+    draw_spin_next.y = y;
+    draw_spin_next.rate = rate;
+    draw_spin_next.scroll[0] = a0;
+    draw_spin_next.scroll[1] = a1;
+    draw_spin_next.scroll[2] = b0;
+    draw_spin_next.scroll[3] = b1;
+    draw_spin_at = draw_now_ms() - (double)age;
+    draw_spin_set = rate != 0.0f || a0 != 0.0f || a1 != 0.0f || b0 != 0.0f || b1 != 0.0f;
+}
+/* The items one draw_item call made (none: off the screen) move. */
+static void spin_items(unsigned from) {
+    for (; from < draw_item_count && draw_spin_count < U360_SPINS; from++) {
+        u360_spin* s = &draw_spins[draw_spin_count++];
+        *s = draw_spin_next;
+        s->item = from;
+    }
 }
 
 /* ---- learned read-ahead ----
@@ -1594,6 +1630,10 @@ void i4_u3608_drawX5Fend(wasmModuleInstance* inst) {
     u360_frame f;
     (void)inst;
     f.loading = draw_loading;
+    f.cover = draw_cover > draw_item_count ? 0 : draw_cover;
+    f.spins = draw_spins;
+    f.spin_count = draw_spin_count;
+    f.spin_age_ms = draw_now_ms() - draw_spin_at;
     f.views = fold_frame(&f.view_count);
     f.items = draw_items;
     f.item_count = draw_item_count;
@@ -1990,9 +2030,10 @@ int u360_prepare(const char* root_dir, int argc, const char* const* argv, unsign
      * memory here is what the textures leave above their floor, so 64 held nothing once a scene's textures were in;
      * with the console's real budget (host_native U360_CONSOLE_MB=205) block reads by the main menu went 13,906 ->
      * 2,059 (hn66 -> hn67), 67,843 -> 55,947 by Game Biome Intro. */
-    static const char* const env[10] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
+    static const char* const env[11] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
                                         "U360_TREE_BUDGET_MB=4", "DOTNET_GCgen0size=100000", "DOTNET_GCLOHCompact=1",
                                         "U360_WHOLE_FILE_KB=0", "U360_BLOCK_BUDGET_MB=4", "U360_HOT_ROOM_MB=24",
+                                        "U360_LOAD_SLICE_MS=45",   /* the loading screen moves by itself (u360_shot.h): fewer, longer slices */
                                         "U360_PROFILE=1" };   /* the last: 0 in a quiet run, 2 in a profile run */
     srt_config cfg;
     memset(&cfg, 0, sizeof(cfg));

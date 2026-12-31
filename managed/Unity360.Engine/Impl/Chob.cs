@@ -157,7 +157,7 @@ namespace Unity360.Engine
                     unparsed = false;
                     if (budgeted && treeBytes > TreeBudget) Trim(this, TreeBudget);
                     else if (budgeted && treeBytes > TreeBudget / 4 && ChobFile.LowMemory) Trim(this, TreeBudget / 4);
-                    if (LoadPhase && DropCollectBytes > 0 && droppedSince >= DropCollectBytes && (AssetUnload.Roomy(GC.GetTotalMemory(false)) ? droppedSince >= 3 * DropCollectBytes : true))
+                    if (LoadPhase && DropCollectBytes > 0 && droppedSince >= DropCollectBytes && (AssetUnload.Roomy(GC.GetTotalMemory(false)) ? droppedSince >= 3 * DropCollectBytes : true) && !ChobFile.Ample)
                     {
                         droppedSince = 0;
                         long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1053,6 +1053,15 @@ namespace Unity360.Engine
         const int RoomyFreeMB = 100;
         /// <summary>Asked after LowMemory, which looks at the free memory.</summary>
         static bool RoomyCaches => FreeMemoryMB != null && freeSeen >= RoomyFreeMB;
+
+        /// <summary>
+        /// The console has U360_AMPLE_MB (72; 0: never) free: a load's own full collections wait. The seven of Game Biome
+        /// Intro's build and activation stopped it 1.6 s each and let go 2 to 8 of 118-148 MB (run 17); what a load drops
+        /// is mostly young, and the collector takes that itself. Below it they come as before, and the pass after the
+        /// activation always does.
+        /// </summary>
+        static readonly int AmpleMB = int.TryParse(Environment.GetEnvironmentVariable("U360_AMPLE_MB"), out var am) ? am : 72;
+        public static bool Ample => AmpleMB > 0 && FreeMemoryMB != null && FreeMemoryMB() >= AmpleMB;
         public static int LowMemoryTimes;
         public static bool LowMemory
         {

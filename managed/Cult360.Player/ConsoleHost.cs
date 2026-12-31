@@ -67,6 +67,10 @@ namespace Cult360.Player
         static extern int TexturesWaited();
         [DllImport("u360", EntryPoint = "loading_screen"), WasmImportLinkage]
         static extern void LoadingScreenFlag(uint state);
+        [DllImport("u360", EntryPoint = "loading_cover"), WasmImportLinkage]
+        static extern void LoadingCover();
+        [DllImport("u360", EntryPoint = "loading_spin"), WasmImportLinkage]
+        static extern void LoadingSpin(float x, float y, float rate, float a0, float a1, float b0, float b1, float ageMs);
         [DllImport("u360", EntryPoint = "frame_tween"), WasmImportLinkage]
         static extern int FrameTween(int on);
         [DllImport("u360", EntryPoint = "audio_queued"), WasmImportLinkage]
@@ -488,7 +492,7 @@ namespace Cult360.Player
         {
             var scripted = Inputs.Source;   // --bot / --input still drive a console run when given
             if (scripted == null) Inputs.Source = f => input;
-            // Scenes built a slice a frame, so the loading screen's hourglass keeps turning (bot
+            // Scenes built a slice a frame, so the loading screen keeps up with the load (bot
             // runs keep one-frame loads, frame for frame as before, unless U360_LOAD_SLICE_MS).
             if (scripted == null && Unity360.Engine.SceneLoader.SliceMs == 0) Unity360.Engine.SceneLoader.SliceMs = 20;
             // The host mixes (HostMixer); U360_MANAGED_MIX=1 mixes here as before (a PC check) and
@@ -758,58 +762,53 @@ namespace Cult360.Player
         /// native code transforms, clips and writes the vertices (as managed
         /// code here they were most of a world map frame on the console).
         /// </summary>
-        // SceneLoader's state, read for the host: its loading flag, and its icon (the hourglass) and fader images.
-        static System.Reflection.PropertyInfo loaderLoading;
-        static System.Reflection.FieldInfo loaderInstance, loaderIcon, loaderFader;
-        static bool loaderLooked;
+        // The loading screen (MMTransition: a black image over everything, the icon and a picture on it) as this frame has
+        // it: its black image's renderer, the icon's two images, and the clock when they were set (LoadingClock).
+        static NCanvasRenderer loadCover;
+        static NTransform loadIcon, loadIcon2;
+        static bool loadMoving;
 
         /// <summary>
-        /// The loading screen with the hourglass faded in on a black screen (SceneLoader loading, its fader
-        /// and icon opaque): the host keeps these frames and draws them again while the game is held up
-        /// (an activation's Awakes and Starts, a full collection), so the hourglass keeps turning. 0 if not;
-        /// else 0x80000000 | the hourglass animation's cycle in ms &lt;&lt; 16 (under 16384) | where it is in it, ms
-        /// (the host draws the kept frame nearest where the animation would be; 0 for the cycle if it isn't
-        /// known); 0x40000000 marks a frame recorded ahead, not shown (RecordHourglass).
+        /// The game's loading screen is up, its black image whole and its icon on it: the host draws it on a thread of its
+        /// own while the game is held up (reads, an activation's Awakes and Starts, a collection), and hands the game's
+        /// thread back at once in frames that show nothing else (console/u360_shot.h). 0 if not.
         /// </summary>
         static uint LoadingScreen()
         {
-            if (!loaderLooked)
+            loadCover = null;
+            if (!Cult360.Fixes.LoadingClock.Shown(out var cover, out var icon, out var icon2)) return 0;
+            loadCover = Objects.Of(cover.canvasRenderer) as NCanvasRenderer;
+            loadIcon = Objects.Tr(icon);
+            loadIcon2 = Objects.Tr(icon2);
+            return loadCover != null ? 0x80000000u : 0;
+        }
+
+        /// <summary>An overlay canvas's item under the loading screen, or on it: what the host is told before it is drawn.</summary>
+        static void LoadingItem(RenderList.Item it, ref bool on)
+        {
+            if (!on)
             {
-                loaderLooked = true;
-                var t = Type.GetType("SceneLoader, Assembly-CSharp");
-                const System.Reflection.BindingFlags any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
-                    | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance;
-                loaderLoading = t?.GetProperty("CurrentlyLoading", any);
-                loaderInstance = t?.GetField("_instance", any);
-                loaderIcon = t?.GetField("icon", any);
-                loaderFader = t?.GetField("fader", any);
+                if (!ReferenceEquals(it.Canvas, loadCover)) return;
+                on = true;
+                LoadingCover();
+                ParticleFx.ClockSeconds = Cult360.Fixes.LoadingClock.SetAt / (double)System.Diagnostics.Stopwatch.Frequency;
+                return;
             }
-            if (loaderLoading == null || loaderInstance == null || loaderIcon == null || loaderFader == null) return 0;
-            if (!(loaderLoading.GetValue(null) is bool loading) || !loading) return 0;
-            var inst = loaderInstance.GetValue(null) as UnityEngine.Object;
-            if (inst == null) return 0;
-            var icon = loaderIcon.GetValue(inst) as UnityEngine.UI.Graphic;
-            var fader = loaderFader.GetValue(inst) as UnityEngine.UI.Graphic;
-            // The black fader up, with the hourglass on it or none at all: King Dice's casino and the King's Leap load
-            // their rooms behind a plain black screen, which froze (its film grain and crackle stopped) until the room
-            // came; now its frames are kept and drawn again through the hold-ups as the hourglass's are.
-            if (fader == null || fader.color.a < 0.99f) return 0;
-            bool iconShown = icon != null && icon.isActiveAndEnabled;
-            if (iconShown && icon.color.a < 0.99f) return 0;
-            uint state = 0x80000000u;
-            var animator = iconShown ? icon.GetComponent<Animator>() : null;
-            if (animator != null && animator.isActiveAndEnabled)
+            NTransform about = null;
+            float rate = 0f;
+            for (var t = it.Canvas?.GameObject.Transform; t != null; t = t.Parent)
             {
-                var info = animator.GetCurrentAnimatorStateInfo(0);
-                float speed = Math.Abs(info.speed * info.speedMultiplier);
-                float cycle = speed > 0f ? info.length / speed * 1000f : 0f;
-                if (cycle >= 1f && cycle < 16384f)
-                {
-                    float at = info.normalizedTime - (float)Math.Floor(info.normalizedTime);
-                    state |= (uint)cycle << 16 | (uint)(at * cycle) & 0xFFFF;
-                }
+                if (ReferenceEquals(t, loadIcon)) { about = t; rate = Cult360.Fixes.LoadingClock.IconRate; break; }
+                if (ReferenceEquals(t, loadIcon2)) { about = t; rate = Cult360.Fixes.LoadingClock.Icon2Rate; break; }
             }
-            return state;
+            var ms = MaterialState.Of(it.Material);
+            var scroll = ms != null && Effects.ModeOf(ms.Shader) == Effects.Particle ? ParticleFx.Scroll(ms) : default;
+            bool moves = rate != 0f || scroll != default;
+            if (!moves && !loadMoving) return;
+            loadMoving = moves;
+            var at = about != null ? about.Position : default;   // an overlay canvas's place is in pixels
+            long age = System.Diagnostics.Stopwatch.GetTimestamp() - Cult360.Fixes.LoadingClock.SetAt;
+            LoadingSpin(at.x, at.y, rate, scroll.x, scroll.y, scroll.z, scroll.w, (float)(age * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
         }
 
         // The boot's hold (U360_BOOT_HOLD=0: off): the title scene's first frames run with the game's clock all
@@ -966,78 +965,10 @@ namespace Cult360.Player
             return true;
         }
 
-        // The hourglass by the clock: the game's clock runs at most 1/30 s a frame, so a slow load turned it slowly,
-        // and after a hold-up the host's frames (which go by the clock) gave way to the game's from further back
-        // (the twenty-fourth run's skips). Each loading frame shows the kept frame for where the clock says the
-        // hourglass is, and its animator is put there for the frames after (the fade out).
-        static long hourglassFrom;
-        static float hourglassAt;
-        static uint hourglassCycle;
-
         static void Draw(List<RenderList.View> views)
         {
-            uint state = LoadingScreen();
-            uint cycle = (state >> 16) & 0x3FFF;
-            if (state != 0 && cycle != 0 && !managedDraw)
-            {
-                long now = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (hourglassFrom == 0 || cycle != hourglassCycle)
-                {
-                    hourglassFrom = now;
-                    hourglassAt = (state & 0xFFFF) / (float)cycle;
-                    hourglassCycle = cycle;
-                }
-                float fraction = hourglassAt + (float)((now - hourglassFrom) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / cycle);
-                fraction -= MathF.Floor(fraction);
-                var inst = loaderInstance.GetValue(null) as UnityEngine.Object;
-                var icon = inst != null ? loaderIcon.GetValue(inst) as UnityEngine.UI.Image : null;
-                var animator = icon != null ? icon.GetComponent<Animator>() : null;
-                var sprite = animator != null ? NAnimator.SpriteAt(animator, fraction) : null;
-                if (sprite != null)
-                {
-                    if (!ReferenceEquals(icon.sprite, sprite)) { icon.sprite = sprite; Unity360.Engine.UI.WillRender(); views = RenderList.Build(); }
-                    animator.Play(0, 0, fraction);   // 0: the current state
-                    state = 0x80000000u | cycle << 16 | (uint)(fraction * cycle) & 0xFFFF;
-                }
-            }
-            else hourglassFrom = 0;
-            DrawFrame(views, state);
-            RecordHourglass(state, views);
-        }
-
-        // The hourglass's frames recorded ahead: one per slot of the host's 64 over its cycle, a few each frame
-        // from the loading screen's first. The host kept only the frames the game drew, a part of the 2.2 s
-        // cycle in a long load, and drew that part over and over (the twenty-first to twenty-third runs).
-        // Not while a scene still draws behind the fader (the one before the load, the level being held): the
-        // host keeps only the screen itself (the hourglass on black, under 24 items; main.cpp record_loading),
-        // and eight builds of the map a frame were for nothing.
-        const int HourglassSlots = 64, HourglassSlotsAFrame = 8, HourglassItems = 24;
-        static int hourglassRecorded = -1;
-
-        static void RecordHourglass(uint state, List<RenderList.View> drawn)
-        {
-            uint cycle = (state >> 16) & 0x3FFF;
-            if (state == 0 || cycle == 0) { hourglassRecorded = -1; return; }
-            if (hourglassRecorded >= HourglassSlots || managedDraw) return;
-            int items = 0;
-            foreach (var v in drawn) items += v.Items.Count;
-            if (items > HourglassItems) return;
-            if (hourglassRecorded < 0) hourglassRecorded = 0;
-            var inst = loaderInstance.GetValue(null) as UnityEngine.Object;
-            var icon = inst != null ? loaderIcon.GetValue(inst) as UnityEngine.UI.Image : null;
-            var animator = icon != null ? icon.GetComponent<Animator>() : null;
-            if (animator == null) { hourglassRecorded = HourglassSlots; return; }
-            var shown = icon.sprite;
-            for (int n = 0; n < HourglassSlotsAFrame && hourglassRecorded < HourglassSlots; n++, hourglassRecorded++)
-            {
-                float fraction = (hourglassRecorded + 0.5f) / HourglassSlots;
-                var sprite = NAnimator.SpriteAt(animator, fraction);
-                if (sprite == null) { hourglassRecorded = HourglassSlots; break; }
-                icon.sprite = sprite;
-                Unity360.Engine.UI.WillRender();
-                DrawFrame(RenderList.Build(), 0xC0000000u | cycle << 16 | (uint)(fraction * cycle));
-            }
-            icon.sprite = shown;
+            loadMoving = false;
+            DrawFrame(views, LoadingScreen());
         }
 
         /// <summary>
@@ -1083,7 +1014,7 @@ namespace Cult360.Player
         static void DrawFrame(List<RenderList.View> views, uint loading)
         {
             LoadingScreenFlag(loading);
-            // the game's own frames only (not the hourglass's recorded ones), while the level runs locked
+            // the game's own frames only (not the loading screen's), while the level runs locked
             if (tweenHost && FrameTween(tweening && loading == 0 ? 1 : 0) == 0 && tweening && loading == 0) tweenHost = false;
             if (managedDraw) { DrawManaged(views); return; }
             if (Three) { DrawFrame3D(views); return; }

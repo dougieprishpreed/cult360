@@ -67,7 +67,7 @@ cmake -S "$ROOT/console/xsdk" -B "$OUT/cmake" -G Ninja \
 # U360_OWN_ONLY=1: only the console's own sources (main.cpp, the u360 C, shaders), not the player's C: a compile
 # check while the player is translated again.
 if [ "${U360_OWN_ONLY:-0}" = 1 ]; then
-  objs="$(cd "$OUT/cmake" && ninja -t targets all | grep -oE '^[^:]*/(main\.cpp|big_alloc\.c|probe64\.c|probe64_raw\.S|u360_shaders\.c|u360_imports\.c|u360_ogg\.c|u360_pack\.c|srt_[a-z0-9_]*\.c)\.(o|obj):' | sed 's/:$//' | sort -u)"
+  objs="$(cd "$OUT/cmake" && ninja -t targets all | grep -oE '^[^:]*/(main\.cpp|big_alloc\.c|probe64\.c|probe64_raw\.S|u360_shaders\.c|u360_imports\.c|u360_ogg\.c|u360_pack\.c|u360_readahead\.c|u360_video\.c|srt_[a-z0-9_]*\.c)\.(o|obj):' | sed 's/:$//' | sort -u)"
   (cd "$OUT/cmake" && ninja -j"$JOBS" $objs)
   echo "own sources compiled"
   exit 0

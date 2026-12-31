@@ -41,6 +41,20 @@ namespace Unity360.Engine
         static float F(MaterialState ms, int id, float def) => ms.Floats.TryGetValue(id, out float v) ? v : def;
         static Vector4 ST(MaterialState ms, int id) => ms.TexST.TryGetValue(id, out var v) ? v : new Vector4(1f, 1f, 0f, 0f);
         static float Frac(float x) => x - MathF.Floor(x);
+        static float Frac(double x) => (float)(x - Math.Floor(x));
+
+        /// <summary>
+        /// At 0 or more: the noises stand where the wall clock has them at this many seconds, not the game's (the loading
+        /// screen's items, which the host moves on between the game's frames: ConsoleHost.LoadingMotion).
+        /// </summary>
+        public static double ClockSeconds = -1.0;
+
+        /// <summary>How far the material's two noises scroll a second (x and y of A, then of B).</summary>
+        public static Vector4 Scroll(MaterialState ms)
+        {
+            var na = ST(ms, noiseAId); var nb = ST(ms, noiseBId);
+            return new Vector4(na.z, na.w, nb.z, nb.w);
+        }
 
         /// <summary>
         /// The material's values into a (Slots); the draw's own colour goes with its vertices. id: a texture's number on
@@ -57,13 +71,16 @@ namespace Unity360.Engine
                 bool used = i == 0 || (i == 1 ? (k & (MulA | SubA)) != 0 : (k & (MulB | SubB)) != 0);
                 a[i] = used && ms.Textures.TryGetValue(prop, out var t) && t != null ? id(t) : -1;   // none: white, as the shader's defaults
             }
-            float time = (k & Unscaled) != 0 ? (ShaderProps.Globals.Floats.TryGetValue(unscaledTimeId, out var g) ? g : Clock.UnscaledTime)
+            float time = 0f;
+            if (ClockSeconds >= 0.0) { }   // below
+            else time = (k & Unscaled) != 0 ? (ShaderProps.Globals.Floats.TryGetValue(unscaledTimeId, out var g) ? g : Clock.UnscaledTime)
                 : Clock.Time - Clock.TimeSinceLevelLoadBase;   // _Time.y
             var p = f + 3;
             var m = ST(ms, mainTexId); var na = ST(ms, noiseAId); var nb = ST(ms, noiseBId);
             p[0] = m.x; p[1] = m.y; p[2] = m.z; p[3] = m.w;
             p[4] = na.x; p[5] = na.y; p[6] = Frac(na.z * time); p[7] = Frac(na.w * time);   // a noise's offset is its speed
             p[8] = nb.x; p[9] = nb.y; p[10] = Frac(nb.z * time); p[11] = Frac(nb.w * time);
+            if (ClockSeconds >= 0.0) { p[6] = Frac(na.z * ClockSeconds); p[7] = Frac(na.w * ClockSeconds); p[10] = Frac(nb.z * ClockSeconds); p[11] = Frac(nb.w * ClockSeconds); }
             var pt = ms.Vectors.TryGetValue(polarId, out var pv) ? pv : new Vector4(0.5f, 0.5f, 1f, 1f);
             p[12] = pt.x; p[13] = pt.y; p[14] = 2f * pt.z; p[15] = 0.159236f * MathF.Truncate(pt.w);
             p[16] = F(ms, cutoffId, 0.1f); p[17] = F(ms, smoothId, 0.1f); p[18] = F(ms, spreadId, 1f); p[19] = F(ms, offsetId, 0f);

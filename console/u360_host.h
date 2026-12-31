@@ -63,6 +63,8 @@ typedef struct u360_vertex {
 /* Render textures (what a camera or a blit drew this frame) as textures:
  * U360_RT_BASE + the engine's number for one (Effects.TargetId). */
 #define U360_RT_BASE 0x40000000
+/* The first texture ids are the host's own (the boot's loading icon: u360_shot.h); the glue numbers the game's from here. */
+#define U360_HOST_TEXTURES 16
 
 /* An item: its texture (-1 none), mode, vertices (a triangle list) and their
  * screen box (x0 > x1 when not worked out: drawn wherever it lands).
@@ -160,6 +162,14 @@ extern int u360_gpu_meshes;
  * positions (xyz, w 1 directional: xyz towards it); 8 light colours (rgb, w range). */
 #define U360_ENV3D 104   /* + 96-99 the eye and the angle a pixel spans, 100-103 the eye's clip position (PS1Shader's depth offset) */
 
+/* An item of the loading screen that moves by itself: it turns about (x, y), in pixels, rate degrees a second (towards
+ * +y from +x); its particle shader's noises scroll (u360_fx.v 6, 7 and 10, 11), scroll of their widths a second. */
+typedef struct u360_spin {
+    unsigned item;
+    float x, y, rate, scroll[4];
+} u360_spin;
+#define U360_SPINS 12
+
 typedef struct u360_frame {
     const u360_view* views;
     unsigned view_count;
@@ -176,8 +186,11 @@ typedef struct u360_frame {
     const u360_fx* fx; /* the particle shader's draws (u360_item.block) */
     unsigned fx_count;
     double build_ms; /* the glue's time writing it */
-    unsigned loading; /* the game's loading screen, its hourglass faded in (the host may draw it again while the game is held up):
-                         0 if not, else 0x80000000 | the hourglass's cycle in ms << 16 | where it is in its cycle, ms */
+    unsigned loading; /* the game's loading screen is up: 0 if not (u360_shot.h) */
+    unsigned cover;   /* its black image's item + 1 (0: not found): nothing before it shows */
+    const u360_spin* spins; /* its items that move, as they stood spin_age_ms ago */
+    unsigned spin_count;
+    double spin_age_ms;
 } u360_frame;
 
 /* The frame's draw list (valid during the call). */

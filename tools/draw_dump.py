@@ -7,8 +7,11 @@
 
 Items of the screen's views in order: sprites and canvas graphics (premultiplied over), distance-field text, UGUI's
 masks in a stencil buffer (u360_item.uistencil) and the game's particle shader (modes 52 to 54: particle.frag and
-particlepolar.frag, worked out here as they are written there). 3D items made on the CPU are drawn over each other
-without depth. Not drawn: meshes the GPU transforms, render textures' views, the other effects (drawn as sprites).
+particlepolar.frag, worked out here as they are written there). 3D items, the GPU's meshes too (u360_expand_mesh), go
+through a depth buffer of the console's 24-bit steps, blended or cut out as their modes say. Not drawn: render textures'
+views, the other effects (drawn as sprites). --textures takes a folder of .tex files or the console's CTEX0.PAK.
+--fights lists the pixels where two items that write depth lie within --steps depth steps of each other: they flicker
+as the view moves. --crop x0,y0,x1,y1 (rows from the top) draws that part alone.
 """
 import argparse
 import os
@@ -38,9 +41,48 @@ def frames(path):
             yield no, [np.frombuffer(f.read(n * t.itemsize), t) for n, t in ((nv, VIEW), (ni, ITEM), (nx, VERT), (nf, FX), (n3, VERT3))]
 
 
+def fnv64(key):
+    h = 0xcbf29ce484222325
+    for c in key.encode("utf-8"):
+        h = ((h ^ c) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+class Pack:
+    """The console's textures (CTEX0.PAK: tools/stage_console.py; its entries: tools/convert_console.py)."""
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        n = struct.unpack("<4s3I", self.f.read(16))[2]
+        e = np.frombuffer(self.f.read(n * 24), "<u4").reshape(n, 6)
+        self.at = {(int(a) << 32) | int(b): (int(o), int(s), int(z)) for a, b, o, s, z, _ in e}
+
+    def get(self, key):
+        import texture2ddecoder as td
+        import lz4.block
+        e = self.at.get(fnv64(key))
+        if e is None:
+            return None
+        self.f.seek(e[0])
+        d = self.f.read(e[1])
+        if e[1] != e[2]:
+            n = struct.unpack_from("<I", d)[0]
+            sizes = struct.unpack_from("<%dI" % n, d, 4)
+            at, out = 4 + 4 * n, []
+            for i, s in enumerate(sizes):
+                out.append(lz4.block.decompress(d[at:at + s], uncompressed_size=min(262144, e[2] - i * 262144)))
+                at += s
+            d = b"".join(out)
+        kind, w, h = struct.unpack_from("<3I", d, 4)
+        b = d[28:]
+        if kind != 3:
+            b = (td.decode_bc1 if kind == 1 else td.decode_bc3)(b, w, h)
+        return np.frombuffer(b, np.uint8, w * h * 4).reshape(h, w, 4)[..., [2, 1, 0, 3]]
+
+
 class Textures:
     def __init__(self, folder, keys):
         self.folder, self.mem, self.keys = folder, {}, {}
+        self.pack = Pack(folder) if folder.upper().endswith(".PAK") else None
         for line in open(keys):
             i, k = line.rstrip("\n").split(" ", 1)
             self.keys[int(i)] = k
@@ -70,7 +112,9 @@ class Textures:
         import texture2ddecoder as td
         img = None
         p = os.path.join(self.folder, self.keys.get(i, "?") + ".tex")
-        if os.path.exists(p):
+        if self.pack:
+            img = self.pack.get(self.keys.get(i, "?"))
+        elif os.path.exists(p):
             d = open(p, "rb").read()
             _, fmt, w, h, _, _ = struct.unpack("<6I", d[4:28])
             b = d[28:]
@@ -143,33 +187,41 @@ COMPARE = [lambda a, b: np.zeros_like(b, bool), np.less, np.equal, np.less_equal
            lambda a, b: np.ones_like(b, bool)]
 
 
-def draw(no, data, tx, W, H, listing):
+def draw(no, data, tx, W, H, listing, crop=None, fights=0):
     views, items, verts, fxs, verts3 = data
     screen = np.zeros((H, W, 4), np.float32)   # rows from the bottom
     stencil = np.zeros((H, W), np.uint8)
+    depth = np.ones((H, W), np.float64)
+    owner = np.full((H, W), -1, np.int32)   # the item whose depth is there
+    pairs = {}
     for vi, view in enumerate(views):
         if view["target"]:
             continue
         x0, y0 = max(0, int(view["x"])), max(0, int(view["y"]))
         x1, y1 = min(W, int(view["x"] + view["w"])), min(H, int(view["y"] + view["h"]))
+        if crop:
+            x0, y0, x1, y1 = max(x0, crop[0]), max(y0, H - crop[3]), min(x1, crop[2]), min(y1, H - crop[1])
         if view["clear"] & 1:
             screen[y0:y1, x0:x1] = [*view["rgb"], 1]
         if view["clear"] & 2:
             stencil[y0:y1, x0:x1] = 0
+            depth[y0:y1, x0:x1] = 1
+            owner[y0:y1, x0:x1] = -1
         for k in range(view["first"], view["first"] + view["items"]):
             it = items[k]
             if listing:
                 print("frame %d view %d item %d mode %d tex %s corners %d box %s ui stencil %08x" % (
                     no, vi, k, it["mode"], tx.keys.get(int(it["texture"]), it["texture"]), it["count"], [int(b) for b in it["box"]], it["uistencil"]))
-            if it["mesh"]:
-                continue
             flat = not (40 <= it["mode"] <= 50 or it["mode"] in (53, 54))
             vs = (verts if flat else verts3)[it["first"]:it["first"] + it["count"]]
             if flat:
                 pts = vs["xy"].astype(np.float64)
             else:
                 c = vs["xyzw"].astype(np.float64)
-                pts = np.stack([(c[:, 0] / c[:, 3] + 1) * W / 2, (c[:, 1] / c[:, 3] + 1) * H / 2], 1)
+                with np.errstate(all="ignore"):
+                    pts = np.stack([(c[:, 0] / c[:, 3] + 1) * W / 2, (c[:, 1] / c[:, 3] + 1) * H / 2], 1)
+                    zs = ((c[:, 2] + c[:, 3]) * 0.5) / c[:, 3]
+                    iw = 1 / c[:, 3]
             img = tx.get(int(it["texture"])) if it["texture"] >= 0 else None
             if it["texture"] >= 0 and img is None and it["mode"] < 52:
                 continue
@@ -193,6 +245,16 @@ def draw(no, data, tx, W, H, listing):
                     on &= (L > 1e-12).any(-1)
                 if not on.any():
                     continue
+                writes = it["mode"] in (40, 42, 45, 54)
+                if not flat:
+                    Z = np.round((L @ zs[t:t + 3]) * 16777215) / 16777215   # D24
+                    old = depth[ay:by, ax:bx]
+                    near = on & (np.abs(Z - old) * 16777215 <= fights) & (owner[ay:by, ax:bx] >= 0) if fights and writes else None
+                    on = on & (Z <= old) & (Z >= 0)
+                    L = L * iw[t:t + 3]   # perspective-correct
+                    L = L / L.sum(-1, keepdims=True)
+                    if not on.any() and near is None:
+                        continue
                 uv, col, bl = (L @ vs[f][t:t + 3].astype(np.float64) for f in ("uv", "color", "blend"))
                 col, bl = col / 255, bl / 255
                 S = stencil[ay:by, ax:bx]
@@ -214,11 +276,36 @@ def draw(no, data, tx, W, H, listing):
                     if it["mode"] == 5:
                         a = np.clip((c[..., 3] - bl[..., 0]) * bl[..., 1] * 63.75 + 0.5, 0, 1) * col[..., 3] * bl[..., 3]
                         out = np.dstack([col[..., :3] * a[..., None], a])
+                    elif it["mode"] == 44:
+                        a = np.clip((c[..., 3] - bl[..., 0]) * bl[..., 1] * 63.75 + 0.5, 0, 1) * col[..., 3]
+                        out = np.dstack([col[..., :3] * a[..., None], a])
                     else:
                         c = c * col * (bl if flat else 1)
                         out = np.dstack([c[..., :3] * c[..., 3:], c[..., 3]])
+                        if it["mode"] in (42, 50):
+                            keep = c[..., 3] >= bl[..., 3]
+                            on = on & keep
+                            if near is not None:
+                                near = near & keep
+                            out = np.dstack([c[..., :3] + bl[..., :3], np.ones_like(c[..., 3])])
+                        elif it["mode"] == 40:
+                            out = np.dstack([out[..., :3], np.ones_like(c[..., 3])])
+                        elif it["mode"] == 43:
+                            out[..., 3] = 0
+                if not flat and near is not None and near.any():
+                    for o, n in zip(*np.unique(owner[ay:by, ax:bx][near], return_counts=True)):
+                        if o != k:
+                            pairs[(int(o), k)] = pairs.get((int(o), k), 0) + int(n)
+                if not flat and writes:
+                    depth[ay:by, ax:bx][on] = Z[on]
+                    owner[ay:by, ax:bx][on] = k
                 D = screen[ay:by, ax:bx]
                 D[on] = (out + D * (1 - out[..., 3:]))[on]
+    for (o, k), n in sorted(pairs.items(), key=lambda x: -x[1])[:40]:
+        print("frame %d: %d pixels where items %d (%s, mode %d) and %d (%s, mode %d) lie within %d depth steps" % (
+            no, n, o, tx.keys.get(int(items[o]["texture"]), "-"), items[o]["mode"], k, tx.keys.get(int(items[k]["texture"]), "-"), items[k]["mode"], fights))
+    if crop:
+        screen = screen[H - crop[3]:H - crop[1], crop[0]:crop[2]]
     return Image.fromarray((np.clip(screen[::-1, :, :3], 0, 1) * 255 + 0.5).astype(np.uint8))
 
 
@@ -230,6 +317,9 @@ def main():
     ap.add_argument("--frames", help="comma-separated, or a-b (default: all in the file)")
     ap.add_argument("--list", action="store_true", help="each item's line")
     ap.add_argument("--no-image", action="store_true")
+    ap.add_argument("--crop", help="x0,y0,x1,y1 of the screen, from its top left")
+    ap.add_argument("--fights", action="store_true")
+    ap.add_argument("--steps", type=int, default=4)
     a = ap.parse_args()
     want = None
     if a.frames:
@@ -246,7 +336,7 @@ def main():
             print("frame", no, "views", len(data[0]), "modes", modes, "ui stencil", sum(1 for i in data[1] if i["uistencil"]))
             continue
         fn = os.path.join(a.out, "draw_%06d.png" % no)
-        draw(no, data, tx, 1280, 720, a.list).save(fn)
+        draw(no, data, tx, 1280, 720, a.list, [int(x) for x in a.crop.split(",")] if a.crop else None, a.steps if a.fights else 0).save(fn)
         print(fn)
 
 

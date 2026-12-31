@@ -110,6 +110,7 @@ namespace Unity360.Engine.Fmod
         public readonly FPlayer Context;
         public readonly bool IsEvent;
         public bool Started, Done, First = true, Releasing, Stopping;
+        bool leaving;   // stopped with a transition for it (FTransition.OnStop): the timeline goes on, through that transition
         public FVoice Voice;
         public double Age, Pos, Delay, Cutoff = -1, ReleaseAt, ReleaseTime, NextSpawn;
         float gainDb, pitchSt;
@@ -381,6 +382,10 @@ namespace Unity360.Engine.Fmod
         /// event triggers nothing more.</summary>
         public void StopAllowFadeout()
         {
+            if (leaving) return;
+            if (IsEvent && !Stopping)
+                foreach (var t in Ev.Transitions)
+                    if (t.OnStop && Pos + EPS >= t.At && Pos <= t.End + EPS) { leaving = true; return; }
             Stopping = true;
             for (int i = children.Count - 1; i >= 0; i--)
             {
@@ -453,6 +458,7 @@ namespace Unity360.Engine.Fmod
             for (int i = 0; (allowTransitions || leadOut) && i < trans.Length; i++)
             {
                 var t = trans[i];
+                if (t.OnStop && !leaving) continue;
                 if (leadOut && (t.Conditions.Length > 0 || t.Length > EPS)) continue;
                 bool inside = Pos + EPS >= t.At && Pos <= t.End + EPS && Matches(t.Conditions);
                 if (!inside) { transitions[i] = false; continue; }
@@ -712,6 +718,7 @@ namespace Unity360.Engine.Fmod
                 var tr = Ev.Transitions;
                 for (int i = 0; i < tr.Length; i++)
                 {
+                    if (tr[i].OnStop && !leaving) continue;
                     if (tr[i].At > Pos + EPS) next = Math.Min(next, tr[i].At - Pos);
                     else if (Pos <= tr[i].End + EPS && Matches(tr[i].Conditions))
                     {

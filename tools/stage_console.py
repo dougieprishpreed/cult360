@@ -515,6 +515,10 @@ def main():
     for j in ("RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
         if os.path.exists(os.path.join(a.data, j)):
             plans[""].append((os.path.join(a.data, j), j))
+    # what the loads read, in order (tools/make_readahead.py: of these object packs), and the boot's picture (console/u360_shot.h)
+    for j in ("READS.PAK", "BOOT.SHOT"):
+        if os.path.exists(os.path.join(a.data, j)):
+            plans[""].append((os.path.join(a.data, j), j))
     check_names(plans)
     # The old layouts' textures and clips (staged names, loose files), and packs not written this time.
     removed = 0
@@ -550,7 +554,7 @@ def main():
                     os.rmdir(dp)
     if os.path.isdir(gd):
         for f in os.listdir(gd):
-            if f.endswith(".PAK") and f not in packs and f != "CODE.PAK":   # CODE.PAK: the build's (below)
+            if f.endswith(".PAK") and f not in packs and f not in ("CODE.PAK", "READS.PAK"):   # CODE.PAK: the build's (below)
                 removed += 1
                 if not a.dry_run:
                     os.remove(os.path.join(gd, f))

@@ -297,7 +297,7 @@ namespace Unity360.Engine
             {
                 heapBefore = GC.GetTotalMemory(false);
                 if (heapBefore > heapPeak) heapPeak = heapBefore;
-                if (!MidLoadCollect || heapBefore - heap0 < (8L << 20) || AssetUnload.LightHeap()) return;
+                if (!MidLoadCollect || heapBefore - heap0 < (8L << 20) || AssetUnload.LightHeap() || ChobFile.Ample) return;
                 long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 GC.Collect();
                 collectMs = Ms(c0, System.Diagnostics.Stopwatch.GetTimestamp());
@@ -414,7 +414,7 @@ namespace Unity360.Engine
         static void CollectIfGrown(bool always)
         {
             if (CollectEveryBytes <= 0) return;
-            if (!always && GC.GetTotalMemory(false) < collectAt) return;
+            if (!always && (GC.GetTotalMemory(false) < collectAt || ChobFile.Ample)) return;
             if (AssetUnload.LightHeap()) return;   // a menu's load, or plenty free: nothing worth the pause
             // the unload pass of this activation just collected everything (its collections compact too)
             if (always && AssetUnload.LastFrame == Clock.FrameCount) { collectAt = GC.GetTotalMemory(false) + CollectEveryBytes; return; }

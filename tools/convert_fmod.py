@@ -271,12 +271,16 @@ def compile_bank(bank, sources, samples, version):
             elif e['type'] == 'Type20':
                 result.append([parameter, *e['data']])
             elif e['type'] == 'Basic3':
-                # alone, without data, on 40 loop regions (mostly the DLC's): read as no condition (they loop, as
-                # Studio's unconditional loop regions do)
-                continue
+                continue   # stopping(), below
             elif e['type'] not in ('Basic2', 'Type30'):
                 raise ValueError('unsupported Studio condition ' + e['type'])
         return result
+
+    def stopping(evaluators):
+        """Studio's event condition "stopping". Basic3 has no data; all 40 of them (mostly the DLC's loops) are on
+        transition regions that lie over a loop's body and lead to its "end" or "stop" marker, the tail. Read as no
+        condition, those events ended as they started: the title's trailer had no sound (run 17)."""
+        return any(e['type'] == 'Basic3' for e in evaluators)
 
     controllers = data('controllerNodes')
 
@@ -380,6 +384,7 @@ def compile_bank(bank, sources, samples, version):
             trans.append({'at': tr['start'] / 48000, 'end': tr['end'] / 48000,
                           'to': markers[tr['destinationGuid']]['position'] / 48000,
                           'conditions': conditions(tr['evaluators']),
+                          **({'on_stop': 1} if stopping(tr['evaluators']) else {}),
                           'chance': tr['transitionChancePercent'], 'quantization': tr['quantization'],
                           'lead_in': body.get('leadInLength', 0) / 48000,
                           'lead_out': body.get('leadOutLength', 0) / 48000,

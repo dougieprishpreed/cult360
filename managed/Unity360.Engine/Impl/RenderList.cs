@@ -84,6 +84,8 @@ namespace Unity360.Engine
             /// locked 30).
             /// </summary>
             public int Key;
+            /// <summary>A canvas's item: the renderer it came from (ConsoleHost's loading screen).</summary>
+            public NCanvasRenderer Canvas;
             public Vector2[] Uv;       // Unity orientation (v up)
             public Color32[] Colors;   // per vertex, or null
             public int[] Triangles;
@@ -139,7 +141,7 @@ namespace Unity360.Engine
             var it = pool[pooled++];
             it.BaseName = ""; it.Suffix = null; it.SpriteName = null; it.Texture = null; it.Material = null; it.Screen = null; it.Local = null; it.Uv = null; it.Colors = null;
             it.Triangles = null; it.Tint = Color.white; it.Layer = it.Order = 0; it.Depth = 0; it.ZDepth = 0; it.Sequence = 0; it.Kind = "sprite"; it.GoLayer = 0;
-            it.Stencil = null; it.SpriteStencil = 0; it.Effect = -1; it.Tex2 = null; it.Key = 0;
+            it.Stencil = null; it.SpriteStencil = 0; it.Effect = -1; it.Tex2 = null; it.Key = 0; it.Canvas = null;
             return it;
         }
 
@@ -1656,7 +1658,7 @@ namespace Unity360.Engine
                             ownerUsed = true;
                             it.BaseName = go.Name; it.Texture = tex; it.Material = mat; it.Screen = screen; it.Uv = uv; it.Colors = mesh.Colors;
                             it.Triangles = mesh.SubMeshes[sm]; it.Tint = itemTint; it.Layer = layer; it.Order = order; it.Depth = d; it.ZDepth = zd; it.Kind = "ui";
-                            it.GoLayer = go.Layer; it.Stencil = StencilOf(mat);
+                            it.GoLayer = go.Layer; it.Stencil = StencilOf(mat); it.Canvas = cr;
                             list.Add(it);
                         }
                         // Pop materials draw after the children (a Mask clearing its stencil).
@@ -1667,7 +1669,7 @@ namespace Unity360.Engine
                                 ownerUsed = true;
                                 it.BaseName = go.Name; it.Suffix = " (pop)"; it.Texture = cr.Texture; it.Material = pm; it.Screen = screen; it.Uv = uv;
                                 it.Colors = mesh.Colors; it.Triangles = mesh.SubMeshes[0]; it.Tint = tint; it.Layer = layer; it.Order = order; it.Depth = d; it.ZDepth = zd;
-                                it.Kind = "ui"; it.GoLayer = go.Layer; it.Stencil = StencilOf(pm);
+                                it.Kind = "ui"; it.GoLayer = go.Layer; it.Stencil = StencilOf(pm); it.Canvas = cr;
                                 (pops ??= new List<Item>()).Add(it);
                             }
                     }

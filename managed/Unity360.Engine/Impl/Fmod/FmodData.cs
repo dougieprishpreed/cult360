@@ -336,6 +336,7 @@ namespace Unity360.Engine.Fmod
         public double At, End, To, LeadIn, LeadOut, Length, QMultiplier;
         public float Chance;
         public string QUnit;
+        public bool OnStop;   // taken once the event is being stopped (Studio's event condition "stopping"): a loop's way to its tail
         public FCond[] Conditions;
         public Dictionary<string, FCurve> SourceFades, DestinationFades;
         public FBox[] Boxes;
@@ -380,7 +381,7 @@ namespace Unity360.Engine.Fmod
                         At = FJson.Num(t, "at"), End = FJson.Num(t, "end"), To = FJson.Num(t, "to"), Chance = (float)FJson.Num(t, "chance", 100),
                         LeadIn = FJson.Num(t, "lead_in"), LeadOut = FJson.Num(t, "lead_out"), Length = FJson.Num(t, "length"),
                         QUnit = FJson.Str(q, "unit") ?? "None", QMultiplier = FJson.Num(q, "multiplier", 1),
-                        Conditions = FNode.ReadConditions(FJson.Arr(t, "conditions")),
+                        Conditions = FNode.ReadConditions(FJson.Arr(t, "conditions")), OnStop = FJson.Num(t, "on_stop") != 0,
                         SourceFades = Fades(FJson.Obj(t, "source_fades")), DestinationFades = Fades(FJson.Obj(t, "destination_fades")),
                         Boxes = ReadBoxes(FJson.Arr(t, "boxes"), true),
                     };

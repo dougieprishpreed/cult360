@@ -18,6 +18,7 @@
 #include <malloc.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,8 @@
 #include <xsdk/log.h>
 
 #include "../u360_host.h"
+#include "../u360_readahead.h"
+#include "../u360_shot.h"
 extern "C" {
 #include "u360_shaders.h"
 }
@@ -96,10 +99,12 @@ bool g_cpu3d = false;   // cpu3d.txt: the CPU's mesh path (u360_draw3d.inc) inst
 // Back + RB: the next frame's screen saved as game:\cult360_shot_NN.bmp (Renderer::frame); the pad hides both
 // from the game while Back is held, and hands a Back pressed alone over as it is let go.
 volatile int g_shot_want = 0;
-// Back + LB: the GPU mesh path's console test, cycled 0 -> 1 -> 2 -> 3 -> 0 (logged, and named in each screenshot's line):
+// Back + LB, only with meshtest.txt beside the .xex (run 17's player pressed it by accident beside Back + RB, and
+// the ground turned white: mode 2 has no tints): the GPU mesh path's console test, cycled 0 -> 1 -> 2 -> 3 -> 0 (logged, and named in each screenshot's line):
 // 0 u360_mesh.vert (lights, fog, snap), 1 u360_mesh_flat.vert (the draw's block alone: MVP and tint), 2
 // u360_mesh_push.vert (no blocks: the MVP in push constants), 3 the CPU's path (u360_draw3d.inc) for the frames after.
 volatile int g_mesh_test = 0;
+bool g_mesh_test_on = false;
 static const char* const MESH_TEST_NAMES[4] = { "GPU meshes, full shader", "GPU meshes, the draw block alone (no lights or fog)",
                                                 "GPU meshes, push constants alone (no blocks)", "CPU meshes" };
 unsigned short g_pad_was[4];
@@ -108,7 +113,7 @@ unsigned char g_back_tap[4];
 volatile double g_io_ms = 0;
 
 volatile size_t g_texture_bytes = 0;   // the renderer's, for the heartbeat
-volatile bool g_log_loading = false;    // the last frame the game drew was the loading screen (record_loading)
+volatile bool g_log_loading = false;    // the game's last frame was the loading screen (shot_hand_over)
 unsigned g_log_dropped = 0;             // lines left out past LOG_QUEUE_MAX
 // Lines queued at most: past it they are left out (counted) rather than written during play.
 const size_t LOG_QUEUE_MAX = 4u << 20;
@@ -172,15 +177,17 @@ static unsigned fold_items_now() {
 extern "C" void srt_get_stats(void* out);
 extern "C" uint8_t* srt_mem_ptr(uint32_t ptr);
 
-// The boot trace: until BOOT_TRACE_FRAMES frames have been presented the log is written and synced every 100 ms (it
-// was every 2 s), and the boot's file opens, its first images and frames and any sharp change of free memory are
-// logged. The third console run of cult360 froze ~40 s in, right after the bootstrap, with 95 MB free; its log
-// ended 2 s before the freeze could be placed.
+// The boot trace, with game:\boottrace.txt beside the XEX: until BOOT_TRACE_FRAMES frames have been presented the log is
+// written and synced every 100 ms (else every 2 s), and the boot's file opens, its first images and frames and any
+// sharp change of free memory are logged; and the watchdog's watch.txt is written. The third console run of cult360
+// froze ~40 s in, right after the bootstrap, with 95 MB free; its log ended 2 s before the freeze could be placed. Until
+// run 17 every boot was traced so: some 200 writes and flushes in the drive's one queue among the boot's 12 s of reads.
 const unsigned BOOT_TRACE_FRAMES = 30;
+static bool g_boot_trace = false;
 // The log writer's step, for the watchdog (below): where it is if its lines stop.
 volatile const char* g_logw_stage = "start";
 volatile unsigned g_logw_ticks = 0;
-static inline bool boot_trace() { return g_frames_seen < BOOT_TRACE_FRAMES; }
+static inline bool boot_trace() { return g_boot_trace && g_frames_seen < BOOT_TRACE_FRAMES; }
 static void boot_memory_sample() {
     static unsigned last_free = 0;
     unsigned free_mb, total_mb;
@@ -224,9 +231,12 @@ void* log_writer(void*) {
             unsigned free_mb, total_mb;
             memory_mb(&free_mb, &total_mb);
             diagf("alive %u s: frame %u, %s; %u MB free, player %u MB, textures %u MB; wasi calls %u; files: %u opens, %u reads, "
-                 "%u MB in %u ms, %u seeks; replay: %s; texture loader: %s; clip reader: %s; game stack %u KB at most",
+                 "%u MB in %u ms, %u seeks; read ahead: %u reads (%u MB) taken, %u (%u MB) not, %u waits of %u ms in all, %u groups (%u MB), %u jumps%s; "
+                 "replay: %s; texture loader: %s; clip reader: %s; game stack %u KB at most",
                  s, g_frames_seen, (const char*)g_stage, free_mb, u360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20),
                  (unsigned)st.wasi_calls, g_io_opens, g_io_reads, (unsigned)(g_io_bytes >> 20), (unsigned)g_io_ms, g_io_seeks,
+                 u360_ra.hits, (unsigned)(u360_ra.hit_bytes / 1048576), u360_ra.misses, (unsigned)(u360_ra.miss_bytes / 1048576), u360_ra.waits,
+                 (unsigned)u360_ra.wait_ms, u360_ra.groups, (unsigned)(u360_ra.read_bytes / 1048576), u360_ra.jumps, u360_ra.failed ? ", FAILED" : "",
                  (const char*)g_replay_stage, g_texload_what, (const char*)u360_clip_reader_stage, game_stack_kb());
         }
 #ifdef U360_TEST64
@@ -284,9 +294,9 @@ void* log_writer(void*) {
         }
         g_logw_stage = "writing the log";
         if (tick % 20 == 0 && idle) {
-            // Synced every 2 s while loading or stalled: written but not synced, the lines before a lock-up were lost
+            // Synced every 2 s while stalled: written but not synced, the lines before a lock-up were lost
             // with the power (30 s between syncs before); in play nothing is written.
-            bool sync = now - synced_at > ((stalled || g_log_loading) ? 1900 : 30000);
+            bool sync = now - synced_at > (stalled ? 1900 : 30000);
             if (sync) synced_at = now;
             flush_log(sync);
         }
@@ -4178,117 +4188,97 @@ Renderer* g_renderer = NULL;
 
 // ------------------------------------------------------------ the loading screen kept moving
 
-// Frames the game marks as its loading screen (the hourglass faded in on a black screen: ConsoleHost's
-// LoadingScreen) are kept, and while the game thread is held up past REPLAY_AFTER_MS a thread on
-// hardware thread 3 draws them again until the game draws, the kept frame nearest where the
-// hourglass's animation would be by then (the game sends where it is in its cycle with each frame;
-// the twentieth run's guess at the cycle from repeated frames looped a few frames too fast). The frames
-// are kept one per slot of the cycle, from every cycle the screen has shown: the last 96 frames held
-// 12-67 of a 2.2 s cycle, so a long hold-up drew its first part over and over (the twenty-first run): a scene's activation
-// (its Awakes and Starts) and the full collections of a load held the hourglass still for 0.7-2.2 s
-// (the eighteenth and nineteenth runs). The renderer is used by one thread at a time (g_gpu_lock).
+// The game marks its frames that show the loading screen, and which of its items turn (ConsoleHost.LoadingScreen;
+// u360_shot.h). The host keeps the newest one's black image and what lies on it, and a thread on hardware thread 3
+// draws it at every vblank with the icon's ring and glow where the clock has them, whatever holds the game's thread: run 17
+// stood still for 13.4 s at New Game, 3.4 s in an unload and 0.3-2 s many times over in reads, activations and
+// collections (the user: "long pauses"; a loading screen that keeps moving gives an impression of stability).
+// A frame of the game's that draws nothing but the loading screen is only handed over: the game's thread waits for no
+// vblank then and goes on loading. One with a scene still drawing behind the black image is drawn as ever (its pages
+// and meshes are read then, before they show), the thread stepping in when none has come for LOADING_WAIT_MS.
+// The renderer is used by one thread at a time (g_gpu_lock).
 pthread_mutex_t g_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 struct GpuLock {
     GpuLock() { pthread_mutex_lock(&g_gpu_lock); }
     ~GpuLock() { pthread_mutex_unlock(&g_gpu_lock); }
 };
-const unsigned RECORD = 64;            // slots over the hourglass's cycle (~35 ms each for its 2.2 s)
-// Two vblanks without a game frame: a load's game frames came 50-100 ms apart and the hourglass stepped
-// between them (the twenty-fourth run).
-const double REPLAY_AFTER_MS = 34;
-struct Recorded {
-    bool kept;
-    unsigned phase;                    // where the hourglass was in its cycle, ms
-    std::vector<u360_view> views;
-    std::vector<u360_item> items;
-    std::vector<u360_vertex> verts;
-    std::vector<u360_fx> fx;
-};
-Recorded g_rec[RECORD];
-unsigned g_rec_count = 0, g_rec_head = 0;   // slots holding a frame, the newest frame's slot
-// What the kept frames show (their items and modes; not textures: the hourglass's frames may be on pages of their own): the slots are
-// kept from one loading screen to the next while it's the same screen, so a hold-up in a load's first frames
-// (before the game recorded the cycle again) has the whole cycle to draw from.
-unsigned g_rec_shape = 0;
+const double LOADING_WAIT_MS = 34;
+// A little longer than a vblank: the frames never queue up behind the display, so the renderer isn't held waiting for
+// one while the game's thread wants it (a texture asked for).
+const double LOADING_PACE_MS = 17;
+pthread_mutex_t g_shot_lock = PTHREAD_MUTEX_INITIALIZER;   // g_shot_next, g_shot_new
+u360_shot g_shot_next, g_shot;               // the newest one handed over; the one being drawn
+bool g_shot_new = false;
+volatile bool g_shot_on = false;             // the game's last frame was the loading screen
+volatile bool g_shot_drawn_by_game = false;  // and drew more than it
+volatile double g_last_draw_ms = 0;          // when the game's last frame was drawn
+volatile double g_shot_handed_ms = 0;
+volatile unsigned g_shot_handed = 0, g_shot_heavy = 0;
 
-unsigned loading_shape(const u360_frame* f) {
-    unsigned h = f->item_count * 2654435761u;
-    for (unsigned k = 0; k < f->item_count; ++k) {
-        const u360_item& it = f->items[k];
-        h = (h ^ (it.mode * 131u + 7u)) * 16777619u;
+volatile bool g_boot_shot = false;            // the boot's picture shows: the game has drawn nothing yet
+
+// GameData/BOOT.SHOT (u360_shot.h): the game's loading icon from the console's start until the game's first picture.
+void boot_shot() {
+    FILE* q = fopen("game:/GameData/BOOT.SHOT", "rb");
+    if (!q) { logf("no GameData/BOOT.SHOT: black until the game draws"); return; }
+    const size_t most = 128 * 1024;
+    unsigned char* buf = (unsigned char*)malloc(most);
+    size_t n = buf ? fread(buf, 1, most, q) : 0;
+    fclose(q);
+    const char* keys = NULL;
+    pthread_mutex_lock(&g_shot_lock);
+    int textures = u360_shot_load(&g_shot_next, buf, n, &keys);
+    if (textures >= 0) {
+        for (int k = 0; k < textures; ++k) u360_plat_texture_file(k, keys + k * U360_SHOT_KEY);
+        g_shot_next.at_ms = now_ms();
+        g_shot_new = g_boot_shot = g_shot_on = true;
     }
-    return h;
+    pthread_mutex_unlock(&g_shot_lock);
+    free(buf);
+    if (textures < 0) logf("GameData/BOOT.SHOT isn't one this build reads: black until the game draws");
 }
 
-void forget_loading() {
-    for (unsigned k = 0; k < RECORD; ++k) {
-        g_rec[k].kept = false;
-        std::vector<u360_view>().swap(g_rec[k].views);
-        std::vector<u360_item>().swap(g_rec[k].items);
-        std::vector<u360_vertex>().swap(g_rec[k].verts);
-        std::vector<u360_fx>().swap(g_rec[k].fx);
+// The game's thread: a loading screen's frame handed over. True: there is nothing else to draw in it.
+bool shot_hand_over(const u360_frame* f) {
+    if (g_boot_shot) {
+        if (f->item_count == 0 && !f->loading) {
+            struct timespec ts = { 0, 8000000 };
+            nanosleep(&ts, NULL);
+            return true;
+        }
+        g_boot_shot = false;
+        logf("the game's first picture: frame %u, %u ms after the loading icon came up", (unsigned)g_frames_seen, (unsigned)(now_ms() - g_shot.at_ms));
     }
-    g_rec_count = 0;
-}
-bool g_loading_screen = false;               // the last frame the game drew was the loading screen
-unsigned g_rec_period = 0;                   // the hourglass's cycle, ms (0: not known, the newest frame is drawn)
-double g_last_draw_ms = 0;
-
-// A loading screen's frame kept: the hourglass and the fader over the load's empty scene draw 6-10 items and
-// a few hundred vertices. Behind the fader the scene before it or the level being held can still draw (40-55
-// items, 8,000-38,000 vertices): those frames were kept too, each slot keeping its vectors' room after (16 MB
-// of the host's heap from Hilda Berg's hold on, the twenty-ninth run's textures 100 MB down to 82), and
-// forgot the hourglass's frames (one slot left for a 4 s hold-up). They are shown, and count as the loading
-// screen, but aren't kept.
-const unsigned RECORD_ITEMS = 24, RECORD_VERTICES = 2048;
-
-// After the game's draw (g_gpu_lock held); a frame recorded ahead (0x40000000: the hourglass's other
-// frames, ConsoleHost.RecordHourglass) only fills its slot.
-void record_loading(const u360_frame* f) {
-    bool ahead = (f->loading & 0x40000000u) != 0;
-    if (!f->loading) {
-        g_loading_screen = false;   // the slots stay for the next loading screen
-        if (!ahead) g_log_loading = false;
-        return;
+    if (!f->loading || !f->cover) {
+        g_shot_on = false;
+        g_log_loading = false;
+        return false;
     }
-    if (f->item_count > RECORD_ITEMS || f->vertex_count > RECORD_VERTICES) {
-        if (ahead) return;
-        // the screen with a scene still drawing behind its fader: the kept frames show it as well
-        g_loading_screen = true;
-        g_log_loading = true;
-        return;
+    double t = now_ms();
+    pthread_mutex_lock(&g_shot_lock);
+    int took = u360_shot_take(&g_shot_next, f, t);
+    if (took) g_shot_new = true;
+    pthread_mutex_unlock(&g_shot_lock);
+    if (!took) {   // (the one kept before goes on showing while the game is held up)
+        ++g_shot_heavy;
+        g_shot_drawn_by_game = true;
+        return false;
     }
-    unsigned period = (f->loading >> 16) & 0x3FFF, shape = loading_shape(f);
-    if (period != g_rec_period || shape != g_rec_shape) forget_loading();
-    g_rec_period = period;
-    g_rec_shape = shape;
-    unsigned phase = period ? (f->loading & 0xFFFF) % period : 0;
-    unsigned slot = period ? (unsigned)((unsigned long long)phase * RECORD / period) : 0;
-    Recorded& r = g_rec[slot];
-    if (!r.kept) ++g_rec_count;
-    r.kept = true;
-    r.phase = phase;
-    r.views.assign(f->views, f->views + f->view_count);
-    r.items.assign(f->items, f->items + f->item_count);
-    r.verts.assign(f->vertices, f->vertices + f->vertex_count);
-    r.fx.assign(f->fx, f->fx + f->fx_count);
-    if (ahead) return;
-    g_rec_head = slot;
-    g_loading_screen = true;
+    g_shot_drawn_by_game = took != 2;
+    if (!g_shot_on) g_shot_handed = g_shot_heavy = 0;
+    g_shot_on = true;
     g_log_loading = true;
-}
-
-// The kept frame to draw when the hourglass is at phase ms of its cycle: the newest of those
-// nearest before it (the newest frame if the cycle isn't known).
-unsigned replay_pick(unsigned phase) {
-    unsigned best = g_rec_head, gap = ~0u;
-    if (!g_rec_period) return g_rec_head;
-    for (unsigned i = 0; i < RECORD; ++i) {
-        if (!g_rec[i].kept) continue;
-        unsigned d = (phase + g_rec_period - g_rec[i].phase) % g_rec_period;
-        if (d < gap) { gap = d; best = i; }
+    if (took != 2) { ++g_shot_heavy; return false; }
+    ++g_shot_handed;
+    // The game's frames stay at the display's rate when it has nothing to do (it sleeps: a thread that never does
+    // starves the ones below it on its hardware thread).
+    double left = 16.0 - (t - g_shot_handed_ms);
+    if (left >= 1.0 && left <= 16.0) {
+        struct timespec ts = { 0, (long)(left * 1000000.0) };
+        nanosleep(&ts, NULL);
     }
-    return best;
+    g_shot_handed_ms = now_ms();
+    return true;
 }
 
 extern bool g_tw_ready;            // the frame in between (below)
@@ -4296,64 +4286,69 @@ static void draw_tween_locked();
 
 void* replay_thread(void*) {
     xsdk_thread_move(3);
-    unsigned from_phase = 0, drawn = 0, last = ~0u;
-    double stall_from = 0;
-    bool replaying = false;
+    unsigned drawn = 0;
+    double from = 0, due = 0, last = 0, gap = 0;
+    bool showing = false, have = false;
     for (;;) {
-        struct timespec ts = { 0, 4000000 };
+        double wait = 4.0;
+        if (showing && due - now_ms() < wait) wait = due - now_ms();
+        if (wait < 1.0) wait = 1.0;
+        struct timespec ts = { 0, (long)(wait * 1000000.0) };
         g_replay_stage = "sleeping";
         nanosleep(&ts, NULL);
-        g_replay_stage = "waiting for the renderer";
-        pthread_mutex_lock(&g_gpu_lock);
-        g_replay_stage = "checking";
         if (g_tw_ready) {
+            g_replay_stage = "waiting for the renderer";
+            GpuLock lock;
             g_replay_stage = "drawing the frame in between";
             const char* game_stage = (const char*)g_stage;   // the renderer's markers name the game thread's
             draw_tween_locked();
             g_stage = game_stage;
-            pthread_mutex_unlock(&g_gpu_lock);
             continue;
         }
-        double t = now_ms();
-        bool stalled = g_renderer && g_loading_screen && g_rec_count >= 8 && t - g_last_draw_ms >= REPLAY_AFTER_MS;
-        if (stalled) {
-            if (!replaying) {
-                from_phase = g_rec[g_rec_head].phase;
-                drawn = 0;
-                last = ~0u;
-                stall_from = g_last_draw_ms;
-                replaying = true;
+        if (!g_shot_on || !g_renderer) {
+            if (showing) {
+                showing = have = false;
+                diagf("HOST loading screen: %u frames drawn by its own thread in %u ms, the longest gap %u ms; the game handed over %u frames "
+                      "and drew %u with more behind it", drawn, (unsigned)(last - from), (unsigned)gap, (unsigned)g_shot_handed, (unsigned)g_shot_heavy);
             }
-            unsigned phase = g_rec_period ? (unsigned)((from_phase + (unsigned long long)(t - stall_from)) % g_rec_period) : 0;
-            unsigned pick = replay_pick(phase);
-            if (pick == last) {   // the same picture: wait
-                pthread_mutex_unlock(&g_gpu_lock);
-                continue;
-            }
-            last = pick;
-            const Recorded& r = g_rec[pick];
-            u360_frame f;
-            memset(&f, 0, sizeof(f));
-            f.views = r.views.empty() ? NULL : &r.views[0];
-            f.view_count = (unsigned)r.views.size();
-            f.items = r.items.empty() ? NULL : &r.items[0];
-            f.item_count = (unsigned)r.items.size();
-            f.vertices = r.verts.empty() ? NULL : &r.verts[0];
-            f.vertex_count = (unsigned)r.verts.size();
-            f.fx = r.fx.empty() ? NULL : &r.fx[0];
-            f.fx_count = (unsigned)r.fx.size();
-            f.vertices3d = NULL;
-            f.vertex3d_count = 0;
-            f.loading = 0x80000000u;
-            g_replay_stage = "drawing a kept frame";
-            g_renderer->frame(&f);   // presents at the next vblank
-            ++drawn;
-        } else if (replaying) {
-            replaying = false;
-            diagf("HOST loading screen: %u frames drawn again over a %u ms hold-up (a cycle of %u ms, %u of 64 slots kept)", drawn,
-                 (unsigned)(g_last_draw_ms - stall_from), g_rec_period, g_rec_count);
+            continue;
         }
-        pthread_mutex_unlock(&g_gpu_lock);
+        if (g_shot_new) {
+            pthread_mutex_lock(&g_shot_lock);
+            memcpy(&g_shot, &g_shot_next, offsetof(u360_shot, items) + g_shot_next.item_count * sizeof(u360_item));
+            memcpy(g_shot.vertices, g_shot_next.vertices, g_shot_next.vertex_count * sizeof(u360_vertex));
+            memcpy(g_shot.turned, g_shot_next.turned, g_shot_next.vertex_count * sizeof(u360_vertex));
+            memcpy(g_shot.fx, g_shot_next.fx, sizeof(g_shot.fx));
+            memcpy(g_shot.fx_moved, g_shot_next.fx_moved, sizeof(g_shot.fx_moved));
+            memcpy(g_shot.spins, g_shot_next.spins, sizeof(g_shot.spins));
+            g_shot.at_ms = g_shot_next.at_ms;
+            g_shot_new = false;
+            have = true;
+            pthread_mutex_unlock(&g_shot_lock);
+        }
+        double t = now_ms();
+        if (!have || t < due || (g_shot_drawn_by_game && t - g_last_draw_ms < LOADING_WAIT_MS)) continue;
+        if (!showing) {
+            showing = true;
+            drawn = 0;
+            gap = 0;
+            from = last = t;
+        }
+        due = t + LOADING_PACE_MS;
+        g_replay_stage = "waiting for the renderer";
+        GpuLock lock;
+        if (!g_shot_on) continue;   // over while it waited: the game's frame shows
+        g_replay_stage = "drawing the loading screen";
+        const char* game_stage = (const char*)g_stage;
+        u360_frame f;
+        t = now_ms();
+        u360_shot_frame(&g_shot, t, &f);
+        g_renderer->frame(&f);
+        g_stage = game_stage;
+        double shown = g_shot_drawn_by_game && g_last_draw_ms > last ? (double)g_last_draw_ms : last;
+        if (t - shown > gap) gap = t - shown;
+        last = t;
+        ++drawn;
     }
     return NULL;
 }
@@ -4583,11 +4578,11 @@ extern "C" int u360_plat_pad(int index, u360_pad* out) {
             g_shot_want = 1;
             g_back_used[index] = true;
         }
-        if ((b & INPUT_GAMEPAD_LEFT_SHOULDER) && !(was & INPUT_GAMEPAD_LEFT_SHOULDER)) {
+        if (g_mesh_test_on && (b & INPUT_GAMEPAD_LEFT_SHOULDER) && !(was & INPUT_GAMEPAD_LEFT_SHOULDER)) {
             g_mesh_test = (g_mesh_test + 1) % 4;
             g_back_used[index] = true;
         }
-        const unsigned short ours = INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_RIGHT_SHOULDER | INPUT_GAMEPAD_LEFT_SHOULDER;
+        const unsigned short ours = INPUT_GAMEPAD_BACK | INPUT_GAMEPAD_RIGHT_SHOULDER | (g_mesh_test_on ? INPUT_GAMEPAD_LEFT_SHOULDER : 0);
         if (b & ~ours) g_back_used[index] = true;   // Back + Start and the like
         b &= (unsigned short)~ours;
         if (g_back_used[index] && (xs.gamepad.buttons & INPUT_GAMEPAD_START)) b |= INPUT_GAMEPAD_BACK;   // the game's own Back + Start
@@ -4697,6 +4692,8 @@ std::vector<u360_vertex> g_rt_verts;
 std::vector<u360_vertex3d> g_rt_verts3d;
 std::vector<float> g_rt_blocks, g_rt_envs;
 std::vector<u360_fx> g_rt_fx;
+u360_spin g_rt_spins[U360_SPINS];
+double g_rt_turn_ms = 0;   // the host's clock when they stood as the frame has them
 
 void* render_thread(void*) {
     xsdk_thread_move(3);   // beside the replay thread (asleep in play), off the game's core (hardware threads 0-1)
@@ -4707,8 +4704,10 @@ void* render_thread(void*) {
         {
             GpuLock lock;
             draw_tween_locked();
+            // the loading screen's ring and glow where the clock has them now, as its own thread draws them
+            if (g_rt_frame.spin_count && !g_rt_items.empty() && !g_rt_verts.empty())
+                u360_frame_turn(&g_rt_verts[0], &g_rt_items[0], g_rt_fx.empty() ? NULL : &g_rt_fx[0], &g_rt_frame, now_ms() - g_rt_turn_ms);
             g_renderer->frame(&g_rt_frame);
-            record_loading(&g_rt_frame);
             g_last_draw_ms = now_ms();
         }
         pthread_mutex_lock(&g_rt_lock);
@@ -4740,10 +4739,8 @@ extern "C" void u360_plat_render_wait(void) {
 }
 
 extern "C" void u360_plat_draw(const u360_frame* f) {
-    if (f->loading & 0x40000000u) {   // the hourglass's frame recorded ahead: kept, not drawn
-        u360_plat_render_wait();
-        GpuLock lock;
-        record_loading(f);
+    if (shot_hand_over(f)) {   // the loading screen alone: its own thread draws it
+        g_stage = "game";
         return;
     }
     if (!g_rt_started && !g_rt_off) {
@@ -4759,7 +4756,6 @@ extern "C" void u360_plat_draw(const u360_frame* f) {
         GpuLock lock;
         draw_tween_locked();   // the last frame's in-between one, if the replay thread hasn't drawn it yet
         g_renderer->frame(f);
-        record_loading(f);
         g_last_draw_ms = now_ms();
         g_stage = "game";
         return;
@@ -4773,6 +4769,9 @@ extern "C" void u360_plat_draw(const u360_frame* f) {
     g_rt_frame.blocks3d = rt_copy(g_rt_blocks, f->blocks3d, f->block3d_count * U360_BLOCK3D);
     g_rt_frame.envs3d = rt_copy(g_rt_envs, f->envs3d, f->env3d_count * U360_ENV3D);
     g_rt_frame.fx = rt_copy(g_rt_fx, f->fx, f->fx_count);
+    if (f->spin_count) memcpy(g_rt_spins, f->spins, f->spin_count * sizeof(u360_spin));
+    g_rt_frame.spins = g_rt_spins;
+    g_rt_turn_ms = now_ms() - f->spin_age_ms;
     pthread_mutex_lock(&g_rt_lock);
     g_rt_busy = true;
     pthread_cond_broadcast(&g_rt_cond);
@@ -5029,6 +5028,104 @@ static bool save_path(const char* path) {
     return false;
 }
 
+// The object packs' pages read ahead of the game (GameData/READS.PAK, console/u360_readahead.c): a thread reads and
+// decodes them in the order the loads ask for them, and the game's reads of OBJECTS<n>.PAK copy from its ring.
+extern "C" int __real_srt_plat_read(void* f, void* buf, size_t len, size_t* done);
+extern "C" int __real_srt_plat_seek(void* f, long long offset, int whence, unsigned long long* pos);
+extern "C" int __real_srt_plat_open(const char* path, int flags, void** out);
+enum { SRT_OPEN_READ = 1, SRT_SEEK_SET = 0, SRT_SEEK_CUR = 1 };   // srt_plat.h
+static pthread_mutex_t g_ra_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ra_go = PTHREAD_COND_INITIALIZER, g_ra_done = PTHREAD_COND_INITIALIZER;
+static bool g_ra_on = false;
+struct OpenPack { void* f; int pack; unsigned long long at; };
+static OpenPack g_packs[4];   // the runtime's object packs, open for good (PackFiles.cs), and where each one stands
+
+static int ra_file_read(void* f, unsigned off, void* dst, unsigned n) {
+    unsigned long long at;
+    if (__real_srt_plat_seek(f, off, SRT_SEEK_SET, &at) != 0) return -1;
+    for (unsigned got = 0; got < n;) {
+        size_t done = 0;
+        if (__real_srt_plat_read(f, (char*)dst + got, n - got, &done) != 0 || done == 0) return -1;
+        got += (unsigned)done;
+    }
+    return 0;
+}
+
+static void* ra_thread(void*) {
+    xsdk_thread_move(5);   // with the log's and the saves' writers, asleep in play
+    pthread_mutex_lock(&g_ra_lock);
+    for (;;) {
+        const int g = u360_ra_next();
+        if (g < 0) { pthread_cond_wait(&g_ra_go, &g_ra_lock); continue; }
+        u360_ra_begin(g);
+        pthread_mutex_unlock(&g_ra_lock);
+        const bool ok = u360_ra_load(g) == 0;
+        pthread_mutex_lock(&g_ra_lock);
+        u360_ra_end(g, ok);
+        pthread_cond_broadcast(&g_ra_done);
+    }
+    return NULL;
+}
+
+// The game opened a file: an object pack is remembered, the first one opens READS.PAK and starts the reader.
+static void ra_opened(const char* path, void* f) {
+    const char* name = strstr(path, "OBJECTS");
+    if (!name || name[7] < '0' || name[7] > '3' || strcmp(name + 8, ".PAK") != 0) return;
+    int slot = 0;
+    while (slot < 4 && g_packs[slot].f) ++slot;
+    if (slot == 4) return;
+    OpenPack p = { f, name[7] - '0', 0 };
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        unsigned sizes[4] = { 0, 0, 0, 0 };
+        for (int k = 0; k < 4; ++k) {
+            char pack[64];
+            struct stat st;
+            snprintf(pack, sizeof(pack), "game:/GameData/objects/OBJECTS%d.PAK", k);
+            if (stat(pack, &st) == 0) sizes[k] = (unsigned)st.st_size;
+        }
+        void* rf = NULL;
+        pthread_t th;
+        int r = __real_srt_plat_open("game:/GameData/READS.PAK", SRT_OPEN_READ, &rf);
+        if (r == 0) r = u360_ra_open(ra_file_read, rf, sizes);
+        if (r == 0 && pthread_create(&th, NULL, ra_thread, NULL) != 0) r = -9;
+        g_ra_on = r == 0;
+        logf("reads ahead: %s (%d)", g_ra_on ? "GameData/READS.PAK, on hardware thread 5" : "none, the object packs read as the game asks", r);
+    }
+    g_packs[slot] = p;
+}
+
+static OpenPack* ra_pack(void* f) {
+    for (int k = 0; k < 4; ++k) if (g_packs[k].f == f && f) return &g_packs[k];
+    return NULL;
+}
+
+// A read of an object pack from the ring; what it hasn't got from the pack itself. False: nothing taken.
+static bool ra_take(OpenPack* p, void* buf, size_t len, size_t* done) {
+    size_t at = 0;
+    pthread_mutex_lock(&g_ra_lock);
+    while (at < len) {
+        const unsigned n = len - at > RA_PIECE ? RA_PIECE : (unsigned)(len - at);
+        int k = u360_ra_read(p->pack, p->at + at, (char*)buf + at, n);
+        if (k == RA_WAIT) {
+            const double t0 = now_ms();
+            ++u360_ra.waits;
+            do {
+                pthread_cond_signal(&g_ra_go);
+                pthread_cond_wait(&g_ra_done, &g_ra_lock);
+            } while ((k = u360_ra_read(p->pack, p->at + at, (char*)buf + at, n)) == RA_WAIT);
+            u360_ra.wait_ms += now_ms() - t0;
+        }
+        if (k == RA_MISS) break;
+        at += n;
+    }
+    pthread_cond_signal(&g_ra_go);
+    pthread_mutex_unlock(&g_ra_lock);
+    *done = at;
+    return at > 0;
+}
+
 // The runtime's file calls, counted and timed for the heartbeat.
 extern "C" int __real_srt_plat_open(const char* path, int flags, void** out);
 extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
@@ -5039,24 +5136,35 @@ extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
     if (boot_trace()) logf("boot: open %s", path);
     double t0 = now_ms();
     int r = __real_srt_plat_open(path, flags, out);
+    if (r == 0) ra_opened(path, *out);
     g_io_ms += now_ms() - t0;
     return r;
 }
-extern "C" int __real_srt_plat_read(void* f, void* buf, size_t len, size_t* done);
 extern "C" int __wrap_srt_plat_read(void* f, void* buf, size_t len, size_t* done) {
     Stage stage("runtime: reading a file");
     ++g_io_reads;
     g_io_last_len = (unsigned)len;
     double t0 = now_ms();
-    int r = __real_srt_plat_read(f, buf, len, done);
+    int r = 0;
+    OpenPack* p = ra_pack(f);
+    if (!p || !g_ra_on || !ra_take(p, buf, len, done)) {
+        // the pack's own place, which the reads taken from the ring did not move
+        if (p) { unsigned long long pos; r = __real_srt_plat_seek(f, (long long)p->at, SRT_SEEK_SET, &pos); }
+        if (r == 0) r = __real_srt_plat_read(f, buf, len, done);
+    }
+    if (p) p->at += *done;
     g_io_ms += now_ms() - t0;
     g_io_bytes += *done;
     return r;
 }
-extern "C" int __real_srt_plat_seek(void* f, long long offset, int whence, unsigned long long* pos);
 extern "C" int __wrap_srt_plat_seek(void* f, long long offset, int whence, unsigned long long* pos) {
     ++g_io_seeks;
-    return __real_srt_plat_seek(f, offset, whence, pos);
+    OpenPack* p = ra_pack(f);
+    if (p && whence == SRT_SEEK_SET) { *pos = p->at = (unsigned long long)offset; return 0; }   // placed when it reads
+    if (p && whence == SRT_SEEK_CUR) { *pos = p->at += offset; return 0; }
+    int r = __real_srt_plat_seek(f, offset, whence, pos);
+    if (p && r == 0) p->at = *pos;
+    return r;
 }
 
 // The player's linear memory grows by committing pages (physical memory:
@@ -5426,6 +5534,16 @@ int main() {
             g_cpu3d = true;
             logf("cpu3d.txt: meshes transformed and lit on the CPU (the first candidate's way), not on the GPU");
         }
+        if ((q = fopen("game:/boottrace.txt", "rb")) != NULL) {
+            fclose(q);
+            g_boot_trace = true;
+            logf("boottrace.txt: the boot's log written every 100 ms, watch.txt every 250");
+        }
+        if ((q = fopen("game:/meshtest.txt", "rb")) != NULL) {
+            fclose(q);
+            g_mesh_test_on = true;
+            logf("meshtest.txt: Back + LB goes through the GPU mesh path's tests");
+        }
         if ((q = fopen("game:/loadtrace.txt", "rb")) != NULL) {
             fclose(q);
             g_load_trace = true;
@@ -5512,7 +5630,9 @@ int main() {
     }
     pthread_t th;
     if (pthread_create(&th, NULL, log_writer, NULL) == 0) g_log_thread = true;
-    if (watch_open()) {
+    if (!g_boot_trace) {
+        logf("no boottrace.txt: the log every 2 s, no watch.txt");
+    } else if (watch_open()) {
         pthread_t wth;
         pthread_create(&wth, NULL, watchdog, NULL);
         logf("watchdog: game:\\watch.txt, a line every 250 ms until frame 300");
@@ -5540,6 +5660,7 @@ int main() {
     renderer.start_loader();
     step_log("the texture loader");
     {
+        boot_shot();
         pthread_t rth;
         pthread_create(&rth, NULL, replay_thread, NULL);
     }

@@ -40,7 +40,8 @@ file(GLOB PLAYER_SOURCES "${U360_PLAYER_C}/*.c")
 add_library(u360_player STATIC ${PLAYER_SOURCES}
     "${U360_RUNTIME}/runtime/src/srt_core.c" "${U360_RUNTIME}/runtime/src/srt_wasi.c"
     "${U360_RUNTIME}/runtime/src/srt_wasi_p2.c" "${U360_RUNTIME}/runtime/src/srt_plat_posix.c"
-    "${CONSOLE}/u360_imports.c" "${CONSOLE}/u360_ogg.c" "${CONSOLE}/u360_pack.c" "${CONSOLE}/u360_video.c")
+    "${CONSOLE}/u360_imports.c" "${CONSOLE}/u360_ogg.c" "${CONSOLE}/u360_pack.c" "${CONSOLE}/u360_readahead.c"
+    "${CONSOLE}/u360_video.c")
 # console/w2c2/w2c2_base.h comes first: Spire360's copy with 64-bit memory
 # accesses as two 32-bit ones.
 target_include_directories(u360_player PRIVATE "${CONSOLE}/w2c2"

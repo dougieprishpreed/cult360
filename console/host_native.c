@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 #include "u360_host.h"
+#include "u360_shot.h"
 #ifdef U360_LHS_SIM
 unsigned long long u360_libm_calls[4];   /* w2c2_base.h: the console's library rounding and divides, counted */
 #endif
@@ -47,7 +48,6 @@ static unsigned long audio_frames;
 static FILE* wav;
 static clock_t started;
 static unsigned long loading_frames;   /* frames marked the loading screen (the console's host draws these again during a hold-up) */
-static unsigned long ahead_frames;     /* the hourglass's frames recorded ahead (not drawn) */
 
 /* U360_TRACE_TEX=<ctex dir>: the textures each frame draws and what they
  * cost the console (their .ctx sizes, runtime ones at 4 bytes a pixel), with
@@ -221,8 +221,19 @@ __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
 static volatile long io_opens, io_reads, io_seeks;
 static volatile unsigned long long io_bytes;
 static long io_park = -2;
+/* U360_IO_TRACE=<file>: every read of the object packs (OBJECTS<n>.PAK): "frame pack offset bytes" a line, in the
+ * order asked. tools/make_readahead.py lays the packs' pages out in that order for the console (console/xsdk/main.cpp). */
+static FILE* io_trace;
+static int io_traced = -1;
+#define IO_PACKS 8
+static struct { srt_file* f; int pack; unsigned long long at; } io_pack[IO_PACKS];
+static int io_pack_slot(srt_file* f) {
+    int i;
+    for (i = 0; i < IO_PACKS; i++) if (io_pack[i].f == f) return i;
+    return -1;
+}
 static int io_counts = -1;
-static char io_last_path[300] = "";
+static char io_last_path[300] = "", io_pack_path[300] = "";   /* the last file opened; the first object pack */
 static long io_open_now, io_open_most;   /* files open at once (xsdk has 32 slots in all) */
 int srt_plat_close_real(srt_file* f);
 int srt_plat_open(const char* path, int flags, srt_file** out) {
@@ -230,6 +241,13 @@ int srt_plat_open(const char* path, int flags, srt_file** out) {
     ++io_opens;
     snprintf(io_last_path, sizeof(io_last_path), "%s", path);
     r = srt_plat_open_real(path, flags, out);
+    if (io_traced < 0) { io_traced = getenv("U360_IO_TRACE") != NULL; if (io_traced) io_trace = fopen(getenv("U360_IO_TRACE"), "w"); }
+    if (r == 0) {
+        const char* o = strstr(path, "OBJECTS");
+        int i = o && strstr(o, ".PAK") ? io_pack_slot(NULL) : -1;
+        if (i >= 0 && io_pack_path[0] == 0) snprintf(io_pack_path, sizeof(io_pack_path), "%s", path);
+        if (i >= 0) { io_pack[i].f = *out; io_pack[i].pack = o[7] - '0'; io_pack[i].at = 0; }
+    }
     if (r == 0 && ++io_open_now > io_open_most) io_open_most = io_open_now;
     if (io_counts < 0) io_counts = getenv("U360_IO_COUNTS") != NULL;
     if (io_counts)
@@ -238,17 +256,86 @@ int srt_plat_open(const char* path, int flags, srt_file** out) {
     return r;
 }
 int srt_plat_close(srt_file* f) {
+    int i = f ? io_pack_slot(f) : -1;
+    if (i >= 0) io_pack[i].f = NULL;
     --io_open_now;
     return srt_plat_close_real(f);
 }
 int srt_plat_seek(srt_file* f, srt_i64 offset, int whence, srt_u64* newpos) {
+    int r = srt_plat_seek_real(f, offset, whence, newpos), i;
     ++io_seeks;
-    return srt_plat_seek_real(f, offset, whence, newpos);
+    if (r == 0 && (i = io_pack_slot(f)) >= 0) io_pack[i].at = *newpos;
+    return r;
+}
+/* U360_READS=1: the object packs' reads from READS.PAK as on the console (u360_readahead.c), its groups read here when
+ * a read waits for them; each byte held to the pack's own. */
+#include "u360_readahead.h"
+static int reads_on = -1;
+static srt_file* reads_file;
+static int reads_raw(void* ctx, unsigned off, void* dst, unsigned n) {
+    srt_u64 at;
+    size_t got = 0;
+    if (srt_plat_seek_real((srt_file*)ctx, (srt_i64)off, SRT_SEEK_SET, &at) != 0) return -1;
+    return srt_plat_read_real((srt_file*)ctx, dst, n, &got) == 0 && got == n ? 0 : -1;
+}
+static void reads_open(srt_file* pack) {
+    char path[600];
+    unsigned sizes[4] = { 0, 0, 0, 0 };
+    srt_u64 at;
+    size_t n = strlen(io_pack_path);
+    int k;
+    reads_on = 0;
+    if (!getenv("U360_READS") || n < 12 || n + 12 > sizeof(path)) return;
+    if (srt_plat_seek_real(pack, 0, SRT_SEEK_END, &at) != 0) return;
+    sizes[0] = (unsigned)at;
+    srt_plat_seek_real(pack, 0, SRT_SEEK_SET, &at);
+    snprintf(path, sizeof(path), "%.*s../READS.PAK", (int)(n - 12), io_pack_path);
+    if (srt_plat_open_real(path, SRT_OPEN_READ, &reads_file) != 0) { printf("[host] no %s\n", path); return; }
+    k = u360_ra_open(reads_raw, reads_file, sizes);
+    printf("[host] READS.PAK: %s (%d)\n", k == 0 ? "in use" : "refused", k);
+    reads_on = k == 0;
+}
+void u360_reads_report(void) {
+    if (reads_on != 1) return;
+    printf("[host] frame %ld: reads ahead: %u taken (%.1f MB), %u from the pack (%.1f MB), %u groups (%.1f MB), %u jumps, %u waits%s\n", frame_no,
+           u360_ra.hits, u360_ra.hit_bytes / 1048576, u360_ra.misses, u360_ra.miss_bytes / 1048576, u360_ra.groups,
+           u360_ra.read_bytes / 1048576, u360_ra.jumps, u360_ra.waits, u360_ra.failed ? ", FAILED" : "");
+}
+static void reads_check(srt_file* f, const unsigned char* got, size_t len) {
+    static unsigned char* own;
+    static size_t cap;
+    int slot = reads_on != 0 ? io_pack_slot(f) : -1, k, g;
+    size_t at = 0;
+    if (slot < 0) return;
+    if (reads_on < 0) reads_open(f);
+    if (reads_on != 1) return;
+    if (cap < len) { own = (unsigned char*)realloc(own, len); cap = len; }
+    while (at < len) {
+        unsigned n = len - at > RA_PIECE ? RA_PIECE : (unsigned)(len - at);
+        while ((k = u360_ra_read(io_pack[slot].pack, io_pack[slot].at + at, own + at, n)) == RA_WAIT) {
+            g = u360_ra_next();
+            if (g < 0) { printf("[host] READS.PAK: a wait with nothing to read\n"); exit(4); }
+            u360_ra.waits++;
+            u360_ra_begin(g);
+            u360_ra_end(g, u360_ra_load(g) == 0);
+        }
+        if (k == RA_MISS) break;
+        if (memcmp(own + at, got + at, n) != 0) { printf("[host] READS.PAK: wrong bytes for pack %d at %llu\n", io_pack[slot].pack, io_pack[slot].at + at); exit(4); }
+        at += n;
+    }
 }
 int srt_plat_read(srt_file* f, void* buf, size_t len, size_t* done) {
     long n = ++io_reads;
     int r = srt_plat_read_real(f, buf, len, done);
+    if (r == 0 && *done > 0) reads_check(f, (const unsigned char*)buf, *done);
     io_bytes += *done;
+    {
+        int i = io_pack_slot(f);
+        if (i >= 0 && f) {
+            if (io_trace) fprintf(io_trace, "%ld %d %llu %u\n", frame_no, io_pack[i].pack, io_pack[i].at, (unsigned)*done);
+            io_pack[i].at += *done;
+        }
+    }
     if (io_park == -2) io_park = getenv("U360_IO_PARK") ? atol(getenv("U360_IO_PARK")) : -1;
     if (io_counts < 0) io_counts = getenv("U360_IO_COUNTS") != NULL;
     if (io_counts && n % 100 == 0)
@@ -264,6 +351,7 @@ int srt_plat_read(srt_file* f, void* buf, size_t len, size_t* done) {
 #else
 static void stack_report(void) {}
 static void io_report(void) {}
+void u360_reads_report(void) {}
 #endif
 
 static void held_peak_check(void);
@@ -278,6 +366,7 @@ int u360_plat_frame_begin(void) {
         }
         frame_start = clock();
     }
+    if (frame_no > 0 && frame_no % 300 == 0) u360_reads_report();
     if (frame_no > 0 && frame_no % 300 == 0) {
         unsigned reserved, fails, out;
         static unsigned least = 0xFFFFFFFFu;
@@ -316,10 +405,10 @@ int u360_plat_frame_begin(void) {
         unsigned am[7];
         u360_audio_memory(am);
         printf("[host] frame %ld: %.1f fps; last frame %lu views, %lu items, %lu vertices, %lu 3D vertices, %lu GPU mesh draws; textures %lu files, %lu runtime; "
-               "audio %.1f s; memory %u MB; bad lists %lu; items off the sprite pages %u; loading-screen frames %lu (%lu recorded ahead); "
+               "audio %.1f s; memory %u MB; bad lists %lu; items off the sprite pages %u; loading-screen frames %lu; "
                "audio memory: %u clips decoded %u KB (peak %u), compressed %u KB open + %u KB kept, stream buffers %u KB, %u decoders\n",
                frame_no, frame_no / (secs > 0 ? secs : 1), views_seen, draw_items, draw_vertices, draw_vertices3d, draw_meshes3d, textures_files,
-               textures_pixels, audio_frames / 48000.0, u360_memory_kb() / 1024, bad_lists, u360_remap_misses(), loading_frames, ahead_frames,
+               textures_pixels, audio_frames / 48000.0, u360_memory_kb() / 1024, bad_lists, u360_remap_misses(), loading_frames,
                am[0], am[1], am[2], am[3], am[4], am[5], am[6]);
         fflush(stdout);
     }
@@ -358,13 +447,181 @@ static FILE* dump_px;     /* <file>.px: the runtime textures' pixels (fonts, vid
 static struct { unsigned char* px; int w, h, fresh; } dump_tex[TRACE_IDS];
 
 void u360_plat_render_wait(void) {}
+void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* out);
+
+/* The frame written to the dump file (tools/draw_dump.py). */
+static void dump_frame(const u360_frame* f) {
+    unsigned v, i;
+    unsigned head[7];   /* tools/draw_dump.py reads it */
+    head[0] = (unsigned)frame_no;
+    head[1] = 20 + f->view_count * (unsigned)sizeof(u360_view) + f->item_count * (unsigned)sizeof(u360_item) +
+              f->vertex_count * (unsigned)sizeof(u360_vertex) + f->fx_count * (unsigned)sizeof(u360_fx) +
+              f->vertex3d_count * (unsigned)sizeof(u360_vertex3d);
+    head[2] = f->view_count;
+    head[3] = f->item_count;
+    head[4] = f->vertex_count;
+    head[5] = f->fx_count;
+    head[6] = f->vertex3d_count;
+    /* the GPU's meshes after the CPU's vertices, their items pointing there (mesh and block kept to tell them) */
+    for (i = 0; i < f->item_count; i++) if (f->items[i].mesh) head[6] += f->items[i].count;
+    head[1] += (head[6] - f->vertex3d_count) * (unsigned)sizeof(u360_vertex3d);
+    fwrite(head, 4, 7, dump_file);
+    fwrite(f->views, sizeof(u360_view), f->view_count, dump_file);
+    for (i = 0, v = f->vertex3d_count; i < f->item_count; i++) {
+        u360_item it = f->items[i];
+        if (it.mesh) { it.first = v; v += it.count; }
+        fwrite(&it, sizeof(it), 1, dump_file);
+    }
+    fwrite(f->vertices, sizeof(u360_vertex), f->vertex_count, dump_file);
+    fwrite(f->fx, sizeof(u360_fx), f->fx_count, dump_file);
+    fwrite(f->vertices3d, sizeof(u360_vertex3d), f->vertex3d_count, dump_file);
+    for (i = 0; i < f->item_count; i++)
+        if (f->items[i].mesh) {
+            u360_vertex3d* o = (u360_vertex3d*)malloc(f->items[i].count * sizeof(u360_vertex3d));
+            if (!o) exit(3);
+            u360_expand_mesh(f, &f->items[i], o);
+            fwrite(o, sizeof(*o), f->items[i].count, dump_file);
+            free(o);
+        }
+    for (i = 0; i < f->item_count; i++) {
+        int id = f->items[i].texture;
+        if (id >= 0 && id < TRACE_IDS && dump_px && dump_tex[id].fresh) {
+            unsigned ph[4];
+            ph[0] = (unsigned)frame_no; ph[1] = (unsigned)id; ph[2] = (unsigned)dump_tex[id].w; ph[3] = (unsigned)dump_tex[id].h;
+            fwrite(ph, 4, 4, dump_px);
+            fwrite(dump_tex[id].px, 4, (size_t)dump_tex[id].w * dump_tex[id].h, dump_px);
+            dump_tex[id].fresh = 0;
+        }
+    }
+}
+
+/* The console keeps the loading screen moving on a thread of its own (u360_shot.h): here each kept one is checked against
+ * the next, turned to the same moment by the clock. A shot's ring must lie where the game's own next frame has them.
+ * U360_DUMP_SHOTS=1: the dumped frames of a loading screen are the shots, half a second on. */
+static u360_shot shot_now, shot_last;
+static unsigned long shot_frames, shot_kept, shot_alone, shot_checked;
+static float shot_off, shot_scroll;
+static double host_ms(void) {
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+/* U360_BOOT_SHOT=<file>: the console's boot picture (u360_shot.h): of the loading screens that go by, the one with its
+ * ring nearest half full. */
+static void boot_shot(const u360_shot* s) {
+    static const char* path;
+    static float best = 0.2f;
+    static u360_shot o;
+    char keys[U360_HOST_TEXTURES][U360_SHOT_KEY];
+    unsigned k, i, head[7];
+    int ids[U360_HOST_TEXTURES], n = 0;
+    float full = 0.0f;
+    FILE* q;
+    if (!path) { path = getenv("U360_BOOT_SHOT"); if (!path) path = ""; }
+    if (!*path) return;
+    for (k = 0; k < s->spin_count; k++) {
+        const u360_item* it = &s->items[s->spins[k].item];
+        float area = 0.0f, r = 0.0f;
+        if (it->mode != 7 || s->spins[k].rate == 0.0f) continue;   /* the ring: the mask the glow shows through */
+        for (i = it->first; i + 2 < it->first + it->count; i += 3) {
+            const u360_vertex* v = s->vertices + i;
+            area += fabsf((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y)) * 0.5f;
+        }
+        for (i = it->first; i < it->first + it->count; i++) {
+            float dx = s->vertices[i].x - s->spins[k].x, dy = s->vertices[i].y - s->spins[k].y, d = sqrtf(dx * dx + dy * dy);
+            if (d > r) r = d;
+        }
+        if (r > 0.0f) full = area / (2.0f * r * r);   /* a full one: a square of that half diagonal */
+        break;
+    }
+    if (fabsf(full - 0.5f) >= best) return;
+    o = *s;
+    memset(keys, 0, sizeof(keys));
+    for (k = 0; k < o.item_count + o.fx_count; k++)
+        for (i = 0; i < 3; i++) {
+            int* t = k >= o.item_count ? &o.fx[k - o.item_count].textures[i] : i == 0 ? &o.items[k].texture : &o.items[k].textures[i - 1];
+            int j;
+            if (*t < 0) continue;
+            for (j = 0; j < n && ids[j] != *t; j++) {}
+            if (j == n) {
+                if (n == U360_HOST_TEXTURES || *t >= TRACE_IDS || !tex_key[*t] || strlen(tex_key[*t]) >= U360_SHOT_KEY) {
+                    printf("[host] the boot's picture not made: texture %d\n", *t);
+                    return;
+                }
+                ids[n] = *t;
+                strcpy(keys[n++], tex_key[*t]);
+            }
+            *t = j;
+        }
+    q = fopen(path, "wb");
+    if (!q) { printf("[host] cannot write %s\n", path); return; }
+    best = fabsf(full - 0.5f);
+    memcpy(head, "CSHT", 4);
+    head[1] = 1; head[2] = o.item_count; head[3] = o.vertex_count; head[4] = o.fx_count; head[5] = o.spin_count; head[6] = (unsigned)n;
+    fwrite(head, 4, 7, q);
+    fwrite(&o.view, sizeof(o.view), 1, q);
+    fwrite(o.items, sizeof(u360_item), o.item_count, q);
+    fwrite(o.vertices, sizeof(u360_vertex), o.vertex_count, q);
+    fwrite(o.fx, sizeof(u360_fx), o.fx_count, q);
+    fwrite(o.spins, sizeof(u360_spin), o.spin_count, q);
+    fwrite(keys, U360_SHOT_KEY, (size_t)n, q);
+    fclose(q);
+    printf("[host] the boot's picture: frame %ld, ring %.2f full, %u items, %u vertices, %d textures\n", frame_no, full, o.item_count, o.vertex_count, n);
+}
+static void shot_check(const u360_frame* f) {
+    static int dump_shots = -1;
+    double t = host_ms();
+    int took;
+    unsigned k, n;
+    if (dump_shots < 0) dump_shots = getenv("U360_DUMP_SHOTS") != NULL;
+    if (!f->loading) {
+        if (shot_frames)
+            printf("[host] loading screen to frame %ld: %lu frames, %lu kept (%lu with nothing else drawn), %u items, %u vertices, %u moving; "
+                   "%lu compared with the frame before moved on by the clock, at most %.2f px and %.4f of a noise's width apart\n",
+                   frame_no, shot_frames, shot_kept, shot_alone, shot_last.item_count, shot_last.vertex_count, shot_last.spin_count, shot_checked, shot_off, shot_scroll);
+        shot_frames = shot_kept = shot_alone = shot_checked = 0;
+        shot_off = shot_scroll = 0.0f;
+        return;
+    }
+    shot_frames++;
+    if (!(took = u360_shot_take(&shot_now, f, t))) return;
+    if (took == 2) shot_alone++;
+    if (shot_kept++) {
+        u360_frame a, c;
+        u360_shot_frame(&shot_last, t, &a);
+        u360_shot_frame(&shot_now, t, &c);
+        for (n = 0; n < shot_last.spin_count && n < shot_now.spin_count; n++) {
+            const u360_item *x = &a.items[shot_last.spins[n].item], *y = &c.items[shot_now.spins[n].item];
+            if (x->count != y->count || x->texture != y->texture) continue;
+            for (k = 0; k < x->count; k++)   /* the same mesh: a ring filled further is another */
+                if (a.vertices[x->first + k].u != c.vertices[y->first + k].u || a.vertices[x->first + k].v != c.vertices[y->first + k].v) break;
+            if (k < x->count) continue;
+            shot_checked++;
+            if (x->mode == 52 && y->mode == 52)
+                for (k = 6; k < 12; k++) {
+                    float d = fabsf(a.fx[x->block].v[k] - c.fx[y->block].v[k]);
+                    if (d > 0.5f) d = 1.0f - d;
+                    if (d > shot_scroll) shot_scroll = d;
+                }
+            for (k = 0; k < x->count; k++) {
+                float dx = a.vertices[x->first + k].x - c.vertices[y->first + k].x, dy = a.vertices[x->first + k].y - c.vertices[y->first + k].y;
+                float d = sqrtf(dx * dx + dy * dy);
+                if (d > shot_off) shot_off = d;
+            }
+        }
+    }
+    shot_last = shot_now;
+    boot_shot(&shot_now);
+    if (dump_shots && dump_file && dump_every > 0 && frame_no % dump_every == 0) {
+        u360_frame a;
+        u360_shot_frame(&shot_now, t + 500.0, &a);
+        dump_frame(&a);
+    }
+}
 
 void u360_plat_draw(const u360_frame* f) {
     unsigned v, i;
-    if (f->loading & 0x40000000u) {   /* the console keeps these, it doesn't draw them */
-        ++ahead_frames;
-        return;
-    }
+    shot_check(f);
     if (f->loading) ++loading_frames;
     if (drawn_trace) {
         fprintf(drawn_trace, "F %ld %d", frame_no, f->loading ? 1 : 0);
@@ -403,34 +660,7 @@ void u360_plat_draw(const u360_frame* f) {
                     }
         }
     }
-    if (dump_file && dump_every > 0 && frame_no % dump_every == 0) {
-        unsigned head[7];   /* tools/draw_dump.py reads it */
-        head[0] = (unsigned)frame_no;
-        head[1] = 20 + f->view_count * (unsigned)sizeof(u360_view) + f->item_count * (unsigned)sizeof(u360_item) +
-                  f->vertex_count * (unsigned)sizeof(u360_vertex) + f->fx_count * (unsigned)sizeof(u360_fx) +
-                  f->vertex3d_count * (unsigned)sizeof(u360_vertex3d);
-        head[2] = f->view_count;
-        head[3] = f->item_count;
-        head[4] = f->vertex_count;
-        head[5] = f->fx_count;
-        head[6] = f->vertex3d_count;
-        fwrite(head, 4, 7, dump_file);
-        fwrite(f->views, sizeof(u360_view), f->view_count, dump_file);
-        fwrite(f->items, sizeof(u360_item), f->item_count, dump_file);
-        fwrite(f->vertices, sizeof(u360_vertex), f->vertex_count, dump_file);
-        fwrite(f->fx, sizeof(u360_fx), f->fx_count, dump_file);
-        fwrite(f->vertices3d, sizeof(u360_vertex3d), f->vertex3d_count, dump_file);
-        for (i = 0; i < f->item_count; i++) {
-            int id = f->items[i].texture;
-            if (id >= 0 && id < TRACE_IDS && dump_px && dump_tex[id].fresh) {
-                unsigned ph[4];
-                ph[0] = (unsigned)frame_no; ph[1] = (unsigned)id; ph[2] = (unsigned)dump_tex[id].w; ph[3] = (unsigned)dump_tex[id].h;
-                fwrite(ph, 4, 4, dump_px);
-                fwrite(dump_tex[id].px, 4, (size_t)dump_tex[id].w * dump_tex[id].h, dump_px);
-                dump_tex[id].fresh = 0;
-            }
-        }
-    }
+    if (dump_file && dump_every > 0 && frame_no % dump_every == 0) dump_frame(f);
     {
         unsigned drawn[64], nd = 0, cur = 0, k;
         int open = 0;

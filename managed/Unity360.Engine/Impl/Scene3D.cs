@@ -366,6 +366,8 @@ namespace Unity360.Engine
             public Color32[] Colors;
             public int[] Triangles;
             public Renderer Renderer;
+            /// <summary>The renderer's own record when its gatherer has it at hand (else found from Renderer).</summary>
+            internal NRenderer Owner;
             /// <summary>Kind 3 with Scene3D.SkinOnHost: the renderer whose bones pose Mesh (the bind pose) on the host.</summary>
             public NSkinnedMeshRenderer Skin;
             public string Name;
@@ -385,7 +387,7 @@ namespace Unity360.Engine
             {
                 Centered = false; Pass = 0; HasMvp = false; Fill = default;
                 Mesh = null; SubMesh = 0; World = default; Material = null; Mat = null; Texture = null; Color = Color.white;
-                Queue = 0; Distance = 0f; Kind = 0; Vertices = null; Uv = null; Colors = null; Triangles = null; Renderer = null;
+                Queue = 0; Distance = 0f; Kind = 0; Vertices = null; Uv = null; Colors = null; Triangles = null; Renderer = null; Owner = null;
                 Skin = null; Name = null; Sequence = 0; SortLayer = SortOrder = 0; Stamp = 0;
             }
             /// <summary>Canvas meshes: hierarchy order within their canvas (drawn back to front by canvas, then in order).</summary>
@@ -668,13 +670,11 @@ namespace Unity360.Engine
             // whose scoring squares sorted by their straight distance came under the next columns' glows (one of three
             // shown, rp08)
             d.Distance = SortDistance(v, c);
-            if (d.Queue >= 2500)
-            {
-                if (d.Renderer != null && Objects.Of(d.Renderer) is NRenderer nr) { d.SortLayer = SortingLayers.Index(nr.SortingLayerID); d.SortOrder = nr.SortingOrder; }
-                else if (canvasLayer >= 0) { d.SortLayer = canvasLayer; d.SortOrder = canvasOrder; }
-                else d.SortLayer = defaultLayer >= 0 ? defaultLayer : (defaultLayer = SortingLayers.Index(0));
-                v.Transparent.Add(d);
-            }
+            var nr = d.Owner ?? (d.Renderer != null ? Objects.Of(d.Renderer) as NRenderer : null);
+            if (nr != null) { d.SortLayer = SortingLayers.Index(nr.SortingLayerID); d.SortOrder = nr.SortingOrder; }
+            else if (canvasLayer >= 0) { d.SortLayer = canvasLayer; d.SortOrder = canvasOrder; }
+            else d.SortLayer = defaultLayer >= 0 ? defaultLayer : (defaultLayer = SortingLayers.Index(0));
+            if (d.Queue >= 2500) v.Transparent.Add(d);
             else { d.Sequence = v.Opaque.Count; v.Opaque.Add(d); }
         }
 
@@ -707,11 +707,15 @@ namespace Unity360.Engine
         static readonly Comparison<Draw> transparentOrder = (a, b) => a.SortLayer != b.SortLayer ? a.SortLayer.CompareTo(b.SortLayer)
             : a.SortOrder != b.SortOrder ? a.SortOrder.CompareTo(b.SortOrder)
             : a.Queue != b.Queue ? a.Queue.CompareTo(b.Queue) : a.Distance != b.Distance ? b.Distance.CompareTo(a.Distance) : a.Sequence.CompareTo(b.Sequence);
-        // Unity's order for opaque renderers: render queue, then roughly nearer first (Camera.opaqueSortMode Default on
+        // Unity's order for opaque renderers: sorting layer, order in layer, render queue, then roughly nearer first (Camera.opaqueSortMode Default on
         // desktop GPUs); gathered order among equals. By queue alone (an unstable sort) two surfaces the PS1 snap puts at
         // the same height came in any order: the desk polaroid 0.009 above the newspaper (a snap step is 1/64) went under
-        // it as the view moved (rp15). Nearer first also lets the GPU's hierarchical depth skip hidden pixels.
-        static readonly Comparison<Draw> opaqueOrder = (a, b) => a.Queue != b.Queue ? a.Queue.CompareTo(b.Queue)
+        // it as the view moved (rp15). Nearer first also lets the GPU's hierarchical depth skip hidden pixels. The sorting
+        // layer and order first: the ground's sprite shapes are opaque and write no depth, laid over each other by their
+        // orders (run 17: the altar path's black shape and its stones, in one plane).
+        static readonly Comparison<Draw> opaqueOrder = (a, b) => a.SortLayer != b.SortLayer ? a.SortLayer.CompareTo(b.SortLayer)
+            : a.SortOrder != b.SortOrder ? a.SortOrder.CompareTo(b.SortOrder)
+            : a.Queue != b.Queue ? a.Queue.CompareTo(b.Queue)
             : a.Distance != b.Distance ? a.Distance.CompareTo(b.Distance) : a.Sequence.CompareTo(b.Sequence);
 
         static Draw NewDraw()
@@ -1133,7 +1137,7 @@ namespace Unity360.Engine
                     continue;
                 }
                 var d = NewDraw();
-                d.Mesh = md; d.SubMesh = sub; d.World = world; d.Material = mat; d.Mat = ms; d.Kind = kind; d.Renderer = (Renderer)r.Managed; d.Skin = skin;
+                d.Mesh = md; d.SubMesh = sub; d.World = world; d.Material = mat; d.Mat = ms; d.Kind = kind; d.Renderer = (Renderer)r.Managed; d.Owner = r; d.Skin = skin;
                 if (hasMvpNow) { d.Mvp = mvpNow; d.HasMvp = true; }
                 d.Texture = ms != null && ms.Textures.TryGetValue(mainTexId, out var tx) ? tx : null;
                 d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? (Color)col : Color.white;
@@ -1176,7 +1180,7 @@ namespace Unity360.Engine
                 if (mat == null) continue;
                 var ms = r.StateOf(slot, mat);
                 var d = NewDraw();
-                d.Mesh = md; d.SubMesh = s; d.World = world; d.Material = mat; d.Mat = ms; d.Kind = 0; d.Renderer = (Renderer)r.Managed;
+                d.Mesh = md; d.SubMesh = s; d.World = world; d.Material = mat; d.Mat = ms; d.Kind = 0; d.Renderer = (Renderer)r.Managed; d.Owner = r;
                 if (hasMvpNow) { d.Mvp = mvpNow; d.HasMvp = true; }
                 d.Texture = r.Textures[s];
                 d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? r.Color * (Color)col : r.Color;
