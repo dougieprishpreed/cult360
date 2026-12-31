@@ -297,6 +297,7 @@ namespace Cult360.Player
                 || n.StartsWith("Legacy Shaders/VertexLit", StringComparison.Ordinal) || n.StartsWith("ProBuilder6/Standard", StringComparison.Ordinal))
                 k |= 1;
             if (n.Contains("Additive") || n.EndsWith("/Add", StringComparison.Ordinal)) k |= 8;
+            if (n == "Effects/AlphaTowardsCamera_Additive") k |= 65536;
             if (n.StartsWith("TextMeshPro/Distance", StringComparison.Ordinal) || n.StartsWith("TextMeshPro/Mobile/Distance", StringComparison.Ordinal)) k |= 32;
             if (Effects.ModeOf(s) == Effects.Particle) k |= 32768;
             shaderKind[s] = k;
@@ -388,6 +389,7 @@ namespace Cult360.Player
             // PS1Shader's depth offset (Offset [_Offset], 1): the eye and the angle a pixel of this view spans (perspective
             // views; 0: none), for the vertices' pull toward the eye (u360_mesh.vert)
             e[126] = v.Eye.x; e[127] = v.Eye.y; e[128] = v.Eye.z;
+            eyeAt = v.Eye;
             float ph = v.Pixel.height > 0 ? v.Pixel.height : 720f;
             e[129] = v.Camera != null && !v.Camera.Ortho && v.Proj.m11 > 1e-6f ? 2f / (v.Proj.m11 * ph) : 0f;
             DrawEnv(e);
@@ -462,6 +464,7 @@ namespace Cult360.Player
             }
             Matrix4x4 mvp;
             if (d.HasMvp) mvp = d.Mvp; else MathX.Mul(in vp, in d.World, out mvp);
+            if ((flags & 65536) != 0) { LightRay(d, ms, tex, flags, in mvp, a); return; }
             a[0] = 0; a[1] = 0; a[2] = 0; a[3] = tex;
             f[5] = Cutoff(ms);
             // column-major, as Matrix4x4 lays out its fields (m00 m10 m20 m30 m01 ...): copied whole
@@ -534,6 +537,72 @@ namespace Cult360.Player
             }
         }
 
+        static readonly int timeOfDayId = ShaderProps.Id("_TimeOfDayColor"), lightColorId = ShaderProps.Id("_LightColor"), useTimeOfDayId = ShaderProps.Id("_UseTimeOfDayColor"),
+            transitionId = ShaderProps.Id("_TransitionDistance"), fallOffId = ShaderProps.Id("_FallOff"), maxAlphaId = ShaderProps.Id("_MaxAlphaClamp");
+        static Vector2[] rayUv = new Vector2[8];
+        static Color32[] rayColors = new Color32[8];
+
+        /// <summary>
+        /// Effects/AlphaTowardsCamera_Additive (the rooms' god rays, large quads floating among the trees): a corner's share is
+        /// clamp((1 - min(1, (its distance from the camera / _TransitionDistance) ^ _FallOff)) x the particle's alpha, 0,
+        /// _MaxAlphaClamp), and it counts twice, as the colour and as the alpha that scales it onto the picture; the tint is
+        /// the lighting's _TimeOfDayColor (or the material's _LightColor), its alpha too. Worked out for each corner here; the
+        /// texel's alpha to the third power in meshray.frag (mode 55). Drawn as plain additive before: a ray drifting past the
+        /// camera swept the first room as a white wedge.
+        /// </summary>
+        static void LightRay(Scene3D.Draw d, MaterialState ms, int tex, int flags, in Matrix4x4 mvp, int* a)
+        {
+            var at = d.Mesh != null ? d.Mesh.Vertices : d.Vertices;
+            var tris = d.Mesh != null ? (d.SubMesh < d.Mesh.SubMeshes.Count ? d.Mesh.SubMeshes[d.SubMesh] : null) : d.Triangles;
+            if (at == null || at.Length == 0 || tris == null || tris.Length == 0) return;
+            var from = d.Mesh != null ? d.Mesh.Colors : d.Colors;
+            if (from != null && from.Length != at.Length) from = null;
+            float F(int id, float def) => ms != null && ms.Floats.TryGetValue(id, out float v) ? v : def;
+            float reach = Math.Max(1e-3f, F(transitionId, 0.08f)), fall = F(fallOffId, 0f), most = F(maxAlphaId, 0.5f), own = F(useTimeOfDayId, 0f);
+            var day = ShaderProps.Globals.Vectors.TryGetValue(timeOfDayId, out var g) ? g : default;
+            var light = ms != null && ms.Vectors.TryGetValue(lightColorId, out var l) ? l : default;
+            var tint = day + (light - day) * own;
+            float r = d.Color.r * tint.x * tint.w, gr = d.Color.g * tint.y * tint.w, b = d.Color.b * tint.z * tint.w;
+            int n = at.Length;
+            if (rayColors.Length < n) { rayColors = new Color32[n]; rayUv = new Vector2[n]; }
+            bool shows = false;
+            for (int i = 0; i < n; i++)
+            {
+                var c = from != null ? from[i] : new Color32(255, 255, 255, 255);
+                float va = d.Color.a * c.a / 255f, dist = (d.World.MultiplyPoint3x4(at[i]) - eyeAt).magnitude;
+                float x = 1f - Math.Min(1f, MathF.Pow(Math.Max(1e-3f, dist) / reach, fall));
+                x = Math.Min(Math.Max(x * va, 0f), most);
+                float k = x * x * va;   // the vertex's alpha a third time with the texel's
+                var o = new Color32((byte)(Mathf.Clamp01(r * k * c.r / 255f) * 255f + 0.5f), (byte)(Mathf.Clamp01(gr * k * c.g / 255f) * 255f + 0.5f),
+                    (byte)(Mathf.Clamp01(b * k * c.b / 255f) * 255f + 0.5f), 255);
+                shows |= (o.r | o.g | o.b) != 0;
+                rayColors[i] = o;
+            }
+            if (!shows) return;
+            if (d.Mesh != null)
+            {
+                var u0 = d.Mesh.Uv[0];
+                for (int i = 0; i < n; i++) rayUv[i] = u0 != null && i < u0.Length ? new Vector2(u0[i].x, u0[i].y) : default;
+            }
+            var f = (float*)a;
+            for (int i = 0; i < 52; i++) a[i] = 0;
+            a[3] = tex; a[4] = 65536 | 16 | 8 | (flags & 448);   // (8: fog fades it to nothing)
+            *(Matrix4x4*)(f + 6) = mvp;
+            f[34] = f[35] = f[36] = f[37] = 1f;
+            var w = d.World;
+            float det = w.m00 * (w.m11 * w.m22 - w.m12 * w.m21) - w.m01 * (w.m10 * w.m22 - w.m12 * w.m20) + w.m02 * (w.m10 * w.m21 - w.m11 * w.m20);
+            a[39] = det < 0f ? 2 : 1;   // Cull Back, turned round for a mirrored ray
+            a[46] = n; a[50] = tris.Length;
+            fixed (Vector3* p = at)
+            fixed (Vector2* uv = d.Mesh != null ? rayUv : d.Uv)
+            fixed (Color32* c = rayColors)
+            fixed (int* t = tris)
+            {
+                a[47] = (int)p; a[48] = (int)uv; a[49] = (int)c; a[51] = (int)t;
+                DrawMesh(a);
+            }
+        }
+
         /// <summary>
         /// TextMesh Pro's distance-field text in the scene (u360_draw3d.inc, meshsdf.frag): its edge in the cutoff (5), its
         /// sharpness (40), an underlay's uv offset (41/42). An underlay first, a draw of its own (flags 2048: its colour
@@ -560,6 +629,8 @@ namespace Cult360.Player
 
         /// <summary>The view being drawn: its pixel size (SDF text's sharpness).</summary>
         static float viewW = 1f, viewH = 1f;
+        /// <summary>Its camera's place (Env).</summary>
+        static Vector3 eyeAt;
 
         /// <summary>The 3D views, each followed by its camera's UI items; then the overlay canvases.</summary>
         static void DrawFrame3D(List<RenderList.View> ui)

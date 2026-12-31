@@ -472,7 +472,7 @@ const size_t LOAD_ARENA = 8u << 20;
 
 // 3D items: modes 40-48, and 50 (opaque or cut out, depth tested, not written: PS1Shader's _ZWrite 0, the alarm siren);
 // their pipelines' index (9 for mode 50), -1 for other items
-static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m == 53 || m == 54 ? (int)m - 43 : -1; }
+static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m >= 53 && m <= 55 ? (int)m - 43 : -1; }
 // (53 and 54, the game's particle shader in the scene: 10 and 11, their pipelines made when first drawn, particle3d)
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_PREMULTEX, MODE_PREMULGAMMA, MODE_LIGHTRAY,
        MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_PARTICLE, MODE_PARTICLEPOLAR, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
@@ -916,7 +916,7 @@ private:
     // (0 opaque, 1 alpha blended, 2 cut out, 3 additive) and the frames' 3D vertex rings.
     VkShaderModule vert3d_ = VK_NULL_HANDLE, mesh_frag_ = VK_NULL_HANDLE, meshcut_frag_ = VK_NULL_HANDLE, meshsdf_frag_ = VK_NULL_HANDLE,
                    meshpremul_frag_ = VK_NULL_HANDLE;
-    VkPipeline pipes3d_[10];   // 4: TextMesh Pro's SDF text, blended; 5: blended writing depth; 6: blended, texture premultiplied
+    VkPipeline pipes3d_[13] = {};   // 12: the god rays (mode 55; 10 and 11, the particle shader, have their own); 4: TextMesh Pro's SDF text, blended; 5: blended writing depth; 6: blended, texture premultiplied
     VkBuffer vbuf3d_ = VK_NULL_HANDLE;
     VkDeviceMemory vmem3d_ = VK_NULL_HANDLE;
     unsigned char* vmap3d_ = NULL;
@@ -1473,6 +1473,7 @@ bool Renderer::init() {
     if (!(pipes3d_[7] = make_pipeline3d(mesh_frag_, 7))) return false;   // Quick Outline's mask
     if (!(pipes3d_[8] = make_pipeline3d(mesh_frag_, 8))) return false;   // its fill
     if (!(pipes3d_[9] = make_pipeline3d(meshcut_frag_, 9))) return false;   // opaque, depth not written
+    if (!(pipes3d_[12] = make_pipeline3d(module(meshray_frag_spirv, MESHRAY_FRAG_SPIRV_BYTES), 3))) return false;   // the god rays, additive
     gpu_meshes_ = u360_gpu_meshes != 0;
     vring3d_ = gpu_meshes_ ? VERTEX3D_RING_GPU : VERTEX3D_RING;
     void* vm3 = NULL;
@@ -4215,9 +4216,14 @@ volatile double g_last_draw_ms = 0;          // when the game's last frame was d
 volatile double g_shot_handed_ms = 0;
 volatile unsigned g_shot_handed = 0, g_shot_heavy = 0;
 
-volatile bool g_boot_shot = false;            // the boot's picture shows: the game has drawn nothing yet
+// GameData/BOOT.SHOT (u360_shot.h): the game's loading icon while the game has drawn only black for BOOT_BLACK_MS, from
+// the console's start until the title's scene: the game shows no icon there (31 s before the first logo in run 17, 13 s
+// before the title). The logos' own black moments are single frames. Changed with g_shot_lock held.
+const double BOOT_BLACK_MS = 500;
+volatile bool g_boot_shot = false;            // it was read, and the title's scene hasn't drawn yet
+volatile double g_black_since = 0;            // when the game's frames went black; 0: the last one had a picture
+unsigned g_boot_shots = 0;
 
-// GameData/BOOT.SHOT (u360_shot.h): the game's loading icon from the console's start until the game's first picture.
 void boot_shot() {
     FILE* q = fopen("game:/GameData/BOOT.SHOT", "rb");
     if (!q) { logf("no GameData/BOOT.SHOT: black until the game draws"); return; }
@@ -4230,25 +4236,52 @@ void boot_shot() {
     int textures = u360_shot_load(&g_shot_next, buf, n, &keys);
     if (textures >= 0) {
         for (int k = 0; k < textures; ++k) u360_plat_texture_file(k, keys + k * U360_SHOT_KEY);
-        g_shot_next.at_ms = now_ms();
+        g_black_since = g_shot_next.at_ms = now_ms();
         g_shot_new = g_boot_shot = g_shot_on = true;
+        g_boot_shots = 1;
     }
     pthread_mutex_unlock(&g_shot_lock);
     free(buf);
     if (textures < 0) logf("GameData/BOOT.SHOT isn't one this build reads: black until the game draws");
 }
 
+// The replay thread: black long enough for the boot's picture to come up.
+void black_wait() {
+    if (!g_boot_shot || g_shot_on || g_black_since == 0 || now_ms() - g_black_since < BOOT_BLACK_MS) return;
+    pthread_mutex_lock(&g_shot_lock);
+    if (g_boot_shot && g_black_since != 0) {
+        g_shot_drawn_by_game = false;
+        g_shot_new = g_shot_on = true;
+        ++g_boot_shots;
+    }
+    pthread_mutex_unlock(&g_shot_lock);
+}
+
+// The game's thread, up to the title: whether the frame is black and the boot's picture shows instead of it.
+bool black_frame(const u360_frame* f) {
+    if (u360_frame_black(f) && !f->loading) {
+        if (g_black_since == 0) g_black_since = now_ms();
+        if (!g_shot_on) return false;
+        struct timespec ts = { 0, 12000000 };   // (the display's rate about: nothing waits for a vblank now)
+        nanosleep(&ts, NULL);
+        return true;
+    }
+    bool title = f->loading != 0;
+    for (unsigned k = 0; k < f->item_count && !title; ++k) title = f->items[k].mesh != 0;
+    pthread_mutex_lock(&g_shot_lock);
+    if (g_shot_on) logf("the game's picture after %u ms of black: frame %u, %u items", (unsigned)(now_ms() - g_black_since), (unsigned)g_frames_seen, f->item_count);
+    g_black_since = 0;
+    g_shot_on = false;
+    if (title) g_boot_shot = false;
+    pthread_mutex_unlock(&g_shot_lock);
+    if (title) logf("the title's scene draws: the boot's loading icon came up %u times", g_boot_shots);
+    return false;
+}
+
 // The game's thread: a loading screen's frame handed over. True: there is nothing else to draw in it.
 bool shot_hand_over(const u360_frame* f) {
-    if (g_boot_shot) {
-        if (f->item_count == 0 && !f->loading) {
-            struct timespec ts = { 0, 8000000 };
-            nanosleep(&ts, NULL);
-            return true;
-        }
-        g_boot_shot = false;
-        logf("the game's first picture: frame %u, %u ms after the loading icon came up", (unsigned)g_frames_seen, (unsigned)(now_ms() - g_shot.at_ms));
-    }
+    if (g_boot_shot && !f->loading) return black_frame(f);
+    if (g_boot_shot) black_frame(f);
     if (!f->loading || !f->cover) {
         g_shot_on = false;
         g_log_loading = false;
@@ -4305,6 +4338,7 @@ void* replay_thread(void*) {
             g_stage = game_stage;
             continue;
         }
+        black_wait();
         if (!g_shot_on || !g_renderer) {
             if (showing) {
                 showing = have = false;

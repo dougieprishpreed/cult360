@@ -36,7 +36,8 @@
  * its colour the draw's alone (the vertex colours' alpha only). flags 4096: Quick Outline's mask (mode 47: the stencil set to
  * 1 over the object, depth ignored, no colour); flags 8192: its fill (mode 48: blended where the stencil is not 1, depth
  * ignored, both faces). flags 16384: opaque (or cut out, flags 2) without writing depth (mode 50: PS1Shader's _ZWrite 0,
- * the alarm siren, whose inner parts drawn after its dome show over it).
+ * the alarm siren, whose inner parts drawn after its dome show over it). flags 65536: the game's god rays (mode 55:
+ * additive, the texel's alpha to the third power; their fade is in their corners' colours).
  * The items: mode 40 opaque, 41 alpha blended, 42 cut out (blend alpha = cutoff), 43 additive, 44 SDF text,
  * 45 alpha blended writing depth.
  *
@@ -622,7 +623,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     /* 45: blended and writing depth (flags 512: a material's _ZWrite 1 with alpha blending) */
     /* 32768: the particle shader (slots 52 on: fx_read), drawn from vertices made here: its four textures leave no
      * descriptor set for the GPU meshes' constants */
-    mode = (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
+    mode = (flags & 65536) ? 55u : (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
          : (flags & 4) ? ((flags & 1024) ? 46u : (flags & 512) ? 45u : 41u) : (flags & 16384) ? 50u : (flags & 2) ? 42u : 40u;
     if (mode != 42) fill[0] = fill[1] = fill[2] = fill[3] = 0.0f;
     if (mode == 50 && !(flags & 2)) cutoff = 0.0f;   /* meshcut.frag: nothing cut */
@@ -712,7 +713,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     it->first = draw_vert3d_count;
     it->x0 = 1.0f; it->x1 = 0.0f;   /* no box: drawn wherever it lands */
     it->textures[0] = it->textures[1] = -1;
-    if (mode >= 52) {
+    if (mode >= 52 && mode <= 54) {
         int at = fx_read(fxp, fx_colour, &fx_data);
         if (at < 0) { draw_item_count--; return; }
         it->block = (unsigned)at;

@@ -11,7 +11,7 @@ particlepolar.frag, worked out here as they are written there). 3D items, the GP
 through a depth buffer of the console's 24-bit steps, blended or cut out as their modes say. Not drawn: render textures'
 views, the other effects (drawn as sprites). --textures takes a folder of .tex files or the console's CTEX0.PAK.
 --fights lists the pixels where two items that write depth lie within --steps depth steps of each other: they flicker
-as the view moves. --crop x0,y0,x1,y1 (rows from the top) draws that part alone.
+as the view moves. --at x,y names every item that changes one pixel. --crop x0,y0,x1,y1 (rows from the top) draws that part alone.
 """
 import argparse
 import os
@@ -187,7 +187,7 @@ COMPARE = [lambda a, b: np.zeros_like(b, bool), np.less, np.equal, np.less_equal
            lambda a, b: np.ones_like(b, bool)]
 
 
-def draw(no, data, tx, W, H, listing, crop=None, fights=0):
+def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
     views, items, verts, fxs, verts3 = data
     screen = np.zeros((H, W, 4), np.float32)   # rows from the bottom
     stencil = np.zeros((H, W), np.uint8)
@@ -212,7 +212,7 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0):
             if listing:
                 print("frame %d view %d item %d mode %d tex %s corners %d box %s ui stencil %08x" % (
                     no, vi, k, it["mode"], tx.keys.get(int(it["texture"]), it["texture"]), it["count"], [int(b) for b in it["box"]], it["uistencil"]))
-            flat = not (40 <= it["mode"] <= 50 or it["mode"] in (53, 54))
+            flat = not (40 <= it["mode"] <= 50 or it["mode"] in (53, 54, 55))
             vs = (verts if flat else verts3)[it["first"]:it["first"] + it["count"]]
             if flat:
                 pts = vs["xy"].astype(np.float64)
@@ -268,7 +268,10 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0):
                         op = us >> 3 & 7
                         S[on] = (S[on] & (~wr & 255)) | ((ref if op == 2 else 0) & wr)
                     continue
-                if it["mode"] >= 52:
+                if it["mode"] == 55:
+                    c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]))
+                    out = np.dstack([c[..., :3] * col[..., :3] * c[..., 3:] ** 3, np.zeros_like(c[..., 3])])
+                elif it["mode"] >= 52:
                     out, keep = particle(tx, it, fxs[it["block"]], uv, col, bl)
                     on = on & keep
                 else:
@@ -301,6 +304,11 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0):
                     owner[ay:by, ax:bx][on] = k
                 D = screen[ay:by, ax:bx]
                 D[on] = (out + D * (1 - out[..., 3:]))[on]
+                if at and ax <= at[0] < bx and ay <= H - 1 - at[1] < by and on[H - 1 - at[1] - ay, at[0] - ax]:
+                    p = (H - 1 - at[1] - ay, at[0] - ax)
+                    print("frame %d at %d,%d: item %d mode %d tex %s corner %d colour %s blend %s drew %s: now %s" % (
+                        no, at[0], at[1], k, it["mode"], tx.keys.get(int(it["texture"]), it["texture"]), t, np.round(col[p], 3).tolist(), np.round(bl[p], 3).tolist(),
+                        np.round(out[p], 3).tolist(), np.round(D[p], 3).tolist()))
     for (o, k), n in sorted(pairs.items(), key=lambda x: -x[1])[:40]:
         print("frame %d: %d pixels where items %d (%s, mode %d) and %d (%s, mode %d) lie within %d depth steps" % (
             no, n, o, tx.keys.get(int(items[o]["texture"]), "-"), items[o]["mode"], k, tx.keys.get(int(items[k]["texture"]), "-"), items[k]["mode"], fights))
@@ -318,6 +326,7 @@ def main():
     ap.add_argument("--list", action="store_true", help="each item's line")
     ap.add_argument("--no-image", action="store_true")
     ap.add_argument("--crop", help="x0,y0,x1,y1 of the screen, from its top left")
+    ap.add_argument("--at", help="x,y from the top left: each item that changes this pixel, in order (only its surroundings are drawn)")
     ap.add_argument("--fights", action="store_true")
     ap.add_argument("--steps", type=int, default=4)
     a = ap.parse_args()
@@ -334,6 +343,10 @@ def main():
             for it in data[1]:
                 modes[int(it["mode"])] = modes.get(int(it["mode"]), 0) + 1
             print("frame", no, "views", len(data[0]), "modes", modes, "ui stencil", sum(1 for i in data[1] if i["uistencil"]))
+            continue
+        if a.at:
+            x, y = (int(v) for v in a.at.split(","))
+            draw(no, data, tx, 1280, 720, False, [x, y, x + 1, y + 1], 0, (x, y))
             continue
         fn = os.path.join(a.out, "draw_%06d.png" % no)
         draw(no, data, tx, 1280, 720, a.list, [int(x) for x in a.crop.split(",")] if a.crop else None, a.steps if a.fights else 0).save(fn)

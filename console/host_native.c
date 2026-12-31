@@ -507,7 +507,7 @@ static double host_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 /* U360_BOOT_SHOT=<file>: the console's boot picture (u360_shot.h): of the loading screens that go by, the one with its
- * ring nearest half full. */
+ * ring nearest half full; its black image and the icon alone. */
 static void boot_shot(const u360_shot* s) {
     static const char* path;
     static float best = 0.2f;
@@ -515,7 +515,8 @@ static void boot_shot(const u360_shot* s) {
     char keys[U360_HOST_TEXTURES][U360_SHOT_KEY];
     unsigned k, i, head[7];
     int ids[U360_HOST_TEXTURES], n = 0;
-    float full = 0.0f;
+    float full = 0.0f, cx = 0.0f, cy = 0.0f, reach = 0.0f;
+    unsigned at_item[U360_SHOT_ITEMS];
     FILE* q;
     if (!path) { path = getenv("U360_BOOT_SHOT"); if (!path) path = ""; }
     if (!*path) return;
@@ -532,16 +533,47 @@ static void boot_shot(const u360_shot* s) {
             if (d > r) r = d;
         }
         if (r > 0.0f) full = area / (2.0f * r * r);   /* a full one: a square of that half diagonal */
+        cx = s->spins[k].x; cy = s->spins[k].y; reach = r;
         break;
     }
     if (fabsf(full - 0.5f) >= best) return;
     o = *s;
+    o.item_count = o.vertex_count = o.fx_count = o.spin_count = 0;
+    for (k = 0; k < s->item_count; k++) {
+        const u360_item* it = &s->items[k];
+        int near = 1;
+        at_item[k] = ~0u;
+        for (i = it->first; i < it->first + it->count; i++)
+            if (fabsf(s->vertices[i].x - cx) > 1.5f * reach || fabsf(s->vertices[i].y - cy) > 1.5f * reach) near = 0;
+        if (k != 0 && !near) continue;   /* 0: the black image */
+        at_item[k] = o.item_count;
+        o.items[o.item_count] = *it;
+        o.items[o.item_count].first = o.vertex_count;
+        memcpy(o.vertices + o.vertex_count, s->vertices + it->first, it->count * sizeof(u360_vertex));
+        o.vertex_count += it->count;
+        if (it->mode == 52 && it->block < s->fx_count) {
+            o.items[o.item_count].block = o.fx_count;
+            o.fx[o.fx_count++] = s->fx[it->block];
+        }
+        o.item_count++;
+    }
+    for (k = 0; k < s->spin_count; k++) {
+        if (at_item[s->spins[k].item] == ~0u) continue;
+        o.spins[o.spin_count] = s->spins[k];
+        o.spins[o.spin_count++].item = at_item[s->spins[k].item];
+    }
+    o.view.items = o.item_count;
     memset(keys, 0, sizeof(keys));
     for (k = 0; k < o.item_count + o.fx_count; k++)
         for (i = 0; i < 3; i++) {
             int* t = k >= o.item_count ? &o.fx[k - o.item_count].textures[i] : i == 0 ? &o.items[k].texture : &o.items[k].textures[i - 1];
             int j;
             if (*t < 0) continue;
+            if (*t < TRACE_IDS && dump_tex[*t].px) {   /* made at run time: only the plain white one, as no texture */
+                int white = 1, b, bytes = dump_tex[*t].w * dump_tex[*t].h * 4;
+                for (b = 0; b < bytes; b++) white &= dump_tex[*t].px[b] == 255;
+                if (white) { *t = -1; continue; }
+            }
             for (j = 0; j < n && ids[j] != *t; j++) {}
             if (j == n) {
                 if (n == U360_HOST_TEXTURES || *t >= TRACE_IDS || !tex_key[*t] || strlen(tex_key[*t]) >= U360_SHOT_KEY) {
@@ -568,12 +600,30 @@ static void boot_shot(const u360_shot* s) {
     fclose(q);
     printf("[host] the boot's picture: frame %ld, ring %.2f full, %u items, %u vertices, %d textures\n", frame_no, full, o.item_count, o.vertex_count, n);
 }
+/* The black spells up to the title's scene, where the console shows the boot's picture (main.cpp black_frame). */
+static void black_check(const u360_frame* f) {
+    static int over;
+    static long from;
+    static double since;
+    unsigned k, meshes = 0;
+    if (over) return;
+    for (k = 0; k < f->item_count; k++) meshes += f->items[k].mesh != 0;
+    if (u360_frame_black(f)) {
+        if (!from) { from = frame_no; since = host_ms(); }
+        return;
+    }
+    if (from && frame_no - from >= 30)
+        printf("[host] black before the title: frames %ld to %ld, %.0f ms, then %u items\n", from, frame_no - 1, host_ms() - since, f->item_count);
+    from = 0;
+    if (meshes || f->loading) over = 1;
+}
 static void shot_check(const u360_frame* f) {
     static int dump_shots = -1;
     double t = host_ms();
     int took;
     unsigned k, n;
     if (dump_shots < 0) dump_shots = getenv("U360_DUMP_SHOTS") != NULL;
+    black_check(f);
     if (!f->loading) {
         if (shot_frames)
             printf("[host] loading screen to frame %ld: %lu frames, %lu kept (%lu with nothing else drawn), %u items, %u vertices, %u moving; "
@@ -649,7 +699,7 @@ void u360_plat_draw(const u360_frame* f) {
                 for (v = 0; v < f->view_count; v++)
                     for (i = f->views[v].first_item; i < f->views[v].first_item + f->views[v].items && i < f->item_count; i++) {
                         const u360_item* it = &f->items[i];
-                        if (it->mode < 40 || it->mode > 54 || it->mode == 51 || it->mode == 52 || it->mesh) continue;
+                        if (it->mode < 40 || it->mode > 55 || it->mode == 51 || it->mode == 52 || it->mesh) continue;
                         if (it->first + it->count > f->vertex3d_count || it->count == 0) continue;
                         {
                             const u360_vertex3d* q = &f->vertices3d[it->first];
@@ -693,7 +743,7 @@ void u360_plat_draw(const u360_frame* f) {
                 continue;
             }
             if (it->mode >= 52 && it->mode <= 54 && it->block >= f->fx_count) { bad_lists++; return; }
-            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || it->mode == 53 || it->mode == 54) {   /* 3D items index the clip-space vertices */
+            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 53 && it->mode <= 55)) {   /* 3D items index the clip-space vertices */
                 if (it->count % 3 != 0 || it->first + it->count > f->vertex3d_count) { bad_lists++; return; }
                 draw_items++;
                 draw_vertices3d += it->count;
@@ -866,7 +916,7 @@ void u360_plat_texture_file(int id, const char* key) {
 }
 
 void u360_plat_texture_pixels(int id, int width, int height, const unsigned char* bgra) {
-    if (dump_px && id >= 0 && id < TRACE_IDS) {
+    if ((dump_px || (getenv("U360_BOOT_SHOT") && width <= 16)) && id >= 0 && id < TRACE_IDS) {
         size_t n = (size_t)width * height * 4;
         unsigned char* p = (unsigned char*)realloc(dump_tex[id].px, n ? n : 1);
         if (p) {

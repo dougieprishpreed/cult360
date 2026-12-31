@@ -89,7 +89,7 @@ U360_SHOT_FN int u360_shot_take(u360_shot* s, const u360_frame* f, double now_ms
     if (n > U360_SHOT_ITEMS) return 0;
     for (i = 0; i < n; i++) {
         const u360_item* it = &f->items[c + i];
-        if (it->mesh || (it->mode >= 40 && it->mode <= 50 && it->mode != 49) || it->mode == 53 || it->mode == 54) return 0;   /* 3D */
+        if (it->mesh || (it->mode >= 40 && it->mode <= 50 && it->mode != 49) || (it->mode >= 53 && it->mode <= 55)) return 0;   /* 3D */
         if (it->texture >= U360_RT_BASE) return 0;   /* a render texture's picture is only this frame's */
         if (it->first + it->count > f->vertex_count) return 0;
         verts += it->count;
@@ -149,9 +149,29 @@ U360_SHOT_FN void u360_shot_frame(u360_shot* s, double now_ms, u360_frame* out) 
     out->loading = 0x80000000u;
 }
 
-/* GameData/BOOT.SHOT: a loading screen kept in a file, which the console shows from its start until the game draws its
- * first picture (run 17: 31 s of black). The game's own icon, made on the PC from the player's game (host_native,
- * U360_BOOT_SHOT). 'CSHT', version, items, vertices, particle values, moving items, textures; then the view, those, each
+/* Whether a frame shows nothing but black: its views cleared to it, only plain pictures whose every corner is tinted
+ * black. (The boot, the moments between the logos and the load of the title draw so.) */
+U360_SHOT_FN int u360_frame_black(const u360_frame* f) {
+    unsigned k, i;
+    for (k = 0; k < f->view_count; k++) {
+        const u360_view* v = &f->views[k];
+        if (v->target != 0 || ((v->clear & 1u) && (v->r > 0.0f || v->g > 0.0f || v->b > 0.0f))) return 0;
+    }
+    if (f->item_count > 32) return 0;
+    for (k = 0; k < f->item_count; k++) {
+        const u360_item* it = &f->items[k];
+        if (it->mesh || it->mode != 0 || it->first + it->count > f->vertex_count) return 0;
+        for (i = it->first; i < it->first + it->count; i++) {
+            const unsigned char* c = f->vertices[i].color;
+            if (c[0] | c[1] | c[2]) return 0;
+        }
+    }
+    return 1;
+}
+
+/* GameData/BOOT.SHOT: the game's loading icon kept in a file, which the console shows from its start until the title's
+ * scene whenever the game has drawn only black for a while (run 17: 31 s before the first logo, 13 s before the title).
+ * Made on the PC from the player's game (host_native, U360_BOOT_SHOT). 'CSHT', version, items, vertices, particle values, moving items, textures; then the view, those, each
  * as little-endian words (a vertex's colours as bytes), and the textures' keys, U360_SHOT_KEY bytes each. Its textures
  * are numbered from 0: the host's own ids. */
 #define U360_SHOT_KEY 96
