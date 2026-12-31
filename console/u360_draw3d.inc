@@ -741,7 +741,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
                 if ((flags & 2048) && vc) { under[0] = under[1] = under[2] = 255; under[3] = vc[3]; vc = under; }
                 vertex3d(&o[k], mvp, w, tint, flags & ~1u, snap, pp, NULL, up, vc);
             }
-            if (mode >= 52) {
+            if (mode >= 52 && mode <= 54) {
                 float vc4[4];
                 int c4;
                 for (c4 = 0; c4 < 4; c4++) vc4[c4] = o[k].color[c4] / 255.0f;
