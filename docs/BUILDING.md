@@ -112,8 +112,10 @@ python tools\stage_console.py --to E:\Apps\cult360
   should reach `scene=Main Menu`. It runs without a window or sound and never takes the keyboard focus.
   To see what the console's renderer is handed, set `U360_DUMP_DRAW=work/runs/x/frames.bin:60` (every 60th frame) and
   draw the file with `tools/draw_dump.py work/runs/x/frames.bin --out work/runs/x`: sprites, canvas graphics with their
-  masks, text and the game's particle shader, not the meshes the GPU transforms. `U360_TRACE_MASKS=1` in the guest's
+  masks, text, videos and the game's particle shader, not the meshes the GPU transforms. `U360_TRACE_MASKS=1` in the guest's
   environment prints each canvas mask once, and what stays hidden because its mask drew nothing.
+  `U360_TEST_FX3D=1` draws every blended mesh with the last canvas particle's shader values: the scene's own particle
+  materials come late in the game, and this runs their path (modes 53 and 54) from the first gameplay scene.
 - `build_console.py --stage xsdk` builds `default.xex` in the WSL distro (`console/xsdk/build.sh`), copied to
   `work\console\xsdk`. `--jobs` is the number of compilers at once (each takes 1-2 GB). The build runs in a memory
   limit of 12 GB, since other projects share the distro (`--no-cap` for one without systemd). With paged code it also

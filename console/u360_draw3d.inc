@@ -555,6 +555,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     const mesh3d* m = NULL;
     /* sprites' and canvas meshes' own vertices */
     U32 own_n = 0, own_tris = 0;
+    const U8* fxp;   /* the particle shader's values */
     const U8 *own_pos = NULL, *own_uv = NULL, *own_col = NULL, *own_idx = NULL;
     double t0 = draw_now_ms();
     (void)inst;
@@ -570,6 +571,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     vtx_poly = lef(p + 172);   /* PS1Shader's depth offset factor (0: none) */
     if (!(vtx_poly > 0.0f && vtx_poly < 64.0f)) vtx_poly = 0.0f;
     if ((flags & 32768) && !srt_mem_ok(args, (52 + FX_SLOTS) * 4)) return;
+    fxp = p + 208;
+#ifdef U360_HOST_NATIVE
+    if (fx_test_on < 0) fx_test_on = getenv("U360_TEST_FX3D") != NULL;
+    if (fx_test_on && (flags & 4) && !(flags & 32)) { flags |= 32768; fxp = fx_test; }
+#endif
     if (flags & 32) { sdf_scale = lef(p + 160); sdf_du = lef(p + 164); sdf_dv = lef(p + 168); }
     else if (lef(p + 176) > 0.0f) for (k = 0; k < 4; k++) fill[k] = lef(p + (k < 3 ? 160 + k * 4 : 176));
     fold_view_rect(mvp);
@@ -687,7 +693,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     it->x0 = 1.0f; it->x1 = 0.0f;   /* no box: drawn wherever it lands */
     it->textures[0] = it->textures[1] = -1;
     if (mode >= 52) {
-        int at = fx_read(p + 208, fx_colour, &fx_data);
+        int at = fx_read(fxp, fx_colour, &fx_data);
         if (at < 0) { draw_item_count--; return; }
         it->block = (unsigned)at;
     }

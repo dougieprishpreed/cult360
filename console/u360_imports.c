@@ -989,6 +989,10 @@ static void fx_vertex(U8* color, U8* blend, const float* vc, const float* m, int
     blend[2] = data == 1 ? unorm8(vc[2]) : 0;
     blend[3] = 255;
 }
+#ifdef U360_HOST_NATIVE
+static U8 fx_test[144];   /* U360_TEST_FX3D=1: the last particle item's values, which every blended mesh is then drawn with */
+static int fx_test_on = -1;
+#endif
 static void fx_item(u360_item* it, const U8* p) {
     u360_vertex* v = draw_verts + it->first;
     float colour[4], vc[4];
@@ -996,6 +1000,9 @@ static void fx_item(u360_item* it, const U8* p) {
     unsigned k;
     int c;
     if (at < 0) { it->mode = 0; return; }
+#ifdef U360_HOST_NATIVE
+    memcpy(fx_test, p, sizeof(fx_test));
+#endif
     it->block = (unsigned)at;
     for (k = 0; k < it->count; k++, v++) {
         for (c = 0; c < 4; c++) vc[c] = (float)v->color[c] * (float)v->blend[c] / 65025.0f;
