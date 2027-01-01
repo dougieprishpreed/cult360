@@ -28,6 +28,15 @@ namespace Cult360.Fixes
             self.Icon2.rectTransform.eulerAngles = new Vector3(0f, 0f, (float)(s * Icon2Rate % 360.0));
         }
 
+        /// <summary>FadeOutRoutine waits 0.1 s with its black still whole, then fades: the engine's moment for a collection
+        /// that would stop the game in its first seconds (AssetUnload.CoverLifting).</summary>
+        [IlEdit("MMTools.MMTransition", "FadeOutRoutine", "ldc.r4; newobj *WaitForSecondsRealtime::.ctor", At = 1, Kind = "InsertBefore")]
+        public static float CoverLifts(float wait)
+        {
+            Unity360.Engine.AssetUnload.CoverLifting = true;
+            return wait;
+        }
+
         /// <summary>
         /// The game's loading screen as it stands: its black image, whole, with the icon on it. False when it isn't up, or
         /// fading, or shows no icon (a room change's plain black).

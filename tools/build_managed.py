@@ -155,6 +155,10 @@ def stage_redirect(a):
     patcher("redirect", "--in", LIB_PUBLIC, "--engine", os.path.join(OUT, "engine", "Unity360.Engine.dll"),
             "--out", LIB_PATCHED, "--report", os.path.join(OUT, "redirect_report.json"),
             "--fixes", os.path.join(OUT, "fixes", "Cult360.Fixes.dll"))
+    with open(os.path.join(MANAGED, "Cult360.Player", "Cult360.Player.csproj"), encoding="utf-8") as f:
+        kept = re.findall(r'<(?:_U360Roots|TrimmerRootAssembly) Include="([^"@$]+)"', f.read())
+    patcher("scripttable", "--in", LIB_PATCHED, "--out", os.path.join(MANAGED, "Cult360.Player", "Generated", "ScriptTypes.g.cs"),
+            "--kept", ";".join(kept))
 
 
 def stage_jit(a):

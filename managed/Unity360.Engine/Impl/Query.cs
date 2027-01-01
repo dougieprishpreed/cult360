@@ -140,6 +140,10 @@ namespace Unity360.Engine
             result.Clear();
             if (typeof(MonoBehaviour).IsAssignableFrom(type)) { var l = Typed.Behaviours; for (int i = 0; i < l.Count; i++) Match(l[i], type, includeAssets, includeInactive, result); }
             else if (type == typeof(GameObject)) { var l = Typed.GameObjects; for (int i = 0; i < l.Count; i++) Match(l[i], type, includeAssets, includeInactive, result); }
+            // (each room made asks for these three times over: a walk of every object in the game each, in play too)
+            else if (type == typeof(SpriteRenderer)) { var l = Typed.SpriteRenderers; for (int i = 0; i < l.Count; i++) Match(l[i], type, includeAssets, includeInactive, result); }
+            else if (type == typeof(UnityEngine.U2D.SpriteShapeRenderer)) { var l = Typed.SpriteShapes; for (int i = 0; i < l.Count; i++) Match(l[i], type, includeAssets, includeInactive, result); }
+            else if (type == typeof(MeshRenderer)) { var l = Typed.MeshRenderers; for (int i = 0; i < l.Count; i++) Match(l[i], type, includeAssets, includeInactive, result); }
             else foreach (var o in Objects.Live()) Match(o, type, includeAssets, includeInactive, result);
             var arr = (UObject[])Array.CreateInstance(type, result.Count);
             for (int i = 0; i < result.Count; i++) arr[i] = result[i];

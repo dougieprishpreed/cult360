@@ -38,6 +38,10 @@
  * ignored, both faces). flags 16384: opaque (or cut out, flags 2) without writing depth (mode 50: PS1Shader's _ZWrite 0,
  * the alarm siren, whose inner parts drawn after its dome show over it). flags 65536: the game's god rays (mode 55:
  * additive, the texel's alpha to the third power; their fade is in their corners' colours).
+ * flags 131072: the scene program (modes 56 opaque, 57 that without writing depth, 58 blended, 59 that writing depth), its
+ * 32 values from slot 52 (u360_host.h, U360_BLOCK3D); 262144 its long form. Only drawn from GPU meshes: else as before.
+ * flags 524288 and 1048576: a lamp's glowing ball on the screen (mode 61) and in the light mask (62), 8 values from slot 52;
+ * 2097152 a pool of light in the mask (63), 4194304 the mask emptied (64), 8388608 particles overlaid on the picture (65).
  * The items: mode 40 opaque, 41 alpha blended, 42 cut out (blend alpha = cutoff), 43 additive, 44 SDF text,
  * 45 alpha blended writing depth.
  *
@@ -75,6 +79,7 @@ static struct {
     light3d light[8];
     float vp[16];   /* the view's view-projection, the camera's rect folded in (the world snap) */
     float anchor[3];   /* the snap grid's origin: the camera (PSXEffects' camSnapping), else 0 */
+    U32 scene[32];   /* the scene program's values of the view, as they are (their bits) */
     float eye[3], pix;   /* the eye and the angle a pixel spans (0: an orthographic view), for PS1Shader's depth offset */
 } env3d;
 /* The draw's PS1Shader depth offset factor (Offset [_Offset], 1: PSXEffects' polygonInaccuracy), for vertex3d */
@@ -306,6 +311,7 @@ static int env_block(float snap) {
         lp[0] = l->x; lp[1] = l->y; lp[2] = l->z; lp[3] = l->type == 1 ? 1.0f : 0.0f;
         lc[0] = l->r; lc[1] = l->g; lc[2] = l->b; lc[3] = l->range;
     }
+    memcpy(e + 104, env3d.scene, 32 * sizeof(float));
     draw_env_cur = (int)draw_env3d_count++;
     return draw_env_cur;
 }
@@ -344,6 +350,8 @@ void i4_u3608_drawX5Fenv(wasmModuleInstance* inst, U32 args) {
         for (i = 0; i < 3; i++) env3d.eye[i] = lef(p + 504 + 4 * i);
         env3d.pix = lef(p + 516);
     }
+    memset(env3d.scene, 0, sizeof(env3d.scene));
+    if (srt_mem_ok(args, (130 + 32) * 4)) for (i = 0; i < 32; i++) env3d.scene[i] = le32(p + (130 + i) * 4);
     draw_env_cur = -1;   /* the next GPU draw makes this env's block */
 }
 
@@ -533,6 +541,83 @@ static void gpu_vs_ref(const float* D, const float* E, const float* pos, const f
     for (i = 0; i < 4; i++) out[4 + i] = (c[i] < 0.0f ? 0.0f : c[i] > 1.0f ? 1.0f : c[i]) * (i < 3 ? 1.0f - D[43] : 1.0f);
     out[8] = D[34];
 }
+/* u360_volume.vert's: the clip position; the ramp's place, the depth to the ground behind (0..1 in the fragment), the
+ * strength, the colour; the clip position again for the screen's edges. 40 floats as the scene's (the rest 0). */
+static void u360_volume_vs(const float* D, const float* E, const float* pos, const float* nrm, float* clip, float* o) {
+    float w[3], d[3], l2, r, h, up;
+    unsigned i;
+    for (i = 0; i < 4; i++) clip[i] = D[i] * pos[0] + D[4 + i] * pos[1] + D[8 + i] * pos[2] + D[12 + i];
+    for (i = 0; i < 3; i++) { w[i] = D[16 + i * 4] * pos[0] + D[17 + i * 4] * pos[1] + D[18 + i * 4] * pos[2] + D[19 + i * 4]; d[i] = D[32 + i] - pos[i]; }
+    l2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    r = nrm ? (d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2]) / (float)sqrt(l2 > 1e-12f ? l2 : 1e-12f) : 1.0f;
+    r = r < 0.0f ? 0.0f : r > 1.0f ? 1.0f : r;
+    for (i = 0; i < 40; i++) o[i] = 0.0f;
+    for (i = 0; i < 4; i++) o[i] = D[28 + i];
+    h = -w[2]; up = -D[36] - h;
+    o[4] = (float)sqrt(1.0f - r); o[5] = clip[3] * h / (up > 0.05f ? up : 0.05f);
+    l2 = (w[0] - E[96]) * (w[0] - E[96]) + (w[1] - E[97]) * (w[1] - E[97]) + (w[2] - E[98]) * (w[2] - E[98]);
+    h = (35.0f - (float)sqrt(l2)) * 0.05f;
+    h = h < 0.0f ? 0.0f : h > 1.0f ? 1.0f : h;
+    h = h * h * (3.0f - 2.0f * h) * 0.75f + 0.25f;
+    o[6] = D[35] * (1.0f + (h - 1.0f) * D[37]);
+    o[8] = clip[0]; o[9] = clip[1]; o[10] = clip[3];
+}
+/* u360_scene.vert's arithmetic: the clip position and its ten varyings (40 floats, in their order). */
+static void u360_scene_vs(const float* D, const float* E, const float* pos, const float* nrm, const float* uv, const U8* col, float* clip, float* o) {
+    const float *lit = D + 32, *fixedn = D + 36, *fill = D + 40, *on = D + 44, *over = D + 48, *dith = D + 52, *cam = D + 56, *more = D + 60;
+    const float *W = E + 104, *H = E + 108, *F = E + 112, *P = E + 116, *S = E + 120, *K0 = E + 124, *K1 = E + 128, *L = E + 132;
+    float w[3], n[3], m[3], l2, k, s, d, ct, q, edge, off;
+    unsigned i;
+    for (i = 0; i < 4; i++) clip[i] = D[i] * pos[0] + D[4 + i] * pos[1] + D[8 + i] * pos[2] + D[12 + i];
+    for (i = 0; i < 3; i++) {
+        w[i] = D[16 + i * 4] * pos[0] + D[17 + i * 4] * pos[1] + D[18 + i * 4] * pos[2] + D[19 + i * 4];
+        m[i] = (nrm ? -nrm[i] : 0.0f) * (1.0f - more[1]) + (i == 2 ? -1.0f : 0.0f) * more[1];
+    }
+    for (i = 0; i < 3; i++) n[i] = D[16 + i * 4] * m[0] + D[17 + i * 4] * m[1] + D[18 + i * 4] * m[2];
+    l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+    l2 = 1.0f / (float)sqrt(l2 > 1e-12f ? l2 : 1e-12f);
+    for (i = 0; i < 3; i++) n[i] = n[i] * l2 + (fixedn[i] - n[i] * l2) * fixedn[3];
+    k = (n[0] * L[0] + n[1] * L[1] + n[2] * L[2]) * 0.5f + 0.5f;
+    k = (k > 0.0f ? k : 0.0f) * lit[1];
+    for (i = 0; i < 4; i++) o[i] = D[28 + i] * (col ? col[i] / 255.0f : 1.0f);
+    o[4] = uv ? uv[0] : 0.0f; o[5] = uv ? uv[1] : 0.0f; o[6] = lit[3]; o[7] = lit[2];
+    for (i = 0; i < 3; i++) o[8 + i] = fill[i];
+    o[11] = 1.0f - fill[3];
+    for (i = 0; i < 3; i++) o[12 + i] = 1.0f + (K0[i] + K1[i] * k - 1.0f) * lit[0];
+    o[15] = on[3];
+    s = w[0] + w[1];
+    o[16] = (-w[2] - H[0]) * W[3]; o[17] = s * 0.125f - H[1]; o[18] = s * 0.025f - H[2]; o[19] = W[3];
+    for (i = 0; i < 3; i++) o[20 + i] = W[i] + (over[i] - W[i]) * over[3];
+    o[23] = on[0];
+    for (i = 0; i < 3; i++) o[24 + i] = w[i] - P[i];
+    o[27] = on[1];
+    off = cam[2] * F[1];
+    l2 = (w[0] - E[96]) * (w[0] - E[96]) + (w[1] - E[97]) * (w[1] - E[97]) + (w[2] - E[98]) * (w[2] - E[98]);
+    d = (float)sqrt(l2);
+    ct = d * cam[0] * (1.0f + (F[2] - 1.0f) * dith[1]) + (cam[0] > 1e-6f ? 0.0f : 1.0f);
+    ct = ct + (1.0f - ct) * off;
+    o[28] = H[3]; o[29] = F[0]; o[30] = ct; o[31] = -w[2] * on[2];
+    q = P[1] - cam[1] - D[23];
+    q = q < 0.0f ? 0.0f : q > 1.0f ? 1.0f : q;
+    edge = dith[2] * (1.0f + (F[2] * q - 1.0f) * dith[1]) - dith[3] * 0.5f;
+    o[32] = S[0]; o[33] = S[1]; o[34] = 1.0f / (dith[3] > 0.001f ? dith[3] : 0.001f); o[35] = edge + (-10.0f - edge) * off;
+    o[36] = dith[0]; o[37] = F[3]; o[38] = (w[1] - P[1]) * cam[3]; o[39] = 0.0f;
+}
+/* The item's vertices' varyings (40 floats each), for the dump. */
+void u360_expand_scene(const u360_frame* f, const u360_item* it, float* out) {
+    const u360_mesh3d* m = u360_mesh3d_at(it->mesh - 1);
+    unsigned t;
+    float clip[4];
+    memset(out, 0, (size_t)it->count * 40 * sizeof(float));
+    if (!m || it->first + it->count > m->ni || it->block >= f->block3d_count || it->env >= f->env3d_count) return;
+    for (t = 0; t < it->count; t++) {
+        unsigned v = m->idx[it->first + t];
+        if (it->mode >= 61) u360_volume_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, clip, out + (size_t)t * 40);
+        else u360_scene_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3,
+                      m->nrm ? m->nrm + v * 3 : NULL, m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, clip, out + (size_t)t * 40);
+    }
+}
+
 /* A GPU mesh item's vertices as the console's renderer would shade them: the mesh as it is once the frame's list is
  * done (the renderer copies it then), u360_mesh.vert's arithmetic. For host_native's U360_DUMP_DRAW. */
 void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* out) {
@@ -545,6 +630,14 @@ void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* o
         const float* E = f->envs3d + (size_t)it->env * U360_ENV3D;
         unsigned v = m->idx[it->first + t];
         float g[9];
+        if (it->mode >= 56) {
+            float vy[40];
+            if (it->mode >= 61) u360_volume_vs(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, &out[t].x, vy);
+            else u360_scene_vs(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, &out[t].x, vy);
+            out[t].u = vy[4]; out[t].v = vy[5];
+            for (k = 0; k < 4; k++) { out[t].color[k] = unorm8(vy[k]); out[t].blend[k] = 255; }
+            continue;
+        }
         gpu_vs_ref(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, m->col ? m->col + v * 4 : NULL, g);
         out[t].x = g[0]; out[t].y = g[1]; out[t].z = g[2]; out[t].w = g[3];
         out[t].u = (m->uv ? m->uv[v * 2] : 0.0f) + D[38];
@@ -593,6 +686,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     if (!(vtx_poly > 0.0f && vtx_poly < 64.0f)) vtx_poly = 0.0f;
     if ((flags & 32768) && !srt_mem_ok(args, (52 + FX_SLOTS) * 4)) return;
     fxp = p + 208;
+    if ((flags & 1572864) && (!u360_gpu_meshes || (flags & 16))) return;
+    if ((flags & 1703936) && !srt_mem_ok(args, (52 + 32) * 4)) return;
+    if (flags & 131072) {   /* the scene program: GPU meshes alone have it */
+        if (!u360_gpu_meshes || (flags & 16)) flags = (flags & ~(131072u | 262144u)) | ((flags & 4) ? 0 : 2);
+    }
 #ifdef U360_HOST_NATIVE
     if (fx_test_on < 0) fx_test_on = getenv("U360_TEST_FX3D") != NULL;
     if (fx_test_on && (flags & 4) && !(flags & 32)) { flags |= 32768; fxp = fx_test; }
@@ -623,7 +721,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     /* 45: blended and writing depth (flags 512: a material's _ZWrite 1 with alpha blending) */
     /* 32768: the particle shader (slots 52 on: fx_read), drawn from vertices made here: its four textures leave no
      * descriptor set for the GPU meshes' constants */
-    mode = (flags & 65536) ? 55u : (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
+    mode = (flags & 16252928) ? ((flags & 524288) ? 61u : (flags & 1048576) ? 62u : (flags & 2097152) ? 63u : (flags & 4194304) ? 64u : 65u) : (flags & 131072) ? ((flags & 4) ? ((flags & 512) ? 59u : 58u) : (flags & 16384) ? 57u : 56u) : (flags & 65536) ? 55u : (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
          : (flags & 4) ? ((flags & 1024) ? 46u : (flags & 512) ? 45u : 41u) : (flags & 16384) ? 50u : (flags & 2) ? 42u : 40u;
     if (mode != 42) fill[0] = fill[1] = fill[2] = fill[3] = 0.0f;
     if (mode == 50 && !(flags & 2)) cutoff = 0.0f;   /* meshcut.frag: nothing cut */
@@ -631,7 +729,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     if (check3d < 0) check3d = getenv("U360_CHECK3D") && *getenv("U360_CHECK3D") == '1';
 #endif
     /* SDF text's edge and sharpness ride on its vertices (below); culling only for the modes with culling pipelines */
-    if (mode < 52 && m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50)) {
+    if ((mode < 52 || (mode >= 56 && mode <= 62)) && m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50 || mode >= 56)) {
         /* the GPU's draw: the mesh, its index range and its constants (u360_mesh.vert) */
         float* b;
         int env = env_block(snap);
@@ -640,6 +738,13 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
         memcpy(b, mvp, 16 * sizeof(float));
         memcpy(b + 16, w, 12 * sizeof(float));
         memcpy(b + 28, tint, 4 * sizeof(float));
+        if (mode >= 56) {
+            U32 w32[32];
+            for (k = 0; k < 32; k++) w32[k] = le32(p + 208 + k * 4);
+            memcpy(b + 32, w32, sizeof(w32));
+            b[61] = m->m.nrm ? 0.0f : 1.0f;
+            goto made;
+        }
         b[32] = (flags & 1) ? 1.0f : 0.0f;
         b[33] = (flags & 8) ? 1.0f : 0.0f;
         b[34] = mode == 42 || mode == 50 ? unorm8(cutoff) / 255.0f : 1.0f;
@@ -654,10 +759,11 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
         b[40] = (flags & 2048) ? 1.0f : 0.0f;
         b[41] = vtx_poly;   /* PS1Shader's depth offset factor */
         b[42] = fill[2]; b[43] = fill[3];
+    made:
         it = &draw_items[draw_item_count++];
         memset(it, 0, sizeof(*it));
         it->texture = tex >= 0 ? draw_texture(tex) : -1;
-        it->filter = ((flags >> 6) & 7u) | (cull & 3u) << 4;   /* bit 0 nearest, 1 U repeats, 2 V repeats; 4-5 the cull */
+        it->filter = ((flags >> 6) & 7u) | (cull & 3u) << 4 | (flags & 262144 ? 64u : 0u);   /* bit 0 nearest, 1 U repeats, 2 V repeats; 4-5 the cull */
         it->mode = mode;
         it->first = first;
         it->count = count;
@@ -668,7 +774,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
         it->env = (unsigned)env;
         draw_views[draw_view_count - 1].items++;
 #ifdef U360_HOST_NATIVE
-        if (check3d) {
+        if (check3d && mode < 56) {
             /* the CPU's vertices for the same triangles, against the shader's arithmetic */
             const float* E = draw_envs3d + env * U360_ENV3D;
             check3d_draws++;

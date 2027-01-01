@@ -1050,6 +1050,9 @@ namespace Unity360.Engine
             if (md == null || md.Vertices.Length == 0) return;
             var cfg = ps.Config;
             var camRot = r.Alignment == 0 && v.Camera?.GameObject != null ? v.Camera.GameObject.Transform.Rotation : Quaternion.identity;
+            // a mirrored object's particles are mirrored too (the god rays' scale of (-1, 1, 1))
+            var ls = ps.GameObject.Transform.LocalScale;
+            var mirror = new Vector3(ls.x < 0f ? -1f : 1f, ls.y < 0f ? -1f : 1f, ls.z < 0f ? -1f : 1f);
             for (int i = 0; i < ps.Count; i++)
             {
                 ref var p = ref ps.P[i];
@@ -1058,7 +1061,7 @@ namespace Unity360.Engine
                 var pos = cfg.Space == 1 ? p.Pos : m.MultiplyPoint3x4(p.Pos);
                 var rot = camRot * Quaternion.Euler(p.Rot3.x * Mathf.Rad2Deg, p.Rot3.y * Mathf.Rad2Deg, p.Rot * Mathf.Rad2Deg);
                 if (cfg.Space != 1) rot = ps.GameObject.Transform.Rotation * rot;
-                var world = Matrix4x4.TRS(pos, rot, new Vector3(p.Size * k, p.SizeY * k, p.SizeZ * k));
+                var world = Matrix4x4.TRS(pos, rot, new Vector3(p.Size * k * mirror.x, p.SizeY * k * mirror.y, p.SizeZ * k * mirror.z));
                 var tint = cfg.ColorOn ? p.Color * cfg.ColorOver.Eval(f, p.Rnd) : p.Color;
                 int subs = md.SubMeshes.Count;
                 for (int s = 0; s < r.Materials.Length; s++)

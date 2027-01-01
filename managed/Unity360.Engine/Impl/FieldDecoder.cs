@@ -71,6 +71,57 @@ namespace Unity360.Engine
             public void Align() { P = (P + 3) & ~3; }
         }
 
+        // ---- Columns of a big table left unread
+
+        /// <summary>The last size of each class read from values of 1 MB or more (ColumnsNotRead's check).</summary>
+        public static readonly Dictionary<string, long> BigSizes = new Dictionary<string, long>();
+        /// <summary>This run left columns of a table null (LeaveUnread).</summary>
+        public static bool ColumnsLeft { get; private set; }
+        static string skipOwner, skipField;
+        static bool[] skip;
+
+        static string UnreadPath(string type) => System.IO.Path.Combine(Application.temporaryCachePath, "Unread_" + type + ".txt");
+
+        /// <summary>
+        /// From the next start on, the string columns i with unread[i] of field (a string[] of class owner, in the asset
+        /// class type) stay null as its asset is read: the game holds them on disk and let them go as soon as it had them
+        /// (I2's sixteen translations, 180,000 strings of the boot made to be dropped). For this game version and this
+        /// asset's size alone. Null: read all again.
+        /// </summary>
+        public static void LeaveUnread(string type, string owner, string field, bool[] unread)
+        {
+            string fn = UnreadPath(type);
+            if (unread == null) { System.IO.File.Delete(fn); return; }
+            if (!BigSizes.TryGetValue(type, out long size)) return;
+            var sb = new System.Text.StringBuilder();
+            foreach (bool b in unread) sb.Append(b ? '1' : '0');
+            System.IO.File.WriteAllText(fn, Application.version + "\t" + size + "\t" + owner + "\t" + field + "\t" + sb);
+        }
+
+        static void FindUnread(string type, long size)
+        {
+            string fn = UnreadPath(type);
+            if (!System.IO.File.Exists(fn)) return;
+            var p = System.IO.File.ReadAllText(fn).Split('\t');
+            if (p.Length != 5 || p[0] != Application.version || p[1] != size.ToString()) return;
+            skipOwner = p[2]; skipField = p[3];
+            skip = Array.ConvertAll(p[4].ToCharArray(), c => c == '1');
+            ColumnsLeft = true;
+        }
+
+        static string[] StringsExcept(Bin b)
+        {
+            var a = new string[Count(b)];
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (i >= skip.Length || !skip[i]) { a[i] = Str(b); continue; }
+                int n = b.I32();
+                b.Need(n); b.P += n; b.Align();
+            }
+            b.Align();
+            return a;
+        }
+
         public static void Apply(object target, ChobObject co, SceneBuild scene)
         {
             var value = Tree.Get(co.Tree, "_raw");
@@ -80,6 +131,11 @@ namespace Unity360.Engine
             else return;
             var t = target.GetType();
             long heapAt = b.Total >= BigRaw && MemTrace ? GC.GetTotalMemory(MemLive) : 0;
+            if (b.Total >= BigRaw)
+            {
+                BigSizes[t.Name] = b.Total;
+                try { FindUnread(t.Name, b.Total); } catch (Exception e) { Log.Line("FieldDecoder: " + e.Message); }
+            }
             try
             {
                 ReadFields(b, target, t, 0);
@@ -87,6 +143,7 @@ namespace Unity360.Engine
                 else Decoded++;
             }
             catch (Exception e) { Mismatch(t, e.GetType().Name + " at byte " + b.Pos + " of " + b.Total + ": " + e.Message); }
+            finally { skip = null; }
             if (heapAt != 0)
                 Console.WriteLine($"MEM decode {t.Name} {co.File?.Name}:{co.PathId} {b.Total >> 10} KB{(value is ChobBlob ? " from the file" : "")}: heap {heapAt >> 20} -> {GC.GetTotalMemory(MemLive) >> 20} MB{(MemLive ? " live" : "")}");
         }
@@ -116,7 +173,8 @@ namespace Unity360.Engine
                 var f = fields[i];
                 if (depth > 7 && !Serialization.DepthAllows(f.FieldType, depth)) continue;
                 long at = b.Pos;
-                object v = Read(b, fplans[i], depth, true);
+                object v = skip != null && f.Name == skipField && t.Name == skipOwner && f.FieldType == typeof(string[])
+                    ? StringsExcept(b) : Read(b, fplans[i], depth, true);
                 Trace?.Invoke(new string(' ', depth * 2) + at + " " + f.DeclaringType.Name + "." + f.Name + " : " + f.FieldType.Name + " = " + Show(v));
                 f.SetValue(obj, v);
             }

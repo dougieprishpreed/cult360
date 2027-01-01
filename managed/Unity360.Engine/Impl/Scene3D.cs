@@ -358,7 +358,8 @@ namespace Unity360.Engine
             public int Queue;
             public float Distance;
             /// <summary>0 mesh, 1 sprite, 2 canvas mesh (world space UI), 3 skinned (posed), 4 outline hull (world-space vertices, front faces culled),
-            /// 5 line (a LineRenderer's world-space quads, unlit, not culled)</summary>
+            /// 5 line (a LineRenderer's world-space quads, unlit, not culled), 6 a lamp's glowing ball (Fill.r its strength, Fill.g 1 on
+            /// screen, 0 in the grade's mask), 7 a pool of light on the ground (the mask's)</summary>
             public int Kind;
             /// <summary>Sprites and canvas meshes: their own vertices, uvs, colours, triangles (Mesh null).</summary>
             public Vector3[] Vertices;
@@ -413,6 +414,9 @@ namespace Unity360.Engine
             /// the rest. The phone call's handset was darkened by the phone UI's shadow and dimming images (rp08).
             /// </summary>
             public readonly List<Draw> OverUi = new List<Draw>();
+            /// <summary>The camera's picture goes through the colour grade; the light shapes that pick its table (GatherShapes).</summary>
+            public bool Graded;
+            public readonly List<Draw> Shapes = new List<Draw>();
             public float OverUiDepth;
             public readonly List<NLight> Lights = new List<NLight>();
             public Vector3 Eye;
@@ -504,6 +508,9 @@ namespace Unity360.Engine
             return q;
         }
 
+        /// <summary>The queue a material draws in: its own, else its shader's.</summary>
+        public static int QueueFor(MaterialState ms, Material m) => QueueOf(ms, m);
+
         static int defaultLayer = -1;
 
         /// <summary>
@@ -588,7 +595,8 @@ namespace Unity360.Engine
         static int[] sortAt = new int[256], sortAt2 = new int[256];
         static Draw[] sortDraws = new Draw[256];
 
-        static void SortTransparent(List<Draw> l)
+        /// <summary>The opaque draws nearer first (near), the transparent ones farther first; both by layer, order and queue before.</summary>
+        static void SortDraws(List<Draw> l, bool near)
         {
             int n = l.Count;
             if (n < 2) return;
@@ -603,7 +611,8 @@ namespace Unity360.Engine
                 var d = l[i];
                 draws[i] = d; d.Sequence = i;
                 uint layer = (uint)Math.Clamp(d.SortLayer + 1, 0, 255), order = (uint)Math.Clamp(d.SortOrder + 32768, 0, 65535), queue = (uint)Math.Clamp(d.Queue, 0, 8191);
-                keys[i] = ((ulong)layer << 56) | ((ulong)order << 40) | ((ulong)queue << 27) | ((uint)(0x7FFFFFFF - BitConverter.SingleToInt32Bits(Math.Max(0f, d.Distance))) >> 4);
+                int far = BitConverter.SingleToInt32Bits(Math.Max(0f, d.Distance));
+                keys[i] = ((ulong)layer << 56) | ((ulong)order << 40) | ((ulong)queue << 27) | ((uint)(near ? far : 0x7FFFFFFF - far) >> 4);
                 at[i] = i;
             }
             const int Run = 8;
@@ -631,11 +640,12 @@ namespace Unity360.Engine
                 (keys, keys2) = (keys2, keys); (at, at2) = (at2, at);
             }
             // the key drops the distance's last 4 bits: neighbours it calls equal go by the whole comparison
+            var whole = near ? opaqueOrder : transparentOrder;
             for (int i = 1; i < n; i++)
             {
                 if (keys[i] != keys[i - 1]) continue;
                 int a = at[i], j = i - 1;
-                while (j >= 0 && keys[j] == keys[i] && transparentOrder(draws[at[j]], draws[a]) > 0) { at[j + 1] = at[j]; j--; }
+                while (j >= 0 && keys[j] == keys[i] && whole(draws[at[j]], draws[a]) > 0) { at[j + 1] = at[j]; j--; }
                 at[j + 1] = a;
             }
             for (int i = 0; i < n; i++) l[i] = draws[at[i]];
@@ -654,6 +664,21 @@ namespace Unity360.Engine
             if (bad != null && ++keptWrong <= 40) Log.Line($"KEPT WRONG frame {Clock.FrameCount} {r.Name}: {bad}");
             if (++keptChecked % 1000000 == 0) Log.Line($"KEPT frame {Clock.FrameCount}: {keptChecked} checked, {keptWrong} wrong");
         }
+
+        /// <summary>
+        /// A perspective camera's projection for drawing, its near plane brought out to NearLeast. The game's camera has
+        /// near 0.01 and far 100: in the console's 24-bit depth buffer a step is then z * z / (0.01 * 2^24), 0.0006 units at
+        /// 10 units away, more than the 0.0005 between the slots of the Lamb's skeleton, and its face's pieces fought for
+        /// every row of pixels (run 18). A PC's 32-bit reversed depth has room for both. At 0.5 a step is 0.00001. What is
+        /// nearer than half a unit to the camera is cut away: nothing stands there (the camera is 7 units or more up).
+        /// </summary>
+        static Matrix4x4 DepthProjection(NCamera cam)
+        {
+            if (cam.Ortho || cam.ProjectionOverride.HasValue || cam.Near >= NearLeast || cam.Far < NearLeast * 20f) return cam.Projection;
+            return Matrix4x4.Perspective(cam.Fov, cam.Aspect, NearLeast, cam.Far);
+        }
+        public static readonly float NearLeast = float.TryParse(Environment.GetEnvironmentVariable("U360_NEAR"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var nl) ? nl : 0.5f;
 
         static float SortDistance(View v, Vector3 c)
         {
@@ -738,7 +763,7 @@ namespace Unity360.Engine
         public static List<View> Build()
         {
             views.Clear();
-            drawsUsed = 0;
+            drawsUsed = 0; shapesUsed = 0;
             cams.Clear();
             foreach (var c in Typed.Cameras)
                 if (c.Enabled && c.GameObject != null && c.GameObject.ActiveInHierarchy && !c.GameObject.IsAsset) cams.Add(c);
@@ -813,10 +838,10 @@ namespace Unity360.Engine
                 View v;
                 if (ci < viewPool.Count) v = viewPool[ci];
                 else { v = new View(); viewPool.Add(v); }
-                v.Camera = cam; v.ViewM = cam.WorldToCamera; v.Proj = cam.Projection; v.VP = v.Proj * v.ViewM; v.Pixel = cam.PixelRect; v.Target = cam.Target;
+                v.Camera = cam; v.ViewM = cam.WorldToCamera; v.Proj = DepthProjection(cam); v.VP = v.Proj * v.ViewM; v.Pixel = cam.PixelRect; v.Target = cam.Target;
                 v.Clear = cam.ClearFlags; v.Background = cam.Background; v.Eye = cam.GameObject.Transform.Position;
                 v.SetPlanes();
-                v.Opaque.Clear(); v.Transparent.Clear(); v.OverUi.Clear(); v.Lights.Clear();
+                v.Opaque.Clear(); v.Transparent.Clear(); v.OverUi.Clear(); v.Lights.Clear(); v.Shapes.Clear();
                 {
                     int slot = views.Count & 7;
                     if (!SameMatrix(slotVp[slot], v.VP)) { slotVp[slot] = v.VP; vpStamp[slot]++; }
@@ -831,8 +856,10 @@ namespace Unity360.Engine
                 for (int i = 0; i < liveMeshes.Count; i++) { var r = liveMeshes[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) { Gather(v, r); passed++; } }
                 for (int i = 0; i < liveSprites.Count; i++) { var r = liveSprites[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) GatherSprite(v, r); }
                 for (int i = 0; i < liveCanvases.Count; i++) { var cv = liveCanvases[i]; if ((mask & (1 << cv.GameObject.Layer)) != 0) GatherCanvas(v, cv); }
-                SortTransparent(v.Transparent);
-                v.Opaque.Sort(opaqueOrder);
+                v.Graded = v.Target == null && Graded != null && ((int)v.Clear == 2 || (int)v.Clear == 1) && v.Pixel.width >= Icalls.ScreenWidth && v.Pixel.height >= Icalls.ScreenHeight && Graded(cam);
+                if (v.Graded) GatherShapes(v);
+                SortDraws(v.Transparent, false);
+                SortDraws(v.Opaque, true);
                 SplitOverUi(v);
                 views.Add(v);
                 if (traceBuild) TraceView(cam, System.Diagnostics.Stopwatch.GetTimestamp() - tc0, passed, CulledDraws - culled0, v.Opaque.Count + v.Transparent.Count + v.OverUi.Count);
@@ -1119,6 +1146,11 @@ namespace Unity360.Engine
                 var ms = r.StateOf(s, mat);
                 int special = Special(ms);
                 if (special == SpecialNotDrawn) continue;
+                if (special >= SpecialLightVolume)
+                {
+                    if (special == SpecialLightVolume && ms.Keywords.Contains("ADDITIVE_ON")) GatherVolume(v, r, md, sub, in world, mat, ms, v.Transparent);
+                    continue;
+                }
                 if (special == SpecialStencilOnly)
                 {
                     // Quick Outline's mask: the object's own triangles marking the stencil the fill keeps off
@@ -1149,14 +1181,99 @@ namespace Unity360.Engine
             }
         }
 
-        static readonly int fillAlphaId = ShaderProps.Id("_FillAlpha"), fillColorId = ShaderProps.Id("_FillColor");
+        // ---- Cult of the Lamb's light shapes ----
+        // The game draws them with a camera of their own (layer 20, StencilLighting_MaskEffect) into a mask, which picks between
+        // the colour grade's two tables: glowing balls round lamps (StencilLighting_Volumetric) and pools on the ground
+        // (StencilLighting_DecalSprite, a box projected along its own y). Gathered with the camera whose picture is graded
+        // (View.Shapes: kinds 6 and 7), drawn into its picture's alpha. The balls' inner copies (ADDITIVE_ON) are on screen:
+        // a red glow round each lamp, in the camera's own list.
+        /// <summary>Whether this camera's picture goes through the game's colour grade (the host's, ConsoleHost3D).</summary>
+        public static Func<NCamera, bool> Graded;
+        const int lightLayer = 20;
+        static readonly int rampId = ShaderProps.Id("_Ramp"), influenceId = ShaderProps.Id("_StencilInfluence"), projectionId = ShaderProps.Id("_ProjectionScale"),
+            instanceColorId = ShaderProps.Id("_ColorInstanceOverride");
+
+        static float Value(MaterialState ms, MaterialState block, int id, float def) =>
+            block != null && block.Floats.TryGetValue(id, out float b) ? b : ms != null && ms.Floats.TryGetValue(id, out float m) ? m : def;
+
+        static void GatherVolume(View v, NRenderer r, MeshData md, int sub, in Matrix4x4 world, Material mat, MaterialState ms, List<Draw> to)
+        {
+            var d = NewDraw();
+            d.Kind = 6; d.Mesh = md; d.SubMesh = sub; d.World = world; d.Material = mat; d.Mat = ms; d.Renderer = (Renderer)r.Managed; d.Owner = r; d.Name = r.Name;
+            d.Texture = ms.Textures.TryGetValue(rampId, out var ramp) ? ramp : null;
+            bool glow = !ReferenceEquals(to, v.Shapes);
+            d.Color = glow ? (r.Block != null && r.Block.Vectors.TryGetValue(colorId, out var bc) ? (Color)bc : ms.Vectors.TryGetValue(colorId, out var mc) ? (Color)mc : Color.white) : Color.clear;
+            d.Fill = new Color(Value(ms, r.Block, influenceId, 1f), glow ? 1f : 0f, 0f, 0f);
+            d.Queue = glow ? Math.Max(2500, QueueOf(ms, mat)) : 3000;
+            if (d.Texture == null || (glow && d.Color.r + d.Color.g + d.Color.b < 0.004f)) return;
+            d.Centered = true; d.Center = world.MultiplyPoint3x4(md.Bounds.center);
+            if (glow) Add(v, d); else to.Add(d);
+        }
+
+        static void GatherShapes(View v)
+        {
+            for (int i = 0; i < liveMeshes.Count; i++)
+            {
+                var r = liveMeshes[i];
+                if (r.GameObject.Layer != lightLayer || r is not NMeshRenderer || r.Materials.Length == 0) continue;
+                NMeshFilter mf = null;
+                foreach (var c in r.GameObject.Components) if (c is NMeshFilter f) { mf = f; break; }
+                var md = mf?.Data;
+                if (md == null || md.Vertices.Length == 0) continue;
+                var ms = r.StateOf(0, r.Materials[0]);
+                int special = Special(ms);
+                if (special < SpecialLightVolume) continue;
+                ref readonly var world = ref r.GameObject.Transform.WorldRef;
+                if (Culled(v.VP, world, md.Bounds)) continue;
+                if (special == SpecialLightVolume) { GatherVolume(v, r, md, 0, in world, r.Materials[0], ms, v.Shapes); continue; }
+                // the box's picture where its axis meets the ground (z = 0): what the game finds from the depth buffer; its axis
+                // is near the camera's own, so what stands in the box takes the same place of the picture
+                if (!ms.Textures.TryGetValue(mainTexId, out var tex) || tex == null || Math.Abs(world.m21) < 1e-4f) continue;
+                var col = ms.Vectors.TryGetValue(colorId, out var mc) ? mc : Vector4.one;
+                var own = ms.Vectors.TryGetValue(instanceColorId, out var oc) ? oc : new Vector4(1f, 1f, 1f, 0f);
+                float inf = Value(null, r.Block, influenceId, ShaderProps.Globals.Floats.TryGetValue(influenceId, out float gi) ? gi : 1f);
+                float over = inf + (1f - own.w) * (1f - inf);
+                float k = over * over * col.w * col.x * own.x * inf;   // its texel's red x alpha to come
+                if (k < 0.004f) continue;
+                float half = Math.Min(0.5f, 0.5f / Math.Max(0.1f, Value(ms, r.Block, projectionId, 1f)));
+                var q = shapeQuads.Count > shapesUsed ? shapeQuads[shapesUsed] : null;
+                if (q == null) shapeQuads.Add(q = new Vector3[4]);
+                shapesUsed++;
+                for (int c = 0; c < 4; c++)
+                {
+                    float x = (c & 1) != 0 ? half : -half, z = (c & 2) != 0 ? half : -half;
+                    float y = Mathf.Clamp(-(world.m20 * x + world.m22 * z + world.m23) / world.m21, -1f, 1f);
+                    q[c] = world.MultiplyPoint3x4(new Vector3(x, y, z));
+                }
+                var d = NewDraw();
+                d.Kind = 7; d.World = Matrix4x4.identity; d.Material = r.Materials[0]; d.Mat = ms; d.Name = r.Name; d.Renderer = (Renderer)r.Managed; d.Owner = r;
+                d.Texture = tex; d.Vertices = q; d.Uv = shapeUv; d.Triangles = shapeTris; d.Color = new Color(0f, 0f, 0f, k * 0.5f);   // (0..2 in the 8 bits: lightpool.frag)
+                v.Shapes.Add(d);
+            }
+        }
+        static readonly List<Vector3[]> shapeQuads = new List<Vector3[]>();
+        static int shapesUsed;
+        static readonly Vector2[] shapeUv = { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f) };
+        static readonly int[] shapeTris = { 0, 2, 1, 1, 2, 3 };
+
+        static readonly int fillAlphaId = ShaderProps.Id("_FillAlpha"), fillColorId = ShaderProps.Id("_FillColor"), doorId = ShaderProps.Id("_FadeIntoDoor");
         /// <summary>UberShader's and the Spine characters' fill (lerp(texel x tint, alpha x _FillColor, _FillAlpha)): the block's values over the material's.</summary>
         static Color FillOf(MaterialState ms, MaterialState block)
         {
-            float a = 0f;
-            if ((block == null || !block.Floats.TryGetValue(fillAlphaId, out a)) && (ms == null || !ms.Floats.TryGetValue(fillAlphaId, out a))) return default;
-            a = Mathf.Clamp01(a);
-            if (a <= 0f) return default;
+            float a = 0f, door = 0f;
+            bool has = (block != null && block.Floats.TryGetValue(fillAlphaId, out a)) || (ms != null && ms.Floats.TryGetValue(fillAlphaId, out a));
+            if ((block != null && block.Floats.TryGetValue(doorId, out door)) || (ms != null && ms.Floats.TryGetValue(doorId, out door))) door = Mathf.Clamp01(door);
+            a = has ? Mathf.Clamp01(a) : 0f;
+            if (a <= 0f && door <= 0f) return default;
+            if (door > 0f)
+            {
+                // _FadeIntoDoor (the characters': walking through a room's door): on into the woods' colour after the fill
+                Vector4 fc = default;
+                if (a > 0f && (block == null || !block.Vectors.TryGetValue(fillColorId, out fc))) ms?.Vectors.TryGetValue(fillColorId, out fc);
+                var wc = WoodsColor();
+                float keep = a * (1f - door);
+                return new Color(Mathf.Clamp01(fc.x) * keep + wc.r * door, Mathf.Clamp01(fc.y) * keep + wc.g * door, Mathf.Clamp01(fc.z) * keep + wc.b * door, 1f - (1f - a) * (1f - door));
+            }
             Vector4 c = default;
             if (block == null || !block.Vectors.TryGetValue(fillColorId, out c)) ms?.Vectors.TryGetValue(fillColorId, out c);
             return new Color(Mathf.Clamp01(c.x) * a, Mathf.Clamp01(c.y) * a, Mathf.Clamp01(c.z) * a, a);
@@ -1192,7 +1309,7 @@ namespace Unity360.Engine
         }
 
         // Shaders drawn otherwise than as a textured, lit surface: Quick Outline's (the asset CloverPit's hover outline uses).
-        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2, SpecialNotDrawn = 3;
+        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2, SpecialNotDrawn = 3, SpecialLightVolume = 4, SpecialLightDecal = 5;
         static readonly Dictionary<Shader, int> specialShaders = new Dictionary<Shader, int>();
         /// <summary>Shaders (by the start of their names) whose surfaces this port doesn't draw: ones the game renders only into
         /// a buffer for an effect that isn't run here. Set before the first scene.</summary>
@@ -1207,6 +1324,8 @@ namespace Unity360.Engine
             // (rp06's computer). "Custom/Outline Fill" draws the outline.
             k = n == "Custom/Outline Mask" ? SpecialStencilOnly : n == "Custom/Outline Fill" ? SpecialOutlineFill : SpecialNone;
             foreach (var start in NotDrawn) if (n.StartsWith(start, StringComparison.Ordinal)) k = SpecialNotDrawn;
+            if (!SceneLook.Off && n == "COTL/StencilLighting_Volumetric") k = SpecialLightVolume;
+            if (!SceneLook.Off && n == "COTL/StencilLighting_DecalSprite") k = SpecialLightDecal;
             specialShaders[sh] = k;
             return k;
         }
@@ -1798,6 +1917,7 @@ namespace Unity360.Engine
             public readonly Draw D = new Draw();
             public int Epoch = -1, Props, Version, Replaced, Bind, Runtime, VpStamp, BlockProps, LayerId, LayerIndex;
             public Material Mat; public MaterialState Ms, Block; public Texture Tex; public Sprites.Info Info; public Vector2[] Verts;
+            public bool Tinted; public Color Tint;   // the material's _Color (a scene shader's: SceneLook)
 
             public bool Same(SpriteCull sc, NSpriteRenderer r) =>
                 Epoch == sc.Epoch && r.Materials.Length > 0 && ReferenceEquals(r.Materials[0], Mat) && Mat.m_CachedPtr != IntPtr.Zero
@@ -1844,11 +1964,11 @@ namespace Unity360.Engine
                     var k = kept.D;
                     if (sc.Stamp[slot] != vpStamp[slot]) { sc.Stamp[slot] = vpStamp[slot]; sc.Culled &= ~bit; }
                     r.VisibleFrame = Clock.FrameCount;
-                    k.Color = r.Color;
+                    k.Color = kept.Tinted ? r.Color * kept.Tint : r.Color;
                     if (kept.VpStamp != vpStamp[slot]) { kept.VpStamp = vpStamp[slot]; k.Distance = SortDistance(v, k.Center); }
                     if (kept.LayerId != r.SortingLayerID) { kept.LayerId = r.SortingLayerID; kept.LayerIndex = SortingLayers.Index(kept.LayerId); }
                     k.SortLayer = kept.LayerIndex; k.SortOrder = r.SortingOrder;
-                    if (!CheckKept) { v.Transparent.Add(k); return; }
+                    if (!CheckKept) { if (k.Queue >= 2500) v.Transparent.Add(k); else v.Opaque.Add(k); return; }
                     was = k.Copy();
                 }
             }
@@ -1858,6 +1978,13 @@ namespace Unity360.Engine
             var mat0 = r.Materials.Length > 0 ? r.Materials[0] : null;
             var ms0 = MaterialState.Of(mat0);
             var look = LookOf(ms0?.Shader);
+            // a scene shader (SceneLook: the UberShaders, Spine's) draws in its own queue, cut out and writing depth, its
+            // material's _Color multiplied in; the others (Sprites/Default and its like) blended, back to front
+            var scene = look == SpriteLook.Plain ? SceneLook.Of(ms0) : null;
+            int queue = scene != null ? QueueOf(ms0, mat0) : 3000;
+            var tint = scene != null ? SceneLook.Tint(ms0, r.Block) : Color.white;
+            bool tinted = scene != null && tint != Color.white;
+            var spriteColor = tinted ? r.Color * tint : r.Color;
             float reveal = 1f;
             if (look == SpriteLook.Ice && ((r.Block != null && r.Block.Floats.TryGetValue(iceRevealId, out reveal)) || ms0.Floats.TryGetValue(iceRevealId, out reveal)) && reveal <= 0f)
                 return;   // its reveal mask lets no texel through (the player's ice coat without its relic)
@@ -1896,7 +2023,7 @@ namespace Unity360.Engine
                 if (z == null) return;
                 var ds = NewDraw();
                 ds.Kind = 1; ds.Mesh = SpritesAsMeshes ? z.Mesh : null; ds.World = world; ds.Material = mat0; ds.Mat = ms0; ds.Texture = Sprites.BoundTexture(r.Sprite);
-                ds.Color = r.Color; ds.Queue = 3000; ds.Vertices = z.Verts; ds.Uv = z.Uv; ds.Triangles = z.Tris; ds.Renderer = (Renderer)r.Managed; ds.Name = r.Name;
+                ds.Color = spriteColor; ds.Queue = queue; ds.Vertices = z.Verts; ds.Uv = z.Uv; ds.Triangles = z.Tris; ds.Renderer = (Renderer)r.Managed; ds.Name = r.Name;
                 ds.Centered = true; ds.Center = spriteCenter;
                 Look(ds, look, reveal, ms0, mat0, r.Block);
                 Add(v, ds);
@@ -1915,11 +2042,11 @@ namespace Unity360.Engine
                 }
                 var d1 = ks != null ? ks.D : NewDraw();
                 d1.Kind = 1; d1.Mesh = sm.Mesh; d1.SubMesh = 0; d1.World = world; d1.Material = mat0; d1.Mat = ms0;
-                d1.Texture = btex; d1.Color = r.Color; d1.Queue = 3000; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
+                d1.Texture = btex; d1.Color = spriteColor; d1.Queue = queue; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
                 d1.Renderer = (Renderer)r.Managed; d1.Name = r.Name; d1.Centered = true; d1.Center = spriteCenter;
                 Look(d1, look, reveal, ms0, mat0, r.Block);
                 Add(v, d1);
-                ks?.Keep(sc, r, info, vpStamp[slot]);
+                if (ks != null) { ks.Tinted = tinted; ks.Tint = tint; ks.Keep(sc, r, info, vpStamp[slot]); }
                 if (was != null) CompareKept(was, d1, r);
                 return;
             }
@@ -1936,7 +2063,7 @@ namespace Unity360.Engine
             }
             var d = NewDraw();
             d.Kind = 1; d.World = world; d.Material = mat0; d.Mat = ms0; d.Texture = Sprites.BoundTexture(r.Sprite);
-            d.Color = r.Color; d.Queue = 3000; d.Vertices = sv.Verts; d.Uv = uv; d.Triangles = info.Triangles32; d.Renderer = (Renderer)r.Managed; d.Name = r.Name;
+            d.Color = spriteColor; d.Queue = queue; d.Vertices = sv.Verts; d.Uv = uv; d.Triangles = info.Triangles32; d.Renderer = (Renderer)r.Managed; d.Name = r.Name;
             d.Centered = true; d.Center = spriteCenter;
             Look(d, look, reveal, ms0, mat0, r.Block);
             Add(v, d);

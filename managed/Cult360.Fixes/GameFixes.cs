@@ -218,7 +218,15 @@ namespace Cult360.Fixes
             foreach (var name in I2OnDisk)
                 foreach (char c in name) hash = (hash ^ c) * 16777619;   // the set changed: write the files again
             string stamp = UnityEngine.Application.version + " " + self.mTerms.Count + " " + self.mLanguages.Count + " " + hash.ToString("x8");
-            if (I2.Loc.PersistentStorage.LoadFile(temporal, stampName, logExceptions: false) != stamp)
+            bool same = I2.Loc.PersistentStorage.LoadFile(temporal, stampName, logExceptions: false) == stamp;
+            bool left = Unity360.Engine.FieldDecoder.ColumnsLeft;
+            if (!same && left)
+            {
+                // another game's files than the ones on the drive, and their columns were not read: read at the next start
+                Unity360.Engine.FieldDecoder.LeaveUnread("LanguageSourceAsset", null, null, null);
+                UnityEngine.Debug.LogWarning("I2: the cached languages are another build's; written again at the next start");
+            }
+            else if (!same)
             {
                 bool all = true;
                 for (int i = 0; i < self.mLanguages.Count; i++)
@@ -228,11 +236,23 @@ namespace Cult360.Fixes
                     if (string.IsNullOrEmpty(text) || !I2.Loc.PersistentStorage.SaveFile(temporal, I2FileName(self, i), text)) all = false;
                 }
                 if (all) I2.Loc.PersistentStorage.SaveFile(temporal, stampName, stamp);
+                same = all;
                 UnityEngine.Debug.Log("I2: " + I2OnDisk.Count + " languages written to the cache" + (all ? "" : " (not all: they stay loaded)"));
             }
             if (!unloadAll) return;
             for (int j = 0; j < self.mLanguages.Count; j++)
-                if (I2OnDisk.Contains(self.mLanguages[j].Name) && !self.IsCurrentLanguage(j)) self.UnloadLanguage(j);
+            {
+                if (!I2OnDisk.Contains(self.mLanguages[j].Name)) continue;
+                if (!self.IsCurrentLanguage(j)) self.UnloadLanguage(j);
+                else if (left) self.LoadLanguage(j, UnloadOtherLanguages: false, useFallback: true, onlyCurrentSpecialization: false, forceLoad: true);
+            }
+            if (same && !left)
+            {
+                // from the next start on they aren't read from the asset at all
+                var unread = new bool[self.mLanguages.Count];
+                for (int j = 0; j < unread.Length; j++) unread[j] = I2OnDisk.Contains(self.mLanguages[j].Name);
+                Unity360.Engine.FieldDecoder.LeaveUnread("LanguageSourceAsset", "TermData", "Languages", unread);
+            }
             // The columns just let go (most of the translations' strings) and the boot's garbage before them: one full
             // compacting collection now, so the collector's pages go back to the console before the first scene is
             // built on top of them. The console's boot ran out of memory in this phase (held 68 -> 172 MB on the PC).

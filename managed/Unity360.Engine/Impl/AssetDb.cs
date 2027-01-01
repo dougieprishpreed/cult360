@@ -113,7 +113,33 @@ namespace Unity360.Engine
                             break;
                         }
                     case "ResourceManager":
-                        foreach (var e in Tree.List(o.Tree, "m_Container"))
+                        if (o.Encoded(out var rc, once: true))
+                        {
+                            // (2 MB, most of it the assets each resource depends on: read in place)
+                            for (int n = rc.Map(); n > 0; n--)
+                            {
+                                if (rc.Key() != "m_Container") { rc.Skip(); continue; }
+                                for (int k = rc.List(); k > 0; k--)
+                                {
+                                    int two = rc.List();
+                                    if (two != 2) { for (; two > 0; two--) rc.Skip(); continue; }
+                                    string p = rc.Str();
+                                    bool isPtr = rc.Tag == 10;
+                                    var ptr = rc.Ptr();
+                                    if (p == null || !isPtr) continue;
+                                    ResourceList.Add(new KeyValuePair<string, PPtr>(p, ptr));
+                                    if (!ResourcePaths.ContainsKey(p)) ResourcePaths[p] = ptr;
+                                }
+                            }
+                            if (ChobObject.CheckEncoded)
+                            {
+                                var l = Tree.List(o.Tree, "m_Container").Where(e => e is List<object> q && q.Count == 2 && q[0] is string && q[1] is PPtr).Select(e => (List<object>)e).ToList();
+                                bool same = l.Count == ResourceList.Count;
+                                for (int k = 0; same && k < l.Count; k++) same = ResourceList[k].Key == (string)l[k][0] && ResourceList[k].Value.Equals((PPtr)l[k][1]);
+                                Log.Line($"ENCODED CHECK resources: {l.Count}, {(same ? "the same" : "DIFFERENT")}");
+                            }
+                        }
+                        else foreach (var e in Tree.List(o.Tree, "m_Container"))
                         {
                             // (path, PPtr) pairs; several objects may share a path.
                             if (e is List<object> pair && pair.Count == 2 && pair[0] is string p && pair[1] is PPtr ptr)
@@ -149,7 +175,7 @@ namespace Unity360.Engine
         {
             string fn = Path.Combine(objects, "LONGNAME.TXT");
             if (!System.IO.File.Exists(fn)) return;
-            foreach (var line in System.IO.File.ReadAllLines(fn))
+            foreach (var line in Platform.ReadLines(fn))
             {
                 int tab = line.IndexOf('\t');
                 if (tab <= 0) continue;
@@ -192,7 +218,7 @@ namespace Unity360.Engine
             string fn = Path.Combine(objects, "FILES.TXT");
             if (!System.IO.File.Exists(fn)) return false;
             var index = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var text in System.IO.File.ReadAllLines(fn))
+            foreach (var text in Platform.ReadLines(fn))
             {
                 if (text.Length == 0) continue;
                 // "path" or, packed (PackFiles), "path\tpack\toffset\tlength"
@@ -560,7 +586,15 @@ namespace Unity360.Engine
             return t != null && typeof(Component).IsAssignableFrom(t);
         }
 
-        static readonly Dictionary<(ChobFile, long), Type> scriptTypes = new Dictionary<(ChobFile, long), Type>();
+
+        /// <summary>
+        /// The player's table of the game's script classes, by assembly and full name (null: not in it). The runtime finds
+        /// a class by reading its namespace's definitions one after another: the game's thousands have no namespace, and
+        /// that search was 7% of the intro's load.
+        /// </summary>
+        public static Func<string, string, Type> ClassTable;
+        static readonly bool verifyTypes = Environment.GetEnvironmentVariable("U360_TYPES_VERIFY") == "1";
+        static readonly Dictionary<(string, string), Type> classes = new Dictionary<(string, string), Type>();
 
         /// <summary>The managed class of a MonoBehaviour object, from its MonoScript.</summary>
         public static Type ScriptType(ChobObject mb)
@@ -568,15 +602,27 @@ namespace Unity360.Engine
             var sp = mb.Head("m_Script") is PPtr hp ? hp : default;
             var script = Lookup(mb.File, sp);
             if (script == null) { Problem("MonoBehaviour without a MonoScript: " + mb.File.Name + " " + mb.PathId); return null; }
-            if (scriptTypes.TryGetValue((script.File, script.PathId), out var t)) return t;
+            var known = script.File.ScriptTypes ??= new Dictionary<long, Type>();   // (with the file: a table of files kept each one for good)
+            if (known.TryGetValue(script.PathId, out var t)) return t;
             string asmName = Tree.Str(script.Tree, "m_AssemblyName");
             if (asmName.EndsWith(".dll")) asmName = asmName.Substring(0, asmName.Length - 4);
             string ns = Tree.Str(script.Tree, "m_Namespace"), cls = Tree.Str(script.Tree, "m_ClassName");
             string full = ns.Length > 0 ? ns + "." + cls : cls;
-            try { t = Assembly.Load(asmName).GetType(full, false); }
-            catch (Exception) { t = null; }
+            // (every bundle has MonoScripts of its own for the same classes; the runtime's search by name is the slow part)
+            if (!classes.TryGetValue((asmName, full), out t))
+            {
+                t = ClassTable?.Invoke(asmName, full);
+                if (t == null || verifyTypes)
+                {
+                    var table = t;
+                    try { t = Assembly.Load(asmName).GetType(full, false); }
+                    catch (Exception) { t = null; }
+                    if (verifyTypes) Log.Line($"TYPES verify {asmName} {full}: " + (table == null ? "not in the table" : table == t ? "the same" : "DIFFERENT"));
+                }
+                classes[(asmName, full)] = t;
+            }
             if (t == null) Problem("script class not found: " + asmName + " " + full);
-            scriptTypes[(script.File, script.PathId)] = t;
+            known[script.PathId] = t;
             return t;
         }
 

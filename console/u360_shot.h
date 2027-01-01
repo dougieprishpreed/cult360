@@ -89,7 +89,7 @@ U360_SHOT_FN int u360_shot_take(u360_shot* s, const u360_frame* f, double now_ms
     if (n > U360_SHOT_ITEMS) return 0;
     for (i = 0; i < n; i++) {
         const u360_item* it = &f->items[c + i];
-        if (it->mesh || (it->mode >= 40 && it->mode <= 50 && it->mode != 49) || (it->mode >= 53 && it->mode <= 55)) return 0;   /* 3D */
+        if (it->mesh || (it->mode >= 40 && it->mode <= 50 && it->mode != 49) || (it->mode >= 53 && it->mode <= 65)) return 0;   /* 3D */
         if (it->texture >= U360_RT_BASE) return 0;   /* a render texture's picture is only this frame's */
         if (it->first + it->count > f->vertex_count) return 0;
         verts += it->count;

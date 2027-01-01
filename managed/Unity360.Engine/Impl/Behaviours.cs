@@ -82,7 +82,16 @@ namespace Unity360.Engine
             foreach (var co in f.OfType("MonoScript"))
             {
                 if (co.Type != "MonoScript") continue;
-                int v = (int)Tree.Int(co.Tree, "m_ExecutionOrder");
+                // (all 5,000 and more of the game's scripts, for the few with an order: read in place)
+                int v = 0;
+                if (co.Encoded(out var c, once: true))
+                {
+                    for (int n = c.Map(); n > 0; n--)
+                        if (c.Key() == "m_ExecutionOrder") { v = (int)c.Int(); break; }
+                        else c.Skip();
+                    if (ChobObject.CheckEncoded && v != (int)Tree.Int(co.Tree, "m_ExecutionOrder")) Log.Line("ENCODED CHECK script order differs: " + co.PathId);
+                }
+                else v = (int)Tree.Int(co.Tree, "m_ExecutionOrder");
                 if (v == 0) continue;
                 string ns = Tree.Str(co.Tree, "m_Namespace"), cls = Tree.Str(co.Tree, "m_ClassName");
                 d[string.IsNullOrEmpty(ns) ? cls : ns + "." + cls] = v;
@@ -140,7 +149,18 @@ namespace Unity360.Engine
             bool indexed = MessageLike(name);
             for (var c = t; r == null && c != null && c != typeof(MonoBehaviour) && c != typeof(Behaviour); c = c.BaseType)
             {
-                if (indexed && Declared(c) is HashSet<string> names && !names.Contains(name)) continue;   // the patcher's index: not declared here
+                if (indexed && Declared(c) is string names)   // the patcher's index
+                {
+                    int at = EntryOf(names, name);
+                    if (at < 0) continue;   // not declared here
+                    if (names[at] == '=' && !Behaviours.NoThunks)
+                    {
+                        var m = StandIn(c, name, names, at);
+                        if (m.Count != parms) continue;   // (its only one of that name)
+                        r = m;
+                        break;
+                    }
+                }
                 foreach (var mem in c.GetMember(name, MemberTypes.Method, F))
                     if (mem is MethodInfo m && m.GetParameters().Length == parms && !m.IsGenericMethodDefinition) { r = m; break; }
             }
@@ -151,7 +171,7 @@ namespace Unity360.Engine
                     foreach (var mem in c.GetMember(name, MemberTypes.Method, F))
                         if (mem is MethodInfo m && m.GetParameters().Length == parms && !m.IsGenericMethodDefinition) { r2 = m; break; }
                 checkedLookups++;
-                if (!Equals(r, r2)) Log.Line($"MESSAGES index differs: {t.FullName}.{name} {r} against {r2}");
+                if (!(r is ThunkMethod rt ? r2 != null && rt.Name == r2.Name && rt.DeclaringType == r2.DeclaringType && rt.Count == r2.GetParameters().Length && rt.Call != null : Equals(r, r2))) Log.Line($"MESSAGES index differs: {t.FullName}.{name} {r} against {r2}");
                 if (checkedLookups % 1000 == 0) Log.Line($"MESSAGES {checkedLookups} lookups checked against reflection, {IndexedClasses} classes indexed");
             }
             found[(t, name, parms)] = r;
@@ -167,13 +187,14 @@ namespace Unity360.Engine
             name.StartsWith("On", StringComparison.Ordinal) || name == "Awake" || name == "Start" || name == "Update" || name == "FixedUpdate" || name == "LateUpdate";
 
         // The patcher's __U360Messages index, read once per assembly: each MonoBehaviour class's message-like instance methods.
-        static readonly Dictionary<Type, HashSet<string>> declared = new Dictionary<Type, HashSet<string>>();
+        // As it is written, "|Awake=012|OnFoo|..." (classes looked up are few of the thousands listed).
+        static readonly Dictionary<Type, string> declared = new Dictionary<Type, string>();
+        static readonly Dictionary<System.Reflection.Assembly, Func<int, Action<object, object>>> makers = new Dictionary<System.Reflection.Assembly, Func<int, Action<object, object>>>();
         static readonly HashSet<System.Reflection.Assembly> indexedAssemblies = new HashSet<System.Reflection.Assembly>();
-        static readonly HashSet<string> none = new HashSet<string>();
         public static int IndexedClasses;
 
         /// <summary>The message-like methods class c declares, or null when the patcher's index doesn't list it.</summary>
-        static HashSet<string> Declared(Type c)
+        static string Declared(Type c)
         {
             if (declared.TryGetValue(c, out var set)) return set;
             var asm = c.Assembly;
@@ -184,15 +205,82 @@ namespace Unity360.Engine
                 var types = reg?.GetMethod("Types", BindingFlags.Static | BindingFlags.Public)?.Invoke(null, null) as Type[];
                 var names = reg?.GetMethod("Names", BindingFlags.Static | BindingFlags.Public)?.Invoke(null, null) as string[];
                 if (types != null && names != null && types.Length == names.Length)
+                {
+                    if (reg.GetMethod("Thunk", BindingFlags.Static | BindingFlags.Public) is MethodInfo mk)
+                        makers[asm] = (Func<int, Action<object, object>>)mk.CreateDelegate(typeof(Func<int, Action<object, object>>));
+                    declared.EnsureCapacity(declared.Count + types.Length);
                     for (int i = 0; i < types.Length; i++)
                     {
                         if (types[i] == null) continue;
-                        declared[types[i]] = names[i].Length == 0 ? none : new HashSet<string>(names[i].Split('|'), StringComparer.Ordinal);
+                        declared[types[i]] = names[i];
                         IndexedClasses++;
                     }
+                }
             }
             catch (Exception) { }
             return declared.TryGetValue(c, out set) ? set : null;
+        }
+
+        /// <summary>Where name's entry ends in an index line (at its '=' or '|'), or -1 when it isn't there.</summary>
+        static int EntryOf(string names, string name)
+        {
+            for (int at = 1; at < names.Length;)
+            {
+                int end = names.IndexOf('|', at);
+                int len = name.Length;
+                if (end - at >= len && (end - at == len || names[at + len] == '=') && string.CompareOrdinal(names, at, name, 0, len) == 0) return at + len;
+                at = end + 1;
+            }
+            return -1;
+        }
+
+        static readonly Dictionary<(Type, string), ThunkMethod> standIns = new Dictionary<(Type, string), ThunkMethod>();
+
+        static ThunkMethod StandIn(Type c, string name, string names, int at)
+        {
+            if (standIns.TryGetValue((c, name), out var m)) return m;
+            int end = names.IndexOf('|', at);
+            standIns[(c, name)] = m = new ThunkMethod(c, name, names[at + 1], int.Parse(names.AsSpan(at + 2, end - at - 2)), makers[c.Assembly]);
+            return m;
+        }
+
+        /// <summary>
+        /// A message method known by its patched thunk: what the engine asks of a MethodInfo, without looking the method up in
+        /// the runtime's metadata (a pass over all of its class's methods for each name).
+        /// </summary>
+        internal sealed class ThunkMethod : MethodInfo
+        {
+            sealed class Parameter : ParameterInfo { public Parameter(Type t, MemberInfo m) { ClassImpl = t; MemberImpl = m; NameImpl = "other"; } }
+            static readonly ParameterInfo[] noParameters = new ParameterInfo[0];
+            readonly Type declaring; readonly string name; readonly char kind; readonly int k;
+            readonly Func<int, Action<object, object>> make;
+            Action<object, object> call;
+            public ThunkMethod(Type declaring, string name, char kind, int k, Func<int, Action<object, object>> make)
+            { this.declaring = declaring; this.name = name; this.kind = kind; this.k = k; this.make = make; }
+            /// <summary>Its parameters: 0 or 1.</summary>
+            public int Count => kind == '0' ? 0 : 1;
+            public Action<object, object> Call { get { if (call == null) { call = make(k); Behaviours.BoundThunks++; } return call; } }
+            public override string Name => name;
+            public override Type DeclaringType => declaring;
+            public override Type ReflectedType => declaring;
+            public override Type ReturnType => typeof(void);
+            public override ParameterInfo[] GetParameters() => kind == '0' ? noParameters
+                : new ParameterInfo[] { new Parameter(kind == 'C' ? typeof(Collider2D) : kind == 'K' ? typeof(Collision2D) : typeof(Collider), this) };
+            public override object Invoke(object obj, BindingFlags flags, Binder binder, object[] args, System.Globalization.CultureInfo culture)
+            {
+                try { Call(obj, args != null && args.Length > 0 ? args[0] : null); }
+                catch (Exception e) { throw new TargetInvocationException(e); }
+                return null;
+            }
+            public override MethodAttributes Attributes => MethodAttributes.Public | MethodAttributes.HideBySig;
+            public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL;
+            public override RuntimeMethodHandle MethodHandle => throw new NotSupportedException();
+            public override MethodInfo GetBaseDefinition() => this;
+            public override ICustomAttributeProvider ReturnTypeCustomAttributes => throw new NotSupportedException();
+            public override object[] GetCustomAttributes(bool inherit) => new object[0];
+            public override object[] GetCustomAttributes(Type t, bool inherit) => (object[])Array.CreateInstance(t, 0);
+            public override bool IsDefined(Type t, bool inherit) => false;
+            public override string ToString() => "Void " + name + "() (thunk " + k + ")";
         }
 
         static readonly Dictionary<(Type, string, int), MethodInfo> found = new Dictionary<(Type, string, int), MethodInfo>();
@@ -304,6 +392,7 @@ namespace Unity360.Engine
 
         static readonly Dictionary<MethodInfo, Action<object, object>> thunks = new Dictionary<MethodInfo, Action<object, object>>();
         static readonly bool noThunks = Environment.GetEnvironmentVariable("U360_REFLECT_CALLS") == "1";
+        internal static bool NoThunks => noThunks;
         /// <summary>Delegates made for single objects (no thunk), and the time making them and the thunks' (the scene timing lines).</summary>
         public static long BoundObjects, BoundThunks, BindTicks;
 
@@ -314,6 +403,7 @@ namespace Unity360.Engine
         /// </summary>
         public static Action<object, object> Thunk(MethodInfo m)
         {
+            if (m is MessageSet.ThunkMethod tm) return tm.Call;
             if (thunks.TryGetValue(m, out var d)) return d;
             var dt = m.DeclaringType;
             if (!noThunks && dt != null && !dt.IsGenericType && m.ReturnType == typeof(void))

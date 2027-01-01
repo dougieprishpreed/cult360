@@ -8,8 +8,10 @@
 Items of the screen's views in order: sprites and canvas graphics (premultiplied over), distance-field text, UGUI's
 masks in a stencil buffer (u360_item.uistencil) and the game's particle shader (modes 52 to 54: particle.frag and
 particlepolar.frag, worked out here as they are written there). 3D items, the GPU's meshes too (u360_expand_mesh), go
-through a depth buffer of the console's 24-bit steps, blended or cut out as their modes say. Not drawn: render textures'
-views, the other effects (drawn as sprites). --textures takes a folder of .tex files or the console's CTEX0.PAK.
+through a depth buffer of the console's 24-bit steps, blended or cut out as their modes say. Render textures' views are
+drawn too, and sampled by what draws them after; the scene program's items (modes 56 to 59: scene.frag, scenelong.frag), the
+light shapes (61 to 65) and the colour grade (60) are worked out here as their shaders are written. Not drawn: the other
+effects (drawn as sprites). --plain puts the picture up ungraded, --mask its light mask. --textures takes a folder of .tex files or the console's CTEX0.PAK.
 --fights lists the pixels where two items that write depth lie within --steps depth steps of each other: they flicker
 as the view moves. --at x,y names every item that changes one pixel. --crop x0,y0,x1,y1 (rows from the top) draws that part alone.
 """
@@ -31,14 +33,21 @@ FX = np.dtype([("textures", "i4", 3), ("v", "f4", 28)])
 VERT3 = np.dtype([("xyzw", "f4", 4), ("uv", "f4", 2), ("color", "u1", 4), ("blend", "u1", 4)])
 
 
+SCENE = np.dtype([("o", "f4", 40)])   # u360_scene.vert's varyings
+RT_BASE = 0x40000000
+
+
 def frames(path):
+    size = [t.itemsize for t in (VIEW, ITEM, VERT, FX, VERT3)]
     with open(path, "rb") as f:
         while True:
             h = f.read(28)
             if len(h) < 28:
                 return
-            no, _, nv, ni, nx, nf, n3 = struct.unpack("<7I", h)
-            yield no, [np.frombuffer(f.read(n * t.itemsize), t) for n, t in ((nv, VIEW), (ni, ITEM), (nx, VERT), (nf, FX), (n3, VERT3))]
+            no, length, nv, ni, nx, nf, n3 = struct.unpack("<7I", h)
+            plain = 20 + sum(n * s for n, s in zip((nv, ni, nx, nf, n3), size))
+            ns = struct.unpack("<I", f.read(4))[0] if length != plain else 0   # the older dumps: no scene program
+            yield no, [np.frombuffer(f.read(n * t.itemsize), t) for n, t in ((nv, VIEW), (ni, ITEM), (nx, VERT), (nf, FX), (n3, VERT3), (ns, SCENE))]
 
 
 def fnv64(key):
@@ -183,26 +192,120 @@ def particle(tx, it, fx, uv, col, bl):
     return np.dstack([rgb, a * p[6][3]]), y >= 0.01
 
 
+def soft(x):
+    x = np.clip(x, 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def scene(img, filt, o, px, py):
+    """scene.frag, and scenelong.frag (the filter's bit 6): the colour premultiplied, and where it is kept. px, py: gl_FragCoord."""
+    t = sample(img, o[..., 4], o[..., 5], filt & 7)
+    c = t * o[..., 0:4]
+    a = c[..., 3]
+    keep = a >= o[..., 6]
+    rgb = c[..., :3]
+    if filt & 64:
+        gx, gy = px * o[..., 37] - o[..., 32], py * o[..., 37] - o[..., 33]
+        near = soft((2 * np.sqrt(np.maximum(gx * gx + gy * gy, 1e-9)) - o[..., 35]) * o[..., 34])
+        f = np.minimum(near + np.clip(o[..., 38], 0, 1), 1) * np.clip(o[..., 30], 0, 1)
+
+        def two(x, y):
+            x, y = np.floor(x), np.floor(y)
+            return (x * 0.5 + y * y * 0.75) % 1.0
+        bayer = (4 * two(px * 0.5, py * 0.5) + 16 * two(px, py) + 1) / 17
+        keep &= (1 + (a * f - bayer - 1) * o[..., 36] >= 0) & (o[..., 31] >= 0)
+        rgb = rgb + ((rgb @ np.array([0.299, 0.587, 0.114]))[..., None] - rgb) * o[..., 15:16]
+    rgb = (rgb * o[..., 11:12] + o[..., 8:11] * t[..., 3:]) * o[..., 12:15]
+    if filt & 64:
+        wave = lambda x: soft(np.abs((x - 0.25) % 1.0 * 2 - 1))
+        k = soft(o[..., 16] - 0.5 * o[..., 19] * wave(o[..., 17]))
+        rgb = rgb + (o[..., 20:23] - rgb) * ((1 - k) * o[..., 23])[..., None]
+        b = soft(o[..., 16] - 3 * o[..., 19] * wave(o[..., 18]))
+        far = o[..., 20:23] + (rgb - o[..., 20:23]) * (0.2 + 0.2 * b)[..., None]
+        d = soft((np.sqrt(np.maximum((o[..., 24:27] ** 2).sum(-1), 1e-9)) - o[..., 28]) * o[..., 29])
+        rgb = rgb + (far - rgb) * (d * o[..., 27])[..., None]
+    return np.dstack([rgb * (a + (1 - a) * o[..., 7])[..., None], a]), keep
+
+
+def volume(img, o):
+    """volume.frag"""
+    w = np.maximum(o[..., 10], 1e-4)
+    x, y = o[..., 8] / w * 0.5 + 0.5, o[..., 9] / w * 0.5 + 0.5
+    k = sample(img, o[..., 4], np.zeros_like(x), 0)[..., 0] * soft(y * 3.0303) * soft(x * 5) * soft(5 - x * 5) * np.clip(o[..., 5], 0, 1) * o[..., 6]
+    return np.dstack([o[..., 0:3] * k[..., None], k])
+
+
+def grade(img, tables, uv):
+    """grade.frag"""
+    c = np.minimum(sample(img, uv[..., 0], uv[..., 1], 0), 0.999)
+    x = c[..., 0] * 0.030273438 + 0.00048828125 + np.floor(c[..., 2] * 31 + 0.5) / 32
+    y = (c[..., 1] * 0.96875 + 0.015625) * 0.5
+    dark, lit = sample(tables, x, y, 0)[..., :3], sample(tables, x, y + 0.5, 0)[..., :3]
+    return np.dstack([dark + (lit - dark) * c[..., 3:], np.ones_like(x)])
+
+
 COMPARE = [lambda a, b: np.zeros_like(b, bool), np.less, np.equal, np.less_equal, np.greater, np.not_equal, np.greater_equal,
            lambda a, b: np.ones_like(b, bool)]
 
 
-def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
-    views, items, verts, fxs, verts3 = data
-    screen = np.zeros((H, W, 4), np.float32)   # rows from the bottom
-    stencil = np.zeros((H, W), np.uint8)
-    depth = np.ones((H, W), np.float64)
-    owner = np.full((H, W), -1, np.int32)   # the item whose depth is there
+def clipped(vs, own):
+    """An item's triangles cut at the near plane (z + w = 0) as the GPU does it: one that passes behind the eye was left
+    out whole (the stone path's long ones, under the player's feet: a hole in the picture that no screen shows)."""
+    c = vs["xyzw"].astype(np.float64)
+    d = c[:, 2] + c[:, 3]
+    n = len(vs) // 3
+    behind = (d[:n * 3].reshape(n, 3) < 0)
+    cut = np.nonzero(behind.any(1) & ~behind.all(1))[0]
+    if not len(cut):
+        return vs, own
+    def mix(a, i, j, t):
+        o = a[i:i + 1].copy()
+        for f in a.dtype.names or ():
+            v = a[f][i] + (a[f][j].astype(np.float64) - a[f][i]) * t
+            o[f] = np.round(v) if a.dtype[f].base.kind in "iu" else v
+        return o if a.dtype.names else (a[i:i + 1] + (a[j:j + 1].astype(np.float64) - a[i:i + 1]) * t).astype(a.dtype)
+    gone = set(cut.tolist())
+    va, oa = [], []
+    for t in range(n):   # in their order: blended ones lie over each other
+        if t not in gone:
+            va.append(vs[t * 3:t * 3 + 3])
+            if own is not None:
+                oa.append(own[t * 3:t * 3 + 3])
+            continue
+        vp, op = [], []
+        for e in range(3):
+            i, j = t * 3 + e, t * 3 + (e + 1) % 3
+            if d[i] >= 0:
+                vp.append(vs[i:i + 1])
+                op.append(own[i:i + 1] if own is not None else None)
+            if (d[i] >= 0) != (d[j] >= 0):
+                k = d[i] / (d[i] - d[j])
+                vp.append(mix(vs, i, j, k))
+                op.append(mix(own, i, j, k) if own is not None else None)
+        for e in range(1, len(vp) - 1):
+            va += [vp[0], vp[e], vp[e + 1]]
+            if own is not None:
+                oa += [op[0], op[e], op[e + 1]]
+    return np.concatenate(va), (np.concatenate(oa) if own is not None else None)
+
+
+def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None):
+    views, items, verts, fxs, verts3, scenes = data
+    canvases = {}
     pairs = {}
     for vi, view in enumerate(views):
-        if view["target"]:
-            continue
+        target = int(view["target"])
+        W, H = (int(view["tw"]), int(view["th"])) if target else (SW, SH)
+        if target not in canvases:   # colour (rows from the bottom), stencil, depth, the item whose depth is there
+            canvases[target] = (np.zeros((H, W, 4), np.float32), np.zeros((H, W), np.uint8), np.ones((H, W), np.float64), np.full((H, W), -1, np.int32))
+            tx.mem[RT_BASE + target] = canvases[target][0]
+        screen, stencil, depth, owner = canvases[target]
         x0, y0 = max(0, int(view["x"])), max(0, int(view["y"]))
         x1, y1 = min(W, int(view["x"] + view["w"])), min(H, int(view["y"] + view["h"]))
-        if crop:
+        if crop and (W, H) == (SW, SH):
             x0, y0, x1, y1 = max(x0, crop[0]), max(y0, H - crop[3]), min(x1, crop[2]), min(y1, H - crop[1])
         if view["clear"] & 1:
-            screen[y0:y1, x0:x1] = [*view["rgb"], 1]
+            screen[y0:y1, x0:x1] = [*view["rgb"], view["a"] if target else 1]
         if view["clear"] & 2:
             stencil[y0:y1, x0:x1] = 0
             depth[y0:y1, x0:x1] = 1
@@ -212,18 +315,21 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
             if listing:
                 print("frame %d view %d item %d mode %d tex %s corners %d box %s ui stencil %08x" % (
                     no, vi, k, it["mode"], tx.keys.get(int(it["texture"]), it["texture"]), it["count"], [int(b) for b in it["box"]], it["uistencil"]))
-            flat = not (40 <= it["mode"] <= 50 or it["mode"] in (53, 54, 55))
+            mode = int(it["mode"])
+            flat = not (40 <= mode <= 50 or 53 <= mode <= 59 or 61 <= mode <= 65)
+            own = scenes["o"][it["block"]:it["block"] + it["count"]] if 56 <= mode <= 62 and mode != 60 else None
             vs = (verts if flat else verts3)[it["first"]:it["first"] + it["count"]]
             if flat:
                 pts = vs["xy"].astype(np.float64)
             else:
+                vs, own = clipped(vs, own)
                 c = vs["xyzw"].astype(np.float64)
                 with np.errstate(all="ignore"):
                     pts = np.stack([(c[:, 0] / c[:, 3] + 1) * W / 2, (c[:, 1] / c[:, 3] + 1) * H / 2], 1)
                     zs = ((c[:, 2] + c[:, 3]) * 0.5) / c[:, 3]
                     iw = 1 / c[:, 3]
             img = tx.get(int(it["texture"])) if it["texture"] >= 0 else None
-            if it["texture"] >= 0 and img is None and it["mode"] < 52:
+            if it["texture"] >= 0 and img is None and (it["mode"] < 52 or it["mode"] > 54):
                 continue
             for t in range(0, len(vs) - 2, 3):
                 P = pts[t:t + 3]
@@ -245,12 +351,12 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
                     on &= (L > 1e-12).any(-1)
                 if not on.any():
                     continue
-                writes = it["mode"] in (40, 42, 45, 54)
+                writes = it["mode"] in (40, 42, 45, 54, 56, 59)
                 if not flat:
                     Z = np.round((L @ zs[t:t + 3]) * 16777215) / 16777215   # D24
                     old = depth[ay:by, ax:bx]
                     near = on & (np.abs(Z - old) * 16777215 <= fights) & (owner[ay:by, ax:bx] >= 0) if fights and writes else None
-                    on = on & (Z <= old) & (Z >= 0)
+                    on = on & ((Z <= old) | (mode in (63, 64))) & (Z >= 0)
                     L = L * iw[t:t + 3]   # perspective-correct
                     L = L / L.sum(-1, keepdims=True)
                     if not on.any() and near is None:
@@ -268,7 +374,35 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
                         op = us >> 3 & 7
                         S[on] = (S[on] & (~wr & 255)) | ((ref if op == 2 else 0) & wr)
                     continue
-                if it["mode"] == 55:
+                D = screen[ay:by, ax:bx]
+                if own is not None:
+                    o = L @ own[t:t + 3].astype(np.float64)
+                    if mode < 60:
+                        out, keep = scene(img, int(it["filter"]), o, X, Y if target else H - Y)
+                        on = on & keep
+                        if near is not None:
+                            near = near & keep
+                        if mode < 58:
+                            D[on] = out[on]
+                    else:
+                        out = volume(img, o)
+                        if mode == 61:
+                            out[..., 3] = 0
+                        else:
+                            D[on, 3] = np.minimum(D[..., 3] + out[..., 3], 1)[on]
+                elif mode == 60:
+                    out = grade(img, tx.get(int(it["textures"][0])), uv)
+                    if show:
+                        out = np.dstack([sample(img, uv[..., 0], uv[..., 1], 0)[..., {"plain": [0, 1, 2], "mask": [3, 3, 3]}[show]], np.ones_like(X)])
+                elif mode in (63, 64, 65):
+                    c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]) & 7)
+                    if mode == 65:
+                        c = c * col
+                        D[on, :3] = np.clip(2 * D[..., :3] * np.clip(0.5 - 0.5 * c[..., 3:] + c[..., :3] * c[..., 3:], 0, 1), 0, 1)[on]
+                    else:
+                        D[on, 3] = 0 if mode == 64 else np.minimum(D[..., 3] + np.clip(c[..., 0] * c[..., 3] * col[..., 3] * 2, 0, 1), 1)[on]
+                    out = c
+                elif it["mode"] == 55:
                     c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]))
                     out = np.dstack([c[..., :3] * col[..., :3] * c[..., 3:] ** 3, np.zeros_like(c[..., 3])])
                 elif it["mode"] >= 52:
@@ -302,8 +436,8 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
                 if not flat and writes:
                     depth[ay:by, ax:bx][on] = Z[on]
                     owner[ay:by, ax:bx][on] = k
-                D = screen[ay:by, ax:bx]
-                D[on] = (out + D * (1 - out[..., 3:]))[on]
+                if mode not in (56, 57, 62, 63, 64, 65):
+                    D[on] = np.clip(out + D * (1 - out[..., 3:]), 0, 1)[on]
                 if at and ax <= at[0] < bx and ay <= H - 1 - at[1] < by and on[H - 1 - at[1] - ay, at[0] - ax]:
                     p = (H - 1 - at[1] - ay, at[0] - ax)
                     print("frame %d at %d,%d: item %d mode %d tex %s corner %d colour %s blend %s drew %s: now %s" % (
@@ -312,6 +446,7 @@ def draw(no, data, tx, W, H, listing, crop=None, fights=0, at=None):
     for (o, k), n in sorted(pairs.items(), key=lambda x: -x[1])[:40]:
         print("frame %d: %d pixels where items %d (%s, mode %d) and %d (%s, mode %d) lie within %d depth steps" % (
             no, n, o, tx.keys.get(int(items[o]["texture"]), "-"), items[o]["mode"], k, tx.keys.get(int(items[k]["texture"]), "-"), items[k]["mode"], fights))
+    screen, H = canvases[0][0], SH
     if crop:
         screen = screen[H - crop[3]:H - crop[1], crop[0]:crop[2]]
     return Image.fromarray((np.clip(screen[::-1, :, :3], 0, 1) * 255 + 0.5).astype(np.uint8))
@@ -327,6 +462,8 @@ def main():
     ap.add_argument("--no-image", action="store_true")
     ap.add_argument("--crop", help="x0,y0,x1,y1 of the screen, from its top left")
     ap.add_argument("--at", help="x,y from the top left: each item that changes this pixel, in order (only its surroundings are drawn)")
+    ap.add_argument("--plain", action="store_true", help="a graded picture as it is before the grade")
+    ap.add_argument("--mask", action="store_true", help="a graded picture's light mask")
     ap.add_argument("--fights", action="store_true")
     ap.add_argument("--steps", type=int, default=4)
     a = ap.parse_args()
@@ -349,7 +486,8 @@ def main():
             draw(no, data, tx, 1280, 720, False, [x, y, x + 1, y + 1], 0, (x, y))
             continue
         fn = os.path.join(a.out, "draw_%06d.png" % no)
-        draw(no, data, tx, 1280, 720, a.list, [int(x) for x in a.crop.split(",")] if a.crop else None, a.steps if a.fights else 0).save(fn)
+        draw(no, data, tx, 1280, 720, a.list, [int(x) for x in a.crop.split(",")] if a.crop else None, a.steps if a.fights else 0,
+             show="mask" if a.mask else "plain" if a.plain else None).save(fn)
         print(fn)
 
 

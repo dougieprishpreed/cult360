@@ -99,7 +99,7 @@ typedef struct u360_item {
     unsigned mesh, block, env;
     /* bit 0: sample the texture's nearest texel (its FilterMode.Point: most of CloverPit's, the PS1 look), else bilinear;
      * bits 1-2 its U and V repeat; bits 4-5 (GPU mesh items) the faces culled: 1 back, 2 front (Unity's winding) */
-    unsigned filter;
+    unsigned filter;   /* bit 6 (modes 56-59): the scene program's long form (scenelong.frag) */
     /* UGUI's masks (a Mask's graphic writes the stencil, its children test it, a last draw puts it back): 0 none, else
      * U360_UI_STENCIL | the compare op (bits 0-2, Vulkan's numbers) | the pass op (3-5: 0 keep, 1 zero, 2 replace) |
      * the reference << 8 | the read mask << 16 | the write mask << 24. A mode 7 item with it writes the stencil alone. */
@@ -156,11 +156,16 @@ extern int u360_gpu_meshes;
 /* A GPU mesh draw's constants (u360_mesh.vert's Draw block): 16 the model-view-projection (column-major, the
  * camera's rect folded in), 12 the world matrix's rows 0-2, 4 the tint, 4 params (lit, additive, the blend alpha,
  * 1 when the mesh has no normals). */
-#define U360_BLOCK3D 44   /* + 36-39 TextMesh Pro: edge, sharpness/255 in quarter steps, uv offset; 40 the underlay (vertex rgb white) */
+/* From 44 nothing. The scene program's draws (modes 56-59, u360_scene.vert) hold its 32 values from 32 instead
+ * (Unity360.Engine's SceneLook): lit, the light's factor, the colour left as it is (else times its alpha), the cutoff; a
+ * fixed normal and 1 to use it; the fill's rgb and alpha; woods, fog, cut below the ground, desaturation; the woods' colour
+ * of its own and 1 to use it; the fade: on, by the distance below the player, threshold, smoothness; 1 / the camera's
+ * fade distance, the radial offset, 1 off while the occlusion is, 1 with the height over the player; 0, 1 without normals. */
+#define U360_BLOCK3D 64   /* + 36-39 TextMesh Pro: edge, sharpness/255 in quarter steps, uv offset; 40 the underlay (vertex rgb white) */
 /* A view's lights and fog for those draws (the Env block): ambient rgb + fog mode (0 off, 1 linear, 2 exp,
  * 3 exp2); fog a, b (linear: f = a w + b), density, 0; fog colour rgb, 0; snap grid, 1 / grid, 0, 0; 8 light
  * positions (xyz, w 1 directional: xyz towards it); 8 light colours (rgb, w range). */
-#define U360_ENV3D 104   /* + 96-99 the eye and the angle a pixel spans, 100-103 the eye's clip position (PS1Shader's depth offset) */
+#define U360_ENV3D 136   /* from 104 the scene program's (SceneLook.Env); + 96-99 the eye and the angle a pixel spans, 100-103 the eye's clip position (PS1Shader's depth offset) */
 
 /* An item of the loading screen that moves by itself: it turns about (x, y), in pixels, rate degrees a second (towards
  * +y from +x); its particle shader's noises scroll (u360_fx.v 6, 7 and 10, 11), scroll of their widths a second. */

@@ -497,6 +497,8 @@ def main():
     shaders = os.path.join(a.data, "objects", "SHADERS.TXT")
     if os.path.exists(shaders):
         plans["objects"].append((shaders, "SHADERS.TXT"))
+        if os.path.exists(shaders[:-len("SHADERS.TXT")] + "SHPROPS.TXT"):
+            plans["objects"].append((shaders[:-len("SHADERS.TXT")] + "SHPROPS.TXT", "SHPROPS.TXT"))
     else:
         print("warning: no objects/SHADERS.TXT (tools/convert_shaders.py): the console guesses queues and blending from shader names", flush=True)
     print("long names: %d object files shortened for the console's hard drive; FILES.TXT lists %d"

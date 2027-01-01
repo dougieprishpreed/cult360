@@ -320,6 +320,16 @@ namespace Unity360.Engine
             return rt;
         }
 
+        /// <summary>A render texture of the host's own (the graded picture, its colour tables).</summary>
+        public static RenderTexture HostTarget(string name, int w, int h)
+        {
+            var rt = Lifecycle.NewManaged<RenderTexture>();
+            Objects.Register(rt, new NAsset(), name, persistent: true);
+            Icalls.RtSetWidth(rt, w);
+            Icalls.RtSetHeight(rt, h);
+            return rt;
+        }
+
         /// <summary>A free temporary of that size that none of <paramref name="taken"/> is (a grab's copy: RenderList.SplitForGrabs).</summary>
         public static RenderTexture GetTemporaryExcept(int w, int h, HashSet<RenderTexture> taken)
         {

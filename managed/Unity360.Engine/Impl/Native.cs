@@ -654,8 +654,9 @@ namespace Unity360.Engine
         static readonly List<NGameObject> gameObjects = new List<NGameObject>(16384);
         static readonly List<NSpriteMask> spriteMasks = new List<NSpriteMask>();
         static readonly List<NMeshRenderer> meshRenderers = new List<NMeshRenderer>();
+        static readonly List<NSpriteShapeRenderer> spriteShapes = new List<NSpriteShapeRenderer>();
         static int dirty;   // bit per list holding destroyed records
-        static readonly int[] dead = new int[8];   // destroyed records per list since it was last cleaned
+        static readonly int[] dead = new int[9];   // destroyed records per list since it was last cleaned
 
         public static List<NCollider2D> Colliders => Clean(colliders, 1);
         public static List<NSpriteRenderer> SpriteRenderers => Clean(spriteRenderers, 2);
@@ -665,6 +666,7 @@ namespace Unity360.Engine
         public static List<NGameObject> GameObjects => Clean(gameObjects, 32);
         public static List<NSpriteMask> SpriteMasks => Clean(spriteMasks, 64);
         public static List<NMeshRenderer> MeshRenderers => Clean(meshRenderers, 128);
+        public static List<NSpriteShapeRenderer> SpriteShapes => Clean(spriteShapes, 256);
 
         static List<T> Clean<T>(List<T> list, int bit) where T : NObject
         {
@@ -696,6 +698,7 @@ namespace Unity360.Engine
             SweepList(gameObjects, 32);
             SweepList(spriteMasks, 64);
             SweepList(meshRenderers, 128);
+            SweepList(spriteShapes, 256);
         }
 
         /// <summary>
@@ -707,7 +710,7 @@ namespace Unity360.Engine
         public static void CleanAll()
         {
             Tags.CleanAll();
-            dirty = 0xFF;
+            dirty = 0x1FF;
             Clean(colliders, 1);
             Clean(spriteRenderers, 2);
             Clean(canvases, 4);
@@ -716,6 +719,7 @@ namespace Unity360.Engine
             Clean(gameObjects, 32);
             Clean(spriteMasks, 64);
             Clean(meshRenderers, 128);
+            Clean(spriteShapes, 256);
         }
 
         // 256 destroyed records, or half of a short list (the sprite masks': 50 held 2,000 records)
@@ -737,6 +741,7 @@ namespace Unity360.Engine
                 case NGameObject g: gameObjects.Add(g); break;
                 case NSpriteMask m: spriteMasks.Add(m); break;
                 case NMeshRenderer mr: meshRenderers.Add(mr); break;
+                case NSpriteShapeRenderer ss: spriteShapes.Add(ss); break;
                 // (every caller adds the record to its GameObject's components right after, with no query between)
                 case NRigidbody2D: NTransform.HierarchyVersion++; break;
             }
@@ -755,6 +760,7 @@ namespace Unity360.Engine
                 case NGameObject g: dirty |= 32; dead[5]++; Tags.Released(g); break;
                 case NSpriteMask: dirty |= 64; dead[6]++; break;
                 case NMeshRenderer: dirty |= 128; dead[7]++; break;
+                case NSpriteShapeRenderer: dirty |= 256; dead[8]++; break;
                 case NRigidbody2D: NTransform.HierarchyVersion++; break;
             }
         }

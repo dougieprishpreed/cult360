@@ -12,7 +12,10 @@ write and cull, each a number (UnityEngine.Rendering.BlendMode, 0/1, CullMode) o
 that sets it (Spine/Sprite/Unlit's _SrcBlend).
 
 One line per shader name, tab-separated, "#" lines notes:
-    name  queue  renderType  srcBlend  dstBlend  zWrite  cull
+    name  queue  renderType  srcBlend  dstBlend  zWrite  cull  at  size
+at and size: the shader's own properties with their defaults, a line of SHPROPS.TXT beside it (read when a script makes a
+material from the shader: Unity gives it them all, and Material.HasProperty says yes): "name f value", "name v x y z w" (colours
+too), "name t" (a texture), separated by tabs.
 Shaders of one name are copies of one shader in different bundles; differing ones are reported. Reads the game
 folder only.
 """
@@ -53,7 +56,23 @@ def state_value(x):
     return str(int(v)) if float(v).is_integer() else str(v)
 
 
+def props(pf):
+    out = []
+    for p in (pf.get("m_PropInfo") or {}).get("m_Props") or []:
+        kind, d = p.get("m_Type", 0), [p.get("m_DefValue[%d]" % i, 0.0) for i in range(4)]
+        out.append(p["m_Name"] + (" t" if kind == 4 else " v %g %g %g %g" % tuple(d) if kind < 2 else " f %g" % d[0]))
+    return "\t".join(out)
+
+
 def facts(tree):
+    return with_props(state_of(tree), props(tree.get("m_ParsedForm") or {}))
+
+
+def with_props(f, p):
+    return f + (p,) if f else None
+
+
+def state_of(tree):
     pf = tree.get("m_ParsedForm") or {}
     name = pf.get("m_Name") or tree.get("m_Name") or ""
     subs = pf.get("m_SubShaders") or []
@@ -135,14 +154,18 @@ def main():
                     conflicts.append((old, f))
     dst = os.path.join(a.out, "objects", "SHADERS.TXT")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(dst + ".tmp", "w", encoding="utf-8", newline="\n") as fo:
-        fo.write("# Written by tools/convert_shaders.py: name, queue, RenderType, srcBlend, dstBlend, zWrite, cull (@ a property)\n")
+    own = os.path.join(a.out, "objects", "SHPROPS.TXT")
+    with open(dst + ".tmp", "w", encoding="utf-8", newline="\n") as fo, open(own + ".tmp", "wb") as fp:
+        fo.write("# Written by tools/convert_shaders.py: name, queue, RenderType, srcBlend, dstBlend, zWrite, cull (@ a property), its line in SHPROPS.TXT\n")
         for name in sorted(by_name):
-            fo.write("\t".join(str(x) for x in by_name[name]) + "\n")
+            line = by_name[name][-1].encode("utf-8")
+            fo.write("\t".join(str(x) for x in by_name[name][:-1] + (fp.tell(), len(line))) + "\n")
+            fp.write(line + b"\n")
     os.replace(dst + ".tmp", dst)
+    os.replace(own + ".tmp", own)
     print("convert_shaders: %d shaders from %d files in %.0f s -> %s" % (len(by_name), len(paths), time.time() - t0, dst))
     for old, new in conflicts[:20]:
-        print("  differs:", old, new)
+        print("  differs:", str(old)[:160], str(new)[:160])
     for e in errors[:20]:
         print("  error:", e)
     return 1 if errors else 0

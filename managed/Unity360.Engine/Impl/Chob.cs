@@ -95,6 +95,63 @@ namespace Unity360.Engine
         public static long DropCollectTicks;
         static long droppedSince;
 
+        /// <summary>
+        /// The object's bytes at buf[at..]: its file's, the batch's read ahead, or read from the drive (the shared scratch
+        /// buffer: good until the next read). holeAt: where its font data was left out, or -1.
+        /// </summary>
+        void Fetch(out byte[] buf, out int at, out int holeAt, bool once = false)
+        {
+            buf = Data;
+            at = Offset; holeAt = -1;
+            if (buf == null && again != null) { buf = again; at = 0; }
+            else if (buf == null && InBatch(out var bb, out var bat)) { buf = bb; at = bat; }
+            else if (buf == null)
+            {
+                // From the drive, through the block cache: the object's bytes, less its font data. Into the
+                // shared scratch buffer unless they are kept for the next parse (the parse copies out what it
+                // keeps: a buffer per object was a third of a scene build's garbage).
+                int pre = HoleLen > 0 ? (int)(HoleAt - Offset) : Length, post = HoleLen > 0 ? Length - pre - HoleLen : 0;
+                int len = pre + post;
+                bool keep = !once && HoleLen == 0 && len <= SmallAgainBytes && againBytes + len <= SmallAgainBudget && File?.SourcePath != null
+                    && !ChobFile.LowMemory;   // (low on memory: none kept)
+                buf = keep ? new byte[len] : Scratch(len);
+                int blocks0 = ChobFile.BlockReads;
+                File.ReadAt(Offset, buf, 0, pre);
+                if (post > 0) File.ReadAt(HoleAt + HoleLen, buf, pre, post);
+                ChobFile.ObjectReads++;
+                ChobFile.ObjectBytes += len;
+                if (ChobFile.TraceReads)
+                {
+                    Console.WriteLine($"READ {File?.Name} {Offset} {Length} {HoleLen} {Type} {PathId} frame {Clock.FrameCount}{(kept ? " again" : "")} blocks {ChobFile.BlockReads - blocks0}");
+                    // U360_TRACE_READS_STACK=Type[:n]: the first n reads of that type with their stacks (who parses them)
+                    if (traceStackType != null && Type == traceStackType && traceStackLeft-- > 0) Console.WriteLine("READSTACK " + Environment.StackTrace);
+                }
+                at = 0;
+                if (HoleLen > 0) holeAt = pre;
+                else if (keep)
+                {
+                    again = buf;
+                    againBytes += len;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The object's encoded value for a reader that builds no tree (Sprites.FromBytes): false when it has a tree (one
+        /// set at run time may differ from the file) or a part left out. The bytes are good until the next read; once: they
+        /// are not kept for another (small objects' are, SmallAgainBudget).
+        /// </summary>
+        internal static readonly bool CheckEncoded = Environment.GetEnvironmentVariable("U360_SPRITE_CHECK") == "1";
+        internal bool Encoded(out ChobCursor c, bool once = false)
+        {
+            c = default;
+            if (!unparsed || HoleLen > 0) return false;
+            lastUse = ++clock;
+            Fetch(out var buf, out int at, out _, once);
+            c = new ChobCursor(buf, at, Strings);
+            return true;
+        }
+
         public object Tree
         {
             get
@@ -103,39 +160,7 @@ namespace Unity360.Engine
                 if (unparsed)
                 {
                     if (kept) TreesReparsed++;
-                    var buf = Data;
-                    int at = Offset, holeAt = -1;
-                    if (buf == null && again != null) { buf = again; at = 0; }
-                    else if (buf == null && InBatch(out var bb, out var bat)) { buf = bb; at = bat; }
-                    else if (buf == null)
-                    {
-                        // From the drive, through the block cache: the object's bytes, less its font data. Into the
-                        // shared scratch buffer unless they are kept for the next parse (the parse copies out what it
-                        // keeps: a buffer per object was a third of a scene build's garbage).
-                        int pre = HoleLen > 0 ? (int)(HoleAt - Offset) : Length, post = HoleLen > 0 ? Length - pre - HoleLen : 0;
-                        int len = pre + post;
-                        bool keep = HoleLen == 0 && len <= SmallAgainBytes && againBytes + len <= SmallAgainBudget && File?.SourcePath != null
-                            && !ChobFile.LowMemory;   // (low on memory: none kept)
-                        buf = keep ? new byte[len] : Scratch(len);
-                        int blocks0 = ChobFile.BlockReads;
-                        File.ReadAt(Offset, buf, 0, pre);
-                        if (post > 0) File.ReadAt(HoleAt + HoleLen, buf, pre, post);
-                        ChobFile.ObjectReads++;
-                        ChobFile.ObjectBytes += len;
-                        if (ChobFile.TraceReads)
-                        {
-                            Console.WriteLine($"READ {File?.Name} {Offset} {Length} {HoleLen} {Type} {PathId} frame {Clock.FrameCount}{(kept ? " again" : "")} blocks {ChobFile.BlockReads - blocks0}");
-                            // U360_TRACE_READS_STACK=Type[:n]: the first n reads of that type with their stacks (who parses them)
-                            if (traceStackType != null && Type == traceStackType && traceStackLeft-- > 0) Console.WriteLine("READSTACK " + Environment.StackTrace);
-                        }
-                        at = 0;
-                        if (HoleLen > 0) holeAt = pre;
-                        else if (keep)
-                        {
-                            again = buf;
-                            againBytes += len;
-                        }
-                    }
+                    Fetch(out var buf, out int at, out int holeAt);
                     var rd = ChobFile.Reader.For(buf, at, Strings, File?.SourcePath, Offset - at, holeAt, HoleLen, HoleAt, File?.Shapes);
                     long a0 = GC.GetAllocatedBytesForCurrentThread();
                     try { tree = rd.Value(); }
@@ -622,6 +647,8 @@ namespace Unity360.Engine
     public sealed class ChobFile
     {
         public string Name;
+        /// <summary>The classes of its MonoScripts asked for so far (AssetDb.ScriptType).</summary>
+        internal Dictionary<long, Type> ScriptTypes;
         /// <summary>Path below GameData/objects without the extension's effect on lookups (e.g. bundles/atlas_x/CAB-y.chob).</summary>
         public string Path = "";
         public string[] Externals;
@@ -1701,6 +1728,106 @@ namespace Unity360.Engine
                 if (string.Equals(k[i], key)) { value = Values[i]; return true; }
             value = null;
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads an object's encoded value in place, nothing allocated: the values a tree (ChobFile.Reader.Value, Tree.Float
+    /// and the rest) would give. For the classes a load reads by the hundred, whose trees were used once.
+    /// </summary>
+    internal struct ChobCursor
+    {
+        public readonly byte[] D;
+        public int P;
+        readonly string[] strings;
+        public ChobCursor(byte[] d, int p, string[] s) { D = d; P = p; strings = s; }
+
+        uint U32() { uint v = ChobFile.U32At(D, P); P += 4; return v; }
+        public byte Tag => D[P];
+        /// <summary>Into a map: its entries (each a Key, then a value), or 0 when the value is something else (stepped over).</summary>
+        public int Map() { if (D[P] != 9) { Skip(); return 0; } P++; return (int)U32(); }
+        /// <summary>Into a list: its values, or 0 when the value is something else (stepped over).</summary>
+        public int List() { if (D[P] != 8) { Skip(); return 0; } P++; return (int)U32(); }
+        public string Key() => strings[U32()];
+        /// <summary>Into a byte value: its length, P at its first byte; or -1 (nothing read).</summary>
+        public int Bytes() { if (D[P] != 7) return -1; P++; return (int)U32(); }
+
+        long Varint()
+        {
+            ulong z = 0; int shift = 0; byte b;
+            do { b = D[P++]; z |= (ulong)(b & 0x7F) << shift; shift += 7; } while ((b & 0x80) != 0);
+            return (long)(z >> 1) ^ -(long)(z & 1);
+        }
+        public long Int(long def = 0)
+        {
+            switch (D[P])
+            {
+                case 1: P++; return 0;
+                case 2: P++; return 1;
+                case 3: P++; return Varint();
+            }
+            Skip();
+            return def;
+        }
+        public float Float(float def = 0)
+        {
+            switch (D[P])
+            {
+                case 3: P++; return Varint();
+                case 4: P++; return BitConverter.Int32BitsToSingle((int)U32());
+                case 5: { P++; ulong lo = U32(); return (float)BitConverter.Int64BitsToDouble((long)(lo | (ulong)U32() << 32)); }
+            }
+            Skip();
+            return def;
+        }
+        /// <summary>The string, or null for another value.</summary>
+        public string Str()
+        {
+            if (D[P] != 6) { Skip(); return null; }
+            P++;
+            int n = (int)U32();
+            var s = Encoding.UTF8.GetString(D, P, n);
+            P += n;
+            return s;
+        }
+        public PPtr Ptr()
+        {
+            if (D[P] != 10) { Skip(); return default; }
+            P++;
+            int f = (int)U32();
+            ulong lo = U32();
+            return new PPtr(f, (long)(lo | (ulong)U32() << 32));
+        }
+        /// <summary>A map of x, y, z (width) and w (height).</summary>
+        public UnityEngine.Vector4 Vec()
+        {
+            var v = new UnityEngine.Vector4();
+            for (int n = Map(); n > 0; n--)
+                switch (Key())
+                {
+                    case "x": v.x = Float(); break;
+                    case "y": v.y = Float(); break;
+                    case "z": case "width": v.z = Float(); break;
+                    case "w": case "height": v.w = Float(); break;
+                    default: Skip(); break;
+                }
+            return v;
+        }
+
+        public void Skip()
+        {
+            switch (D[P++])
+            {
+                case 0: case 1: case 2: return;
+                case 3: while ((D[P++] & 0x80) != 0) { } return;
+                case 4: P += 4; return;
+                case 5: P += 8; return;
+                case 6: case 7: { int n = (int)U32(); P += n; return; }
+                case 8: { int n = (int)U32(); for (int i = 0; i < n; i++) Skip(); return; }
+                case 9: { int n = (int)U32(); for (int i = 0; i < n; i++) { P += 4; Skip(); } return; }
+                case 10: P += 12; return;
+            }
+            throw new InvalidDataException("bad CHOB value tag " + D[P - 1] + " at " + (P - 1));
         }
     }
 

@@ -235,6 +235,69 @@ namespace Unity360.Engine
             return t;
         }
 
+        // Two more scans of every type for a handful of classes, by name as PPv2's above (each type built from the metadata:
+        // Assembly-CSharp's 20,000): TextAnimator's effects, when the first animated text shows (TAnimBuilder.
+        // InitializeGlobalDatabase: half the PC's load of the menu, where the console's run 18 stood for 7.3 s), and A*
+        // Pathfinding's graphs, in AstarPath.Awake (a sixth of Game Biome Intro's load). The subclasses of EffectsBase and of
+        // NavGraph, in the scan's order (TextAnimator keeps the first class of a tag, a saved graph is found by its name);
+        // U360_TYPES_VERIFY=1 compares with the whole scan.
+        static readonly string[] textEffectNames =
+        {
+            "Febucci.UI.Examples.AppearanceTemplate", "Febucci.UI.Examples.BehaviorTemplate", "Febucci.UI.Core.AppearanceBase",
+            "Febucci.UI.Core.DiagonalExpandAppearance", "Febucci.UI.Core.FadeAppearance", "Febucci.UI.Core.HorizontalExpandAppearance",
+            "Febucci.UI.Core.OffsetAppearance", "Febucci.UI.Core.RotatingAppearance", "Febucci.UI.Core.SizeAppearance",
+            "Febucci.UI.Core.VerticalExpandAppearance", "Febucci.UI.Core.PresetAppearance", "Febucci.UI.Core.BehaviorBase",
+            "Febucci.UI.Core.BehaviorSine", "Febucci.UI.Core.BounceBehavior", "Febucci.UI.Core.DangleBehavior", "Febucci.UI.Core.FadeBehavior",
+            "Febucci.UI.Core.PendulumBehavior", "Febucci.UI.Core.RainbowBehavior", "Febucci.UI.Core.RotationBehavior",
+            "Febucci.UI.Core.ShakeBehavior", "Febucci.UI.Core.SizeBehavior", "Febucci.UI.Core.SlideBehavior", "Febucci.UI.Core.SwingBehavior",
+            "Febucci.UI.Core.WaveBehavior", "Febucci.UI.Core.WiggleBehavior", "Febucci.UI.Core.PresetBehavior",
+        };
+        static readonly string[] graphNames =
+        {
+            "Pathfinding.GridGraph", "Pathfinding.LayerGridGraph", "Pathfinding.NavmeshBase", "Pathfinding.NavMeshGraph",
+            "Pathfinding.PointGraph", "Pathfinding.RecastGraph",
+        };
+        static readonly System.Collections.Generic.Dictionary<(System.Reflection.Assembly, string[]), Type[]> namedTypes =
+            new System.Collections.Generic.Dictionary<(System.Reflection.Assembly, string[]), Type[]>();
+
+        static Type[] NamedTypesOf(System.Reflection.Assembly a, string[] names, string baseName)
+        {
+            if (namedTypes.TryGetValue((a, names), out var t)) return t;
+            var list = new System.Collections.Generic.List<Type>();
+            foreach (var n in names) if (a.GetType(n, false) is Type x) list.Add(x);
+            namedTypes[(a, names)] = t = list.ToArray();
+            if (Environment.GetEnvironmentVariable("U360_TYPES_VERIFY") == "1")
+            {
+                Type root = null;
+                foreach (var b in AppDomain.CurrentDomain.GetAssemblies()) if ((root = b.GetType(baseName, false)) != null) break;
+                var all = new System.Collections.Generic.List<string>();
+                foreach (var x in TypesOf(a)) if (root != null && x.IsSubclassOf(root)) all.Add(x.FullName);
+                var mine = list.ConvertAll(x => x.FullName);
+                Console.WriteLine($"TYPES verify {baseName} in {a.GetName().Name}: {mine.Count} by name, {all.Count} by the scan: "
+                    + (root != null && string.Join(",", all) == string.Join(",", mine) ? "the same" : "DIFFERENT (scan: " + string.Join(", ", all) + ")"));
+            }
+            return t;
+        }
+
+        /// <summary>Assembly.GetTypes() in TextAnimator's effect database: the assembly's effect classes, found by name.</summary>
+        public static Type[] TextEffectTypesOf(System.Reflection.Assembly a) => NamedTypesOf(a, textEffectNames, "Febucci.UI.Core.EffectsBase");
+
+        /// <summary>Assembly.GetTypes() in AstarData.FindGraphTypes: the assembly's graph classes, found by name.</summary>
+        public static Type[] GraphTypesOf(System.Reflection.Assembly a) => NamedTypesOf(a, graphNames, "Pathfinding.NavGraph");
+
+        static System.Reflection.Assembly[] graphAssemblies;
+
+        /// <summary>AppDomain.GetAssemblies() in AstarData.FindGraphTypes: the game's assemblies and A* Pathfinding's own, the only ones that know NavGraph.</summary>
+        public static System.Reflection.Assembly[] GraphAssemblies(AppDomain domain)
+        {
+            if (graphAssemblies != null) return graphAssemblies;
+            var list = new System.Collections.Generic.List<System.Reflection.Assembly>();
+            foreach (var a in domain.GetAssemblies())
+                if (a.GetName().Name == "AstarPathfindingProject") list.Add(a);
+            list.AddRange(GameAssemblies(domain));
+            return graphAssemblies = list.ToArray();
+        }
+
         /// <summary>Assembly.GetTypes() in the same scans: worked out once an assembly.</summary>
         public static Type[] TypesOf(System.Reflection.Assembly a)
         {
@@ -442,6 +505,25 @@ namespace Unity360.Engine
                 string json = Json.LastChars == (contents?.Length ?? -1) ? $"its JSON written in {Json.LastMs:0.0} ms, " : "";
                 Log.Line($"SAVE {Path.GetFileName(path)}: {contents?.Length ?? 0} characters; {json}handed over in {LastWriteMs:0.0} ms (frame {Clock.FrameCount})");
             }
+        }
+
+        /// <summary>
+        /// File.ReadAllText in one read of the file: the runtime's own takes 4 KB a read, ~1 ms each on the console's
+        /// drive (Addressables' 10 MB catalog was 2,432 of them, a fifth of the boot; the FMOD graphs 100 a bank).
+        /// </summary>
+        public static string ReadText(string path)
+        {
+            byte[] b = File.ReadAllBytes(path);
+            if (b.Length >= 2 && (b[0] >= 0xFE && b[1] >= 0xFE || b[0] == 0 && b[1] == 0)) return File.ReadAllText(path);   // UTF-16 or 32, by its mark
+            int from = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+            return System.Text.Encoding.UTF8.GetString(b, from, b.Length - from);
+        }
+
+        /// <summary>A text file's lines, read 32 KB at a time.</summary>
+        public static System.Collections.Generic.IEnumerable<string> ReadLines(string path)
+        {
+            using var r = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1), System.Text.Encoding.UTF8, true, 32 << 10);
+            while (r.ReadLine() is string line) yield return line;
         }
 
         sealed class WholeFileStream : MemoryStream

@@ -112,7 +112,7 @@ namespace Unity360.Engine.Fmod
             root = AssetDb.Root == null ? null : Path.Combine(AssetDb.Root, "fmod");
             string fn = root == null ? null : Path.Combine(root, "index.json");
             if (fn == null || !File.Exists(fn)) { Log.Line("FMOD: no converted banks (run tools/convert_fmod.py): silent"); return; }
-            var index = FJson.Parse(File.ReadAllText(fn));
+            var index = FJson.Parse(Platform.ReadText(fn));
             eventBanks = FJson.Obj(index, "events") ?? new Dictionary<string, object>();
             paths = FJson.Obj(index, "paths") ?? new Dictionary<string, object>();
             bankInfo = FJson.Obj(index, "bankInfo");

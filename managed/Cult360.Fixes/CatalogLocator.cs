@@ -33,12 +33,26 @@ namespace Cult360.Fixes
         // ContentCatalogData's fields and SerializationUtilities are not public (Unity.Addressables is not publicized)
         const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         static T F<T>(ContentCatalogData c, string name) => (T)typeof(ContentCatalogData).GetField(name, Any).GetValue(c);
+        /// <summary>One of the catalog's four tables: base64 in its field, or the file it names ("@CATKEYS.BIN", beside the
+        /// catalog: tools/split_catalog.py). They are 8.6 of catalog.json's 10 MB, and as text they passed through two
+        /// strings of 20 MB and one each of their own before they were bytes: a fifth of the console's boot.</summary>
+        static byte[] Table(ContentCatalogData c, string field)
+        {
+            string s = F<string>(c, field);
+            return s != null && s.Length > 0 && s[0] == '@'
+                ? System.IO.File.ReadAllBytes(System.IO.Path.Combine(UnityEngine.Application.streamingAssetsPath, "aa", s.Substring(1)))
+                : Convert.FromBase64String(s);
+        }
+
         static Func<byte[], int, object> readObject;
         static Func<string[], string, string> expandId;
 
         [Replaces("UnityEngine.AddressableAssets.ResourceLocators.ContentCatalogData", "CreateLocator", KeepOriginal = true)]
         public static ResourceLocationMap CreateLocator(ContentCatalogData self, string providerSuffix)
         {
+            if (original)
+                foreach (var n in new[] { "m_KeyDataString", "m_BucketDataString", "m_EntryDataString", "m_ExtraDataString" })
+                    typeof(ContentCatalogData).GetField(n, Any).SetValue(self, Convert.ToBase64String(Table(self, n)));
             if (original)
                 return (ResourceLocationMap)typeof(ContentCatalogData).GetMethod("CreateLocator__u360_original").Invoke(self, new object[] { providerSuffix });
             readObject ??= (Func<byte[], int, object>)Delegate.CreateDelegate(typeof(Func<byte[], int, object>),
@@ -51,7 +65,7 @@ namespace Cult360.Fixes
             var types = new Type[resourceTypes.Length];
             for (int i = 0; i < types.Length; i++) types[i] = (Type)typeValue.GetValue(resourceTypes.GetValue(i));
             string locatorId = F<string>(self, "m_LocatorId");
-            byte[] bucketData = Convert.FromBase64String(F<string>(self, "m_BucketDataString"));
+            byte[] bucketData = Table(self, "m_BucketDataString");
             int nb = I32(bucketData, 0);
             var bucketOffs = new int[nb];
             var bucketEntries = new int[nb][];
@@ -69,13 +83,13 @@ namespace Cult360.Fixes
                 for (int k = 0; k < providerIds.Length; k++)
                     if (!providerIds[k].EndsWith(providerSuffix, StringComparison.Ordinal))
                         providerIds[k] += providerSuffix;
-            byte[] extraData = Convert.FromBase64String(F<string>(self, "m_ExtraDataString"));
-            byte[] keyData = Convert.FromBase64String(F<string>(self, "m_KeyDataString"));
+            byte[] extraData = Table(self, "m_ExtraDataString");
+            byte[] keyData = Table(self, "m_KeyDataString");
             var keys = new object[I32(keyData, 0)];
             for (int l = 0; l < nb; l++) keys[l] = readObject(keyData, bucketOffs[l]);
             keyData = null;
             var map = new ResourceLocationMap(locatorId, nb);
-            byte[] entryData = Convert.FromBase64String(F<string>(self, "m_EntryDataString"));
+            byte[] entryData = Table(self, "m_EntryDataString");
             int ne = I32(entryData, 0);
             var locations = new IResourceLocation[ne];
             var ids = new string[internalIds.Length];

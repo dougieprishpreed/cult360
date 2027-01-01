@@ -42,7 +42,7 @@ TAG = 'python%d%d' % sys.version_info[:2]
 
 # The converter: 360convert.py and the steps it runs (each imported by name)
 APP = [os.path.join(HERE, '360convert.py')] + [os.path.join(TOOLS, m + '.py') for m in
-       ('convert_objects', 'convert_shaders', 'convert_textures', 'convert_console', 'convert_audio', 'convert_video', 'stage_console',
+       ('convert_objects', 'split_catalog', 'convert_shaders', 'convert_textures', 'convert_console', 'convert_audio', 'convert_video', 'stage_console',
         'chob')]
 # The packages the steps import; what they require is added (requirements without an extra, markers that hold here)
 PACKAGES = ['UnityPy', 'numpy', 'Pillow', 'texture2ddecoder', 'lz4']

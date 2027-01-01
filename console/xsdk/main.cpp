@@ -370,7 +370,7 @@ const VkDeviceSize VERTEX_RING = 1 * 1024 * 1024;
 const VkDeviceSize VERTEX3D_RING = 12 * 1024 * 1024;   // 393,216 3D vertices a frame
 // GPU meshes (u360_gpu_meshes, the default): the 3D ring then holds sprites' and canvas meshes' vertices alone; meshes
 // live in MESH_HEAP (36 bytes a vertex, 4 an index), those that change every frame (posed, rebuilt) are copied into
-// the frame's part of DYN_RING, and each draw's constants (256 bytes) and each view's lights (512) go into the frame's
+// the frame's part of DYN_RING, and each draw's constants (256 bytes) and each view's lights (768) go into the frame's
 // part of UBO_RING, where the GPU loads them straight into its constants.
 // Cult of the Lamb: the PC's intro drew 432 3D vertices a frame (1.5 MB: ~32,000), and its title's GPU meshes
 // used under 1 MB of the 24 MB heap (8 MB since: a full heap starts over, meshes_for).
@@ -472,11 +472,14 @@ const size_t LOAD_ARENA = 8u << 20;
 
 // 3D items: modes 40-48, and 50 (opaque or cut out, depth tested, not written: PS1Shader's _ZWrite 0, the alarm siren);
 // their pipelines' index (9 for mode 50), -1 for other items
-static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m >= 53 && m <= 55 ? (int)m - 43 : -1; }
+static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m >= 53 && m <= 59 ? (int)m - 43 : m >= 61 && m <= 65 ? (int)m - 44 : -1; }
+// (56-59, the scene program: 13-16; the light shapes 61-65: 17-21; made when first drawn, scene3d)
+// Whether a 3D item writes depth: the next camera's depth clear is needed after it
+static inline bool writes_depth(unsigned m) { return m == 40 || m == 42 || m == 45 || m == 47 || m == 56 || m == 59; }
 // (53 and 54, the game's particle shader in the scene: 10 and 11, their pipelines made when first drawn, particle3d)
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_PREMULTEX, MODE_PREMULGAMMA, MODE_LIGHTRAY,
        MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_PARTICLE, MODE_PARTICLEPOLAR, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
-       MODE_GRAIN, MODE_BLUR7A, MODES };
+       MODE_GRAIN, MODE_BLUR7A, MODE_GRADE, MODES };
 // The effects (items' modes 8-17, Unity360.Engine's Effects): a second
 // texture and twelve floats; the blits (from MODE_COPY) replace their target.
 const int FIRST_FX = MODE_KNIGHT, FIRST_BLIT = MODE_COPY;
@@ -907,6 +910,10 @@ private:
     VkPipelineLayout particle_layout_;   // the particle shader: four textures, twenty-eight floats (u360_fx)
     VkPipeline particle3d_[2][2];        // [polar noises][writing depth]
     VkPipeline particle3d(int polar, int zwrite);
+    VkPipeline scene_pipes_[9][2][3] = {};   // [mode - 56, 61-65 from 4][the long fragment][culled: none, counter-clockwise, clockwise]
+    VkShaderModule scene_vert_ = VK_NULL_HANDLE, volume_vert_ = VK_NULL_HANDLE, scene_frags_[5] = {};   // scene, scenelong, volume, lightpool, overlaid
+    VkPipeline scene3d(unsigned mode, int longer, int drop);
+    std::vector<unsigned> short_targets_;   // render textures this frame's draws left something out of (a texture not loaded yet)
     bool bind_fx(VkCommandBuffer cmd, const u360_frame* f, const u360_item& it, VkDescriptorSet tset);
     std::map<unsigned long long, VkPipeline> ui_pipes_;   // UGUI masks' pipelines: a mode (-1 a mask's own draw) and u360_item.uistencil
     VkPipeline ui_pipeline(int mode, unsigned uistencil);
@@ -1432,6 +1439,7 @@ bool Renderer::init() {
     frags_[MODE_BW] = module(bw_frag_spirv, BW_FRAG_SPIRV_BYTES);
     frags_[MODE_GRAIN] = module(filmgrain_frag_spirv, FILMGRAIN_FRAG_SPIRV_BYTES);
     frags_[MODE_BLUR7A] = module(blur7a_frag_spirv, BLUR7A_FRAG_SPIRV_BYTES);
+    frags_[MODE_GRADE] = module(grade_frag_spirv, GRADE_FRAG_SPIRV_BYTES);   // mode 60: the game's colour grade
     pass_frags_[PF_SPRITE] = frags_[MODE_SPRITE];
     pass_frags_[PF_INV] = module(am_inv_frag_spirv, AM_INV_FRAG_SPIRV_BYTES);
     pass_frags_[PF_STRAIGHT] = module(am_straight_frag_spirv, AM_STRAIGHT_FRAG_SPIRV_BYTES);
@@ -1527,6 +1535,34 @@ VkPipeline Renderer::particle3d(int polar, int zwrite) {
     VkPipeline& p = particle3d_[polar][zwrite];
     if (!p) p = make_pipeline3d(frags_[polar ? MODE_PARTICLEPOLAR : MODE_PARTICLE], zwrite ? 5 : 1, false, VK_NULL_HANDLE, 0, particle_layout_);
     return p;
+}
+
+// The scene program's pipelines and the light shapes', made when first drawn: 56 opaque or cut out, 57 that without depth
+// writes, 58 blended, 59 that writing depth; 61 a lamp's glow added on, 62 it in the light mask (the target's alpha), 63 a
+// pool of light in it, 64 the mask emptied, 65 particles overlaid on the picture (63-65 from u360_vertex3d).
+VkPipeline Renderer::scene3d(unsigned mode, int longer, int drop) {
+    int k = mode >= 61 ? (int)mode - 57 : (int)mode - 56;
+    if (k < 0 || k > 8) return VK_NULL_HANDLE;
+    if (k > 3) longer = 0;
+    VkPipeline& p = scene_pipes_[k][longer][drop];
+    if (p) return p;
+    if (k > 5) {
+        static const int kinds[3] = { 11, 12, 13 };
+        VkShaderModule& fr = scene_frags_[k == 8 ? 4 : 3];
+        if (!fr) fr = k == 8 ? module(overlaid_frag_spirv, OVERLAID_FRAG_SPIRV_BYTES) : module(lightpool_frag_spirv, LIGHTPOOL_FRAG_SPIRV_BYTES);
+        return p = make_pipeline3d(fr, kinds[k - 6]);
+    }
+    if (!mesh_layout_) return VK_NULL_HANDLE;
+    if (k > 3) {
+        if (!volume_vert_) volume_vert_ = module(u360_volume_vert_spirv, U360_VOLUME_VERT_SPIRV_BYTES);
+        if (!scene_frags_[2]) scene_frags_[2] = module(volume_frag_spirv, VOLUME_FRAG_SPIRV_BYTES);
+        return p = make_pipeline3d(scene_frags_[2], k == 4 ? 3 : 10, true, volume_vert_, drop);
+    }
+    if (!scene_vert_) scene_vert_ = module(u360_scene_vert_spirv, U360_SCENE_VERT_SPIRV_BYTES);
+    VkShaderModule& fr = scene_frags_[longer];
+    if (!fr) fr = longer ? module(scenelong_frag_spirv, SCENELONG_FRAG_SPIRV_BYTES) : module(scene_frag_spirv, SCENE_FRAG_SPIRV_BYTES);
+    static const int kinds[4] = { 0, 9, 1, 5 };
+    return p = make_pipeline3d(fr, kinds[k], true, scene_vert_, drop);
 }
 
 // The particle shader's textures (its own, the gradient held at its ends, the two noises repeating) and values.
@@ -1768,8 +1804,19 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
         ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
         ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else if (kind == 13) {   // 2 x the source x the picture, its alpha kept (mode 65)
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else if (kind == 10 || kind == 11) {   // into the light mask: alpha added to alpha (modes 62 and 63)
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = ba.dstColorBlendFactor = ba.srcAlphaBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
     } else {
         ba.blendEnable = VK_FALSE;
+        if (kind == 12) ba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;   // mode 64
     }
     VkPipelineColorBlendStateCreateInfo cb;
     memset(&cb, 0, sizeof(cb));
@@ -1781,7 +1828,7 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
     dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     dss.depthTestEnable = VK_TRUE;
     dss.depthWriteEnable = (kind == 0 || kind == 2 || kind == 5) ? VK_TRUE : VK_FALSE;
-    dss.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    dss.depthCompareOp = kind == 11 || kind == 12 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
     if (kind == 7 || kind == 8) {
         // Quick Outline (CloverPit's hover outline, OutlineAll): the mask sets the stencil to 1 over the object with depth
         // ignored and no colour; the fill draws where it is not 1, depth ignored (ZTest Always)
@@ -3657,6 +3704,7 @@ void Renderer::frame(const u360_frame* f) {
     size_t batch_start = 0, batch_count = 0;
     unsigned draws = 0;
     bool stencil_dirty = false;   // a mask (stencil) or a 3D draw (depth) has written since they were last cleared
+    short_targets_.clear();
     bool in_pass = false, screen_begun = false, skip_target = false;
     bool pass_cleared = false;   // the pass now open cleared its render texture's colour as it began
     unsigned cur_target = 0;
@@ -3799,6 +3847,7 @@ void Renderer::frame(const u360_frame* f) {
             Tex* t = it.texture >= 0 ? sampled(it.texture) : &white_;
             if (!t || !t->image) {
                 if (it.texture >= 0 && it.texture < U360_RT_BASE) draw_without(it.texture, t);
+                if (cur_target) short_targets_.push_back(cur_target);
                 continue;
             }
             VkDescriptorSet tset = (it.filter & 7) && it.texture >= 0 ? variant_set(t, it.filter & 7) : t->set;
@@ -3808,7 +3857,7 @@ void Renderer::frame(const u360_frame* f) {
                 const u360_mesh3d* m = NULL;
                 if (!gpu_meshes_ || !f->blocks3d || it.block >= f->block3d_count || it.env >= f->env3d_count) continue;
                 if (!mesh_current(it.mesh - 1, &m) || it.first + it.count > m->ni) continue;
-                if (ubo_used + 256 + 512 > UBO_RING) {
+                if (ubo_used + 256 + 768 > UBO_RING) {
                     if (!ubo_full_logged_) logf("vk: a frame's draw constants wanted over %u KB: draws left out", (unsigned)(UBO_RING >> 10));
                     ubo_full_logged_ = true;
                     continue;
@@ -3820,7 +3869,7 @@ void Renderer::frame(const u360_frame* f) {
                 if (env_at_[it.env] < 0) {
                     env_at_[it.env] = (int)ubo_used;
                     g_memcpy(ubo_map_ + ubo_base + ubo_used, f->envs3d + (size_t)it.env * U360_ENV3D, U360_ENV3D * sizeof(float));
-                    ubo_used += 512;
+                    ubo_used += 768;
                 }
                 const MeshRes& r = mesh_res_[it.mesh - 1];
                 VkBuffer mb = r.dynamic ? dyn_buf_ : mesh_buf_;
@@ -3828,15 +3877,20 @@ void Renderer::frame(const u360_frame* f) {
                 vkCmdBindVertexBuffers(cmd, 0, 1, &mb, &vo);
                 vkCmdBindIndexBuffer(cmd, mb, r.ioff, VK_INDEX_TYPE_UINT32);
                 vbs = 2;
-                VkPipeline pm = (mesh_test_ == 1 ? pipes_mesh_flat_ : mesh_test_ == 2 ? pipes_mesh_push_ : pipes_mesh_)[mode3d(mode)];
-                if (unsigned cv = (it.filter >> 4) & 3u) {
-                    // Unity's back faces (cull 1) are counter-clockwise in the framebuffer on the screen, clockwise in a render texture
-                    bool drop_ccw = (cv == 1) == (cur_target == 0);
+                // Unity's back faces (cull 1) are counter-clockwise in the framebuffer on the screen, clockwise in a render texture
+                unsigned cv = (it.filter >> 4) & 3u;
+                bool drop_ccw = (cv == 1) == (cur_target == 0);
+                VkPipeline pm = VK_NULL_HANDLE;
+                if (mode >= 56) {
+                    if (!(pm = scene3d(mode, (it.filter >> 6) & 1, cv ? (drop_ccw ? 1 : 2) : 0))) continue;
+                } else {
+                pm = (mesh_test_ == 1 ? pipes_mesh_flat_ : mesh_test_ == 2 ? pipes_mesh_push_ : pipes_mesh_)[mode3d(mode)];
+                if (cv)
                     if (VkPipeline pc = pipes_mesh_cull_[drop_ccw ? 0 : 1][mode3d(mode)]) pm = pc;
                 }
                 if (pm != bound) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pm); bound = pm; }
                 use_layout(mesh_layout_);
-                if (mesh_test_ == 2)
+                if (mesh_test_ == 2 && mode < 56)
                     vkCmdPushConstants(cmd, mesh_layout_, VK_SHADER_STAGE_VERTEX_BIT, 16, 64, f->blocks3d + (size_t)it.block * U360_BLOCK3D);
                 VkDescriptorSet sets[3] = { tset, ubo_draw_set_, ubo_env_set_ };
                 uint32_t dyn[2] = { (uint32_t)(ubo_base + doff), (uint32_t)(ubo_base + (VkDeviceSize)env_at_[it.env]) };
@@ -3845,7 +3899,7 @@ void Renderer::frame(const u360_frame* f) {
                 vkCmdDrawIndexed(cmd, it.count, 1, it.first, 0, 0);
                 ++draws;
                 ++mesh_draws_;
-                if (mode == 40 || mode == 42 || mode == 45 || mode == 47) stencil_dirty = true;   // wrote depth: the next camera's depth clear is needed
+                if (writes_depth(mode)) stencil_dirty = true;   // wrote depth: the next camera's depth clear is needed
                 continue;
             }
             if (mode3d(mode) >= 0) {
@@ -3880,7 +3934,8 @@ void Renderer::frame(const u360_frame* f) {
                     if (mode == 54) stencil_dirty = true;
                     continue;
                 }
-                VkPipeline p3 = pipes3d_[mode3d(mode)];
+                VkPipeline p3 = mode >= 63 ? scene3d(mode, 0, 0) : mode < 56 ? pipes3d_[mode3d(mode)] : VK_NULL_HANDLE;
+                if (!p3) continue;
                 if (p3 != bound) { vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p3); bound = p3; }
                 use_layout(pipe_layout_);
                 if (tset != bound_set) {
@@ -3891,7 +3946,7 @@ void Renderer::frame(const u360_frame* f) {
                 vkCmdDraw(cmd, it.count, 1, (uint32_t)used3d, 0);
                 ++draws;
                 used3d += it.count;
-                if (mode == 40 || mode == 42 || mode == 45 || mode == 47) stencil_dirty = true;   // wrote depth: the next camera's depth clear is needed
+                if (writes_depth(mode)) stencil_dirty = true;   // wrote depth: the next camera's depth clear is needed
                 continue;
             }
             if (vbs != 0) {   // back to the 2D ring
@@ -3937,7 +3992,10 @@ void Renderer::frame(const u360_frame* f) {
             // 49: the final image to the screen through the brightness setting's gamma (premulgamma.frag)
             // 51: Cult of the Lamb's LogoDesaturate_ScreenSpace (logo.frag, sixteen floats)
             int m = mode < 20 ? (int)PIPE_MODE[mode] : mode == 39 ? (int)MODE_PREMULTEX : mode == 49 ? (int)MODE_PREMULGAMMA
-                  : mode == 51 ? (int)MODE_LOGO : (int)MODE_SPRITE;
+                  : mode == 51 ? (int)MODE_LOGO : mode == 60 ? (int)MODE_GRADE : (int)MODE_SPRITE;
+            // 60: the camera's picture through its colour tables (grade.frag); as it is while a table is still to be loaded
+            if (m == MODE_GRADE && (it.textures[0] < U360_RT_BASE
+                || std::find(short_targets_.begin(), short_targets_.end(), (unsigned)(it.textures[0] - U360_RT_BASE)) != short_targets_.end())) m = MODE_COPY;
             // 52: Cult of the Lamb's COTL/FX_ParticleMaster_A_UI (particle.frag, u360_fx)
             if (mode == 52) {
                 if (!f->fx || it.block >= f->fx_count) continue;

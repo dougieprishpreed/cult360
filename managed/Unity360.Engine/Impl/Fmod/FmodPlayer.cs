@@ -616,7 +616,7 @@ namespace Unity360.Engine.Fmod
                         break;
                 }
             }
-            if (!IsEvent && Node.Kind == NodeKind.Scatterer && !untriggered && Age + EPS >= NextSpawn + Delay)
+            if (!IsEvent && Node.Kind == NodeKind.Scatterer && !untriggered && !Stopping && Age + EPS >= NextSpawn + Delay)
             {
                 int limit = Node.Count;
                 if ((limit < 0 || spawnCount < limit) && children.Count < Math.Max(1, Node.Polyphony)) { Select(); spawnCount++; }
@@ -639,7 +639,8 @@ namespace Unity360.Engine.Fmod
             if (Voice != null && !Voice.Playing) { Voice = null; Done = true; }
             if (!IsEvent && Started && Voice == null && children.Count == 0)
             {
-                if (Node.Kind == NodeKind.Multi && repeats != 0 && !Releasing)
+                // (stopped, a looping playlist inside another picked its next sound for ever: the hold button's, run 18)
+                if (Node.Kind == NodeKind.Multi && repeats != 0 && !Releasing && !Stopping)
                 {
                     if (repeats > 0) repeats--;
                     Select();
@@ -647,7 +648,7 @@ namespace Unity360.Engine.Fmod
                 }
                 else if (Node.Kind == NodeKind.Scatterer)
                 {
-                    if (untriggered || (Node.Count > 0 && spawnCount >= Node.Count)) Done = true;
+                    if (untriggered || Stopping || (Node.Count > 0 && spawnCount >= Node.Count)) Done = true;
                 }
                 else if (Node.Kind == NodeKind.Silence) Done = Age >= Delay + Node.Duration;
                 else Done = true;

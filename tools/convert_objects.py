@@ -307,6 +307,9 @@ def main():
         for j in os.listdir(aa):
             if os.path.isfile(os.path.join(aa, j)):
                 shutil.copy2(os.path.join(aa, j), os.path.join(a.out, "StreamingAssets", "aa", j))
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import split_catalog
+        split_catalog.split(os.path.join(a.out, "StreamingAssets", "aa"))
     for j in ("RuntimeInitializeOnLoads.json", "ScriptingAssemblies.json"):
         if os.path.exists(os.path.join(data, j)):
             shutil.copy2(os.path.join(data, j), os.path.join(a.out, j))

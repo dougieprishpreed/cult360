@@ -20,6 +20,7 @@ __pycache__/
 /managed/**/bin/
 /managed/**/obj/
 /managed/Unity360.Engine/Generated/
+/managed/Cult360.Player/Generated/
 /managed/**/obj_pc/
 
 # Development notes, investigations and renders of the game (its art): local only.

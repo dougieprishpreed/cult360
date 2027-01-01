@@ -1081,20 +1081,25 @@ namespace Cult360.Player
                 long g2 = GC.CollectionCount(2);
                 long heap = GC.GetTotalMemory(false);
                 if (g2 != gen2At) { gen2At = g2; baseHeap = heap; return; }
-                if (heap - baseHeap < growBytes || n - lastFrame < 600) return;
+                // As the loading screen lifts, with the black still whole: what the scene's making left behind goes now if
+                // it would be due in the first minutes of play. Run 18 took it 140 frames in: 2.5 s standing still.
+                bool cover = Unity360.Engine.AssetUnload.CoverLifting;
+                Unity360.Engine.AssetUnload.CoverLifting = false;
+                if (heap - baseHeap < (cover ? Math.Min(growBytes, 24 << 20) : growBytes) || n - lastFrame < 600 && !cover) return;
                 // (not while a scene load is pending: its unload pass collects, compacting, as it ends; hn65 had two
                 // pressure collections three frames before those)
                 if (Unity360.Engine.SceneLoader.Loading) return;
                 int free = Unity360.Engine.ChobFile.FreeMemoryMB();
-                if (free >= Unity360.Engine.ChobFile.LowFreeMB) return;
+                if (free >= Unity360.Engine.ChobFile.LowFreeMB + (cover ? 40 : 0)) return;
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
                 long ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency;
                 long after = GC.GetTotalMemory(false);
                 Count++; Ms += ms; lastFrame = n;
-                Console.WriteLine($"PRESSURE GC frame {n}: heap {heap >> 20} -> {after >> 20} MB ({baseHeap >> 20} after the last full one + {(heap - baseHeap) >> 20}), {free} MB free before, {Unity360.Engine.ChobFile.FreeMemoryMB()} after, {ms} ms");
+                Console.WriteLine($"PRESSURE GC frame {n}: heap {heap >> 20} -> {after >> 20} MB ({baseHeap >> 20} after the last full one + {(heap - baseHeap) >> 20}), {free} MB free before, {Unity360.Engine.ChobFile.FreeMemoryMB()} after, {ms} ms{(cover ? " (under the loading screen)" : "")}");
                 gen2At = GC.CollectionCount(2); baseHeap = after;
+                Unity360.Engine.AssetUnload.HeapAfterFull = after;
             }
         }
 

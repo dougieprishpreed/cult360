@@ -55,11 +55,22 @@ namespace Unity360.Engine
             }
             if (manifest == null) { AssetDb.Problem("bundle without an AssetBundle object: " + name); return null; }
             var managed = (AssetBundle)Lifecycle.NewManaged(typeof(AssetBundle));
-            var rec = Objects.Register(managed, new NBundle { BundleName = name, Main = main, Manifest = manifest }, Tree.Str(manifest.Tree, "m_Name"), persistent: true);
-            foreach (var e in Tree.List(manifest.Tree, "m_Container"))
-                if (e is List<object> pair && pair.Count == 2 && pair[0] is string p)
-                    rec.Container.Add((SharedStrings.Get(p), Tree.Ptr(pair[1], "asset")));
-            rec.SceneBundle = Tree.Bool(manifest.Tree, "m_IsStreamedSceneAssetBundle");
+            var rec = new NBundle { BundleName = name, Main = main, Manifest = manifest };
+            string own = ReadManifest(manifest, rec);
+            bool direct = own != null;
+            if (!direct || ChobObject.CheckEncoded)
+            {
+                var got = direct ? rec.Container.ToArray() : null;
+                string ownWas = own; bool sceneWas = rec.SceneBundle;
+                rec.Container.Clear();
+                own = Tree.Str(manifest.Tree, "m_Name");
+                foreach (var e in Tree.List(manifest.Tree, "m_Container"))
+                    if (e is List<object> pair && pair.Count == 2 && pair[0] is string p)
+                        rec.Container.Add((SharedStrings.Get(p), Tree.Ptr(pair[1], "asset")));
+                rec.SceneBundle = Tree.Bool(manifest.Tree, "m_IsStreamedSceneAssetBundle");
+                if (direct && (own != ownWas || sceneWas != rec.SceneBundle || !rec.Container.AsEnumerable().SequenceEqual(got))) Log.Line("ENCODED CHECK bundle differs: " + name);
+            }
+            Objects.Register(managed, rec, own, persistent: true);
             if (rec.SceneBundle)
             {
                 // m_SceneHashes: scene path -> the scene's own file in the bundle (Addressables' builds: CAB-<hash>, its
@@ -76,6 +87,36 @@ namespace Unity360.Engine
             }
             loaded[name] = rec;
             return managed;
+        }
+
+        /// <summary>
+        /// The manifest's name, assets and scene flag read in place (its name; null: it has a tree, read that): most of it is
+        /// the preload table, which nothing here uses, and the trees of the title's 127 were ~50 MB of garbage in the boot.
+        /// </summary>
+        static string ReadManifest(ChobObject manifest, NBundle rec)
+        {
+            if (!manifest.Encoded(out var c, once: true)) return null;
+            string own = "";
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case "m_Name": own = c.Str() ?? ""; break;
+                    case "m_IsStreamedSceneAssetBundle": rec.SceneBundle = c.Int() != 0; break;
+                    case "m_Container":
+                        for (int k = c.List(); k > 0; k--)
+                        {
+                            int two = c.List();
+                            if (two != 2) { for (; two > 0; two--) c.Skip(); continue; }
+                            string p = c.Str();
+                            PPtr asset = default;
+                            for (int q = c.Map(); q > 0; q--)
+                                if (c.Key() == "asset") asset = c.Ptr(); else c.Skip();
+                            if (p != null) rec.Container.Add((SharedStrings.Get(p), asset));
+                        }
+                        break;
+                    default: c.Skip(); break;
+                }
+            return own;
         }
 
         /// <summary>A scene of a loaded scene bundle, by its path or name (as SceneManager finds bundle scenes).</summary>

@@ -349,6 +349,13 @@ namespace Cult360.Player
         }
         static readonly Dictionary<Shader, bool> premulShaders = new Dictionary<Shader, bool>();
 
+        /// <summary>Its shader's blend is fixed (or set) to replace: One, Zero.</summary>
+        static bool KnownOpaque(MaterialState ms)
+        {
+            var sf = ShaderFacts.Of(ms.Shader);
+            return sf != null && sf.SrcBlend(ms) == 1 && sf.DstBlend(ms) == 0;
+        }
+
         static void Env(Scene3D.View v, float* e)
         {
             var amb = Scene3D.AmbientLinear;   // linear, as the lights (u360_draw3d.inc)
@@ -392,6 +399,7 @@ namespace Cult360.Player
             eyeAt = v.Eye;
             float ph = v.Pixel.height > 0 ? v.Pixel.height : 720f;
             e[129] = v.Camera != null && !v.Camera.Ortho && v.Proj.m11 > 1e-6f ? 2f / (v.Proj.m11 * ph) : 0f;
+            SceneLook.Env(v, e + EnvScene, v.Target == null && !v.Graded);
             DrawEnv(e);
         }
 
@@ -399,7 +407,9 @@ namespace Cult360.Player
         static readonly bool checkHost = Environment.GetEnvironmentVariable("U360_HOST_CHECK") == "1";
         static long hostChecked; static int hostWrong;
 
-        const int MeshSlots = 52 + ParticleFx.Slots;   // from 52: the particle shader's (u360_draw3d.inc)
+        // from 52: the particle shader's values, or the scene program's (SceneLook) (u360_draw3d.inc)
+        const int MeshSlots = 52 + (ParticleFx.Slots > SceneLook.Size ? ParticleFx.Slots : SceneLook.Size);
+        const int EnvScene = 11 + 8 * 12 + 16 + 3 + 4;   // the scene program's 32 values of a view (SceneLook.Env)
 
         static void Draw3D(Scene3D.Draw d, Matrix4x4 vp, int* a)
         {
@@ -407,6 +417,7 @@ namespace Cult360.Player
             int tex = -1;
             if (d.Texture is RenderTexture drt && !Effects.WasDrawn(drt)) return;   // never drawn into: transparent
             if (d.Texture != null && (tex = TextureId(d.Texture)) < 0) tex = -1;
+            if (d.Kind >= 6) { LightShape(d, tex, in vp, a); return; }
             // a kept sprite's draw (Scene3D.KeptSprite): all but its place on the screen and its colour as it was worked out
             bool ready = d.Stamp != 0 && d.HostStamp == d.Stamp && d.Host[3] == tex && d.HostMeshVersion == d.Mesh.Version;
             if (ready && traceDraw == null && !traceModes && !checkHost)
@@ -432,7 +443,8 @@ namespace Cult360.Player
                 flags |= FactFlags(ms);
                 ms.HostFlags = flags; ms.HostFlagsVersion = ms.Version; ms.HostFlagsShader = ms.Shader;
             }
-            if (d.Queue >= 2500) flags |= 4;
+            // opaque by its shader whatever the queue (a material's own: Unity's queue orders the draws, its shader blends them)
+            if (d.Queue >= 2500 && !(ms != null && KnownOpaque(ms))) flags |= 4;
             // a blended material that writes depth (_ZWrite 1: the ticket machine's): its own mode, else the wall shadow
             // behind it came through it (rp06)
             if ((flags & 12) == 4 && BlendWritesDepth(ms)) flags |= 512;
@@ -461,6 +473,25 @@ namespace Cult360.Player
                     flags = 32768 | 4 | (flags & 448) | (ParticleFx.WritesDepth(ms) ? 512 : 0);
                     if (d.Kind != 1 && d.Kind != 2) color = ParticleFx.Without(ms, color);   // (sprites' and canvas meshes' colours come without it)
                 }
+            }
+            // the game's scene shaders (SceneLook): their own program, with the room's light and the fades
+            var look = d.Mesh != null && d.Pass == 0 && (d.Kind == 0 || d.Kind == 1 || d.Kind == 3) && (flags & (32 | 32768 | 65536)) == 0 ? SceneLook.Of(ms) : null;
+            if (look != null)
+            {
+                flags = look.Flags | (flags & 448);
+                fixed (float* lv = look.V) for (int i = 0; i < SceneLook.Size; i++) a[52 + i] = ((int*)lv)[i];
+                f[60] = d.Fill.r; f[61] = d.Fill.g; f[62] = d.Fill.b; f[63] = d.Fill.a;
+            }
+            else if (d.Kind == 5 && (flags & 8) == 0 && SceneLook.Of(ms) is SceneLook pl && pl.Lit)
+            {
+                var li = SceneLook.Facing;   // particles and lines of a lit shader: the light on what faces the camera
+                color = new Color(color.r * li.r, color.g * li.g, color.b * li.b, color.a);
+            }
+            if ((d.Kind == 5 || d.Kind == 0) && d.Pass == 0 && OverlayBlended(ms))
+            {
+                flags = 8388608 | (flags & 448);
+                // _TintColor (the shader has no _Color); a particle drawn with a mesh has its own colour in the draw's, quads in their corners
+                if (ms.Vectors.TryGetValue(tintColorId, out var otc)) color = d.Kind == 0 ? (Color)otc * d.Color : (Color)otc;
             }
             Matrix4x4 mvp;
             if (d.HasMvp) mvp = d.Mvp; else MathX.Mul(in vp, in d.World, out mvp);
@@ -509,15 +540,16 @@ namespace Cult360.Player
                     if (ready && checkHost)
                     {
                         hostChecked++;
-                        for (int i = 0; i < 46; i++)   // but the matrix and the colour, written for each draw
-                            if ((i < 6 || i > 21) && (i < 34 || i > 37) && d.Host[i] != a[i] && ++hostWrong <= 40)
+                        for (int i = 0; i < (look != null ? 52 + SceneLook.Size : 46); i++)   // but the matrix and the colour, written for each draw
+                            if ((i < 6 || i > 21) && (i < 34 || i > 37) && (i < 46 || i > 51) && d.Host[i] != a[i] && ++hostWrong <= 40)
                                 Unity360.Engine.Log.Line($"HOST DRAW WRONG {d.Name}: slot {i} kept {d.Host[i]:x} now {a[i]:x}");
                         if (hostChecked % 1000000 == 0) Unity360.Engine.Log.Line($"HOST DRAW {hostChecked} checked, {hostWrong} wrong");
                     }
                     if (d.Stamp != 0 && (flags & 32768) == 0)   // (the particle shader's values move with the time)
                     {
-                        d.Host ??= new int[52];
-                        for (int i = 0; i < 52; i++) d.Host[i] = a[i];
+                        int slots = look != null ? 52 + SceneLook.Size : 52;
+                        if (d.Host == null || d.Host.Length < slots) d.Host = new int[slots];
+                        for (int i = 0; i < slots; i++) d.Host[i] = a[i];
                         d.HostStamp = d.Stamp; d.HostMeshVersion = d.Mesh.Version;
                     }
                 }
@@ -591,7 +623,7 @@ namespace Cult360.Player
             f[34] = f[35] = f[36] = f[37] = 1f;
             var w = d.World;
             float det = w.m00 * (w.m11 * w.m22 - w.m12 * w.m21) - w.m01 * (w.m10 * w.m22 - w.m12 * w.m20) + w.m02 * (w.m10 * w.m21 - w.m11 * w.m20);
-            a[39] = det < 0f ? 2 : 1;   // Cull Back, turned round for a mirrored ray
+            a[39] = d.Mesh != null ? 0 : det < 0f ? 2 : 1;   // Cull Back, turned round for a mirrored ray; a particle's mesh as it turns
             a[46] = n; a[50] = tris.Length;
             fixed (Vector3* p = at)
             fixed (Vector2* uv = d.Mesh != null ? rayUv : d.Uv)
@@ -627,6 +659,146 @@ namespace Cult360.Player
             DrawMesh(a);
         }
 
+        // ---- Cult of the Lamb's light shapes and colour grade ----
+        static readonly int tintColorId = ShaderProps.Id("_TintColor");
+        static readonly Dictionary<Shader, bool> overlays = new Dictionary<Shader, bool>();
+        /// <summary>BlendModes' particles over a grab of the screen, in its Overlay mode (the intro's and the key rooms' god rays).</summary>
+        static bool OverlayBlended(MaterialState ms)
+        {
+            if (ms?.Shader == null) return false;
+            if (!overlays.TryGetValue(ms.Shader, out bool o)) overlays[ms.Shader] = o = (Objects.Of(ms.Shader)?.Name ?? "").StartsWith("Hidden/BlendModes/ParticlesAdditive", StringComparison.Ordinal);
+            return o;
+        }
+
+        /// <summary>A lamp's glowing ball (kind 6: u360_volume.vert, its own values from slot 52) or a pool of light (kind 7).</summary>
+        static void LightShape(Scene3D.Draw d, int tex, in Matrix4x4 vp, int* a)
+        {
+            var f = (float*)a;
+            for (int i = 0; i < 52 + SceneLook.Size; i++) a[i] = 0;
+            a[3] = tex;
+            f[34] = d.Color.r; f[35] = d.Color.g; f[36] = d.Color.b; f[37] = d.Color.a;
+            if (d.Kind == 7)
+            {
+                *(Matrix4x4*)(f + 6) = vp;
+                a[4] = 2097152 | 16;
+                a[46] = d.Vertices.Length; a[50] = d.Triangles.Length;
+                fixed (Vector3* p = d.Vertices)
+                fixed (Vector2* uv = d.Uv)
+                fixed (int* t = d.Triangles)
+                {
+                    a[47] = (int)p; a[48] = (int)uv; a[51] = (int)t;
+                    DrawMesh(a);
+                }
+                return;
+            }
+            MathX.Mul(in vp, in d.World, out var mvp);
+            *(Matrix4x4*)(f + 6) = mvp;
+            ref readonly var w = ref d.World;
+            f[22] = w.m00; f[23] = w.m01; f[24] = w.m02; f[25] = w.m03;
+            f[26] = w.m10; f[27] = w.m11; f[28] = w.m12; f[29] = w.m13;
+            f[30] = w.m20; f[31] = w.m21; f[32] = w.m22; f[33] = w.m23;
+            var eye = d.World.inverse.MultiplyPoint3x4(eyeAt);
+            f[52] = eye.x; f[53] = eye.y; f[54] = eye.z; f[55] = d.Fill.r;
+            f[56] = eyeAt.z; f[57] = d.Fill.g;
+            a[4] = d.Fill.g > 0.5f ? 524288 : 1048576;
+            a[39] = 1;
+            var u = Upload(d.Mesh);
+            if (d.SubMesh >= u.SubFirst.Length) return;
+            a[0] = d.Mesh.Id; a[1] = u.SubFirst[d.SubMesh]; a[2] = u.SubCount[d.SubMesh];
+            DrawMesh(a);
+        }
+
+        static readonly Vector3[] allOver = { new Vector3(-1f, -1f, 0f), new Vector3(1f, -1f, 0f), new Vector3(-1f, 1f, 0f), new Vector3(1f, 1f, 0f) };
+        static readonly int[] quadTris = { 0, 2, 1, 1, 2, 3 };
+        static readonly Vector2[] quadUv = { new Vector2(0f, 0f), new Vector2(1f, 0f), new Vector2(0f, 1f), new Vector2(1f, 1f) };
+        static readonly Vector2[] quadAt = new Vector2[4];
+
+        /// <summary>The light shapes into the graded picture's alpha (the game's mask texture's red): nothing first, then each added.</summary>
+        static void LightMask(Scene3D.View v, in Matrix4x4 vp, int* m)
+        {
+            var f = (float*)m;
+            for (int i = 0; i < 52; i++) m[i] = 0;
+            f[6] = f[11] = f[16] = f[21] = 1f;
+            m[3] = -1; m[4] = 4194304 | 16;
+            m[46] = 4; m[50] = 6;
+            fixed (Vector3* p = allOver) fixed (int* t = quadTris) { m[47] = (int)p; m[51] = (int)t; DrawMesh(m); }
+            var me = StencilLighting_MaskEffect.Instance;
+            if (me == null || !me.enabled || StencilLighting_MaskEffect.DisableRender) return;
+            foreach (var d in v.Shapes) { Draw3D(d, vp, m); kinds[d.Kind]++; }
+        }
+
+        // The game's post effect (AmplifyPostEffect, "Hidden/Amplify Color/PPE_MaskDual"): the picture through two colour tables,
+        // one for what is dark and one for what the lamps light, chosen between by the light mask; while the lighting changes
+        // (LightingManager), each on its way to another by BlendAmount. Here the camera draws into a picture of its own, the
+        // mask into that picture's alpha, the tables (blended) into a small texture, and mode 60 (grade.frag) puts it on the screen.
+        static readonly bool gradeOff = SceneLook.Off || Environment.GetEnvironmentVariable("U360_GRADE") == "0";
+        static RenderTexture gradedRt, tablesRt;
+        static AmplifyPostEffect grade;
+        static readonly List<UnityEngine.Rendering.PostProcessing.PostProcessVolume> volumes = new List<UnityEngine.Rendering.PostProcessing.PostProcessVolume>();
+
+        /// <summary>Scene3D.Graded: whether the camera has the game's post effects on, with a colour table to go through (kept in grade).</summary>
+        static bool GradeOf(NCamera cam)
+        {
+            if (gradeOff) return false;
+            UnityEngine.Rendering.PostProcessing.PostProcessLayer layer = null;
+            foreach (var c in cam.GameObject.Components)
+                if (c is NBehaviour nb && nb.Enabled && nb.Managed is UnityEngine.Rendering.PostProcessing.PostProcessLayer pl) { layer = pl; break; }
+            if (layer == null) return false;
+            volumes.Clear();
+            UnityEngine.Rendering.PostProcessing.PostProcessManager.instance.GetActiveVolumes(layer, volumes, true, true);
+            AmplifyPostEffect found = null;
+            foreach (var vol in volumes)   // by priority: the last one's word holds
+            {
+                var prof = vol.HasInstantiatedProfile() ? vol.profile : vol.sharedProfile;
+                if (prof == null || !prof.TryGetSettings<AmplifyPostEffect>(out var s) || !s.active || !s.enabled.value) continue;
+                if (s.LutTexture.value != null && s.LutHighlightTexture.value != null) found = s;
+            }
+            volumes.Clear();
+            if (found != null) grade = found;
+            return found != null;
+        }
+
+        static void Quad(int* a, int tex, int tex2, int mode, float x0, float y0, float x1, float y1, float alpha)
+        {
+            var f = (float*)a;
+            for (int i = 0; i < ItemSlots; i++) a[i] = 0;
+            quadAt[0] = new Vector2(x0, y0); quadAt[1] = new Vector2(x1, y0); quadAt[2] = new Vector2(x0, y1); quadAt[3] = new Vector2(x1, y1);
+            a[0] = tex; a[1] = mode; f[2] = f[3] = f[4] = 1f; f[5] = alpha; f[7] = 1f;
+            a[9] = 6; a[11] = 4; a[13] = 4; a[26] = tex2; a[27] = -1;
+            fixed (Vector2* p = quadAt) fixed (Vector2* uv = quadUv) fixed (int* t = quadTris)
+            {
+                a[8] = (int)t; a[10] = (int)p; a[12] = (int)uv;
+                DrawItem(a);
+            }
+        }
+
+        static void ViewOf(float* vh, RenderTexture target, int w, int h)
+        {
+            vh[0] = vh[1] = 0f; vh[2] = w; vh[3] = h;
+            ((uint*)vh)[4] = 1u; vh[5] = vh[6] = vh[7] = 0f; vh[8] = 1f;
+            ((uint*)vh)[9] = (uint)Effects.TargetId(target);
+            Effects.MarkDrawn(target);
+            ((uint*)vh)[10] = (uint)w; ((uint*)vh)[11] = (uint)h;
+            vh[12] = 1f;
+            DrawView(vh);
+        }
+
+        /// <summary>The two tables as they are now, one over the other (1024 x 64).</summary>
+        static void Tables(float* vh, int* a)
+        {
+            tablesRt ??= Effects.HostTarget("the grade's tables", 1024, 64);
+            ViewOf(vh, tablesRt, 1024, 64);
+            float k = grade.LutBlendTexture.value != null || grade.LutHighlightBlendTexture.value != null ? Mathf.Clamp01(grade.BlendAmount.value) : 0f;
+            Table(a, grade.LutTexture.value, grade.LutBlendTexture.value, k, 0f);
+            Table(a, grade.LutHighlightTexture.value, grade.LutHighlightBlendTexture.value, k, 32f);
+            lastMaterial = null;
+        }
+        static void Table(int* a, Texture from, Texture to, float k, float y)
+        {
+            Quad(a, TextureId(from), -1, 0, 0f, y, 1024f, y + 32f, 1f);
+            if (k > 0f && to != null && !ReferenceEquals(to, from)) Quad(a, TextureId(to), -1, 0, 0f, y, 1024f, y + 32f, k);
+        }
+
         /// <summary>The view being drawn: its pixel size (SDF text's sharpness).</summary>
         static float viewW = 1f, viewH = 1f;
         /// <summary>Its camera's place (Env).</summary>
@@ -636,26 +808,29 @@ namespace Cult360.Player
         static void DrawFrame3D(List<RenderList.View> ui)
         {
             float* vh = stackalloc float[13];
-            float* env = stackalloc float[11 + 8 * 12 + 16 + 3 + 4];   // the view-projection at 107, the snap anchor at 123, the eye and pixel angle at 126 (u360_draw3d.inc)
+            float* env = stackalloc float[EnvScene + 32];   // the view-projection at 107, the snap anchor at 123, the eye and pixel angle at 126, the scene program's at 130 (u360_draw3d.inc)
             int* a = stackalloc int[ItemSlots];
             int* m = stackalloc int[MeshSlots];
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            Scene3D.Graded ??= GradeOf;
             var views = Scene3D.Build();
             long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
             parts[0] += t1 - t0;
             foreach (var v in views)
             {
                 var cam = v.Camera;
+                if (v.Graded) { gradedRt ??= Effects.HostTarget("the graded camera's picture", Icalls.ScreenWidth, Icalls.ScreenHeight); Tables(vh, a); }
+                var target = v.Graded ? gradedRt : v.Target;
                 vh[0] = v.Pixel.x; vh[1] = v.Pixel.y; vh[2] = v.Pixel.width; vh[3] = v.Pixel.height;
                 viewW = v.Pixel.width; viewH = v.Pixel.height;
                 bool clear = v.Clear == CameraClearFlags.SolidColor || v.Clear == CameraClearFlags.Skybox;
                 ((uint*)vh)[4] = (clear ? 1u : 0u) | (v.Clear != CameraClearFlags.Nothing ? 2u : 0u);
                 var bg = v.Clear == CameraClearFlags.Skybox ? (Scene3D.FogOn ? Scene3D.FogColor : Color.black) : v.Background;
                 vh[5] = bg.r; vh[6] = bg.g; vh[7] = bg.b; vh[8] = 1f;
-                ((uint*)vh)[9] = (uint)Effects.TargetId(v.Target);
-                Effects.MarkDrawn(v.Target);
-                ((uint*)vh)[10] = (uint)(v.Target != null ? Effects.Width(v.Target) : Icalls.ScreenWidth);
-                ((uint*)vh)[11] = (uint)(v.Target != null ? Effects.Height(v.Target) : Icalls.ScreenHeight);
+                ((uint*)vh)[9] = (uint)Effects.TargetId(target);
+                Effects.MarkDrawn(target);
+                ((uint*)vh)[10] = (uint)(target != null ? Effects.Width(target) : Icalls.ScreenWidth);
+                ((uint*)vh)[11] = (uint)(target != null ? Effects.Height(target) : Icalls.ScreenHeight);
                 vh[12] = v.Target != null ? bg.a : 1f;
                 DrawView(vh);
                 Env(v, env);
@@ -701,6 +876,13 @@ namespace Cult360.Player
                 foreach (var rv in ui)
                     if (ReferenceEquals(rv.Camera, cam))
                         foreach (var it in rv.Items) if (it.Kind == "videonear") HostItem(it, a);
+                if (v.Graded)
+                {
+                    LightMask(v, in vp, m);
+                    ViewOf(vh, null, Icalls.ScreenWidth, Icalls.ScreenHeight);
+                    Quad(a, TextureId(gradedRt), TextureId(tablesRt), 60, 0f, 0f, Icalls.ScreenWidth, Icalls.ScreenHeight, 1f);
+                    lastMaterial = null;
+                }
             }
             foreach (var rv in ui)
             {

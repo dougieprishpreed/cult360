@@ -565,7 +565,7 @@ namespace Unity360.Engine
         public static void L_UnityEngine_Material__Internal_CreateWithShader(Material mono, Shader shader)
         {
             if (Objects.Of(mono) == null) Objects.Register(mono, new NObject(), Objects.Of(shader)?.Name ?? "");
-            MaterialState.Set(mono, new MaterialState { Shader = shader });
+            MaterialState.Set(mono, new MaterialState { Shader = shader }.Declare());
         }
 
         public static void L_UnityEngine_Material__Internal_CreateWithMaterial(Material mono, Material source)
@@ -590,9 +590,9 @@ namespace Unity360.Engine
 
         public static Shader L_UnityEngine_Material__get_shader(Material self) => Mat(self)?.Shader;
 
-        public static void L_UnityEngine_Material__set_shader(Material self, Shader value) { var s = Mat(self); if (s != null) s.Shader = value; }
+        public static void L_UnityEngine_Material__set_shader(Material self, Shader value) { var s = Mat(self); if (s != null) { s.Shader = value; s.Declare(); } }
 
-        public static int L_UnityEngine_Material__get_renderQueue(Material self) => Mat(self)?.RenderQueue is int q && q >= 0 ? q : 3000;
+        public static int L_UnityEngine_Material__get_renderQueue(Material self) => Mat(self) is { } s ? Scene3D.QueueFor(s, self) : 3000;
 
         public static void L_UnityEngine_Material__set_renderQueue(Material self, int value) { var s = Mat(self); if (s != null) s.RenderQueue = value; }
 

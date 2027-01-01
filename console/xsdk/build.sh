@@ -43,7 +43,7 @@ mkdir -p "$SH"
 cp "$ROOT"/console/xsdk/shaders/*.vert "$ROOT"/console/xsdk/shaders/*.frag "$SH/"
 (
   cd "$SH"
-  files="u360.vert u360_3d.vert u360_mesh.vert u360_mesh_flat.vert u360_mesh_push.vert mesh.frag meshcut.frag meshsdf.frag sprite.frag screen.frag multiply.frag overlay.frag sdf.frag lightray.frag mask.frag knightglow.frag darkness.frag blursprite.frag copy.frag down4.frag blur7.frag blur7g.frag twostrip.frag bw.frag filmgrain.frag blur7a.frag am_inv.frag am_straight.frag am_sq.frag am_a.frag am_clear.frag am_screen.frag stencilmask.frag blendk.frag blendm.frag blendn.frag coloroverlay.frag mono.frag band.frag capped.frag honey.frag ice.frag grabovl.frag premultex.frag meshpremul.frag meshray.frag premulgamma.frag logo.frag particle.frag particlepolar.frag"
+  files="u360.vert u360_3d.vert u360_mesh.vert u360_mesh_flat.vert u360_mesh_push.vert mesh.frag meshcut.frag meshsdf.frag sprite.frag screen.frag multiply.frag overlay.frag sdf.frag lightray.frag mask.frag knightglow.frag darkness.frag blursprite.frag copy.frag down4.frag blur7.frag blur7g.frag twostrip.frag bw.frag filmgrain.frag blur7a.frag am_inv.frag am_straight.frag am_sq.frag am_a.frag am_clear.frag am_screen.frag stencilmask.frag blendk.frag blendm.frag blendn.frag coloroverlay.frag mono.frag band.frag capped.frag honey.frag ice.frag grabovl.frag premultex.frag meshpremul.frag meshray.frag premulgamma.frag logo.frag particle.frag particlepolar.frag u360_scene.vert scene.frag scenelong.frag u360_volume.vert volume.frag lightpool.frag overlaid.frag grade.frag"
   stamp="$(cat $files "$VULKAN4XENON/tools/build_shaders.py" | sha256sum)"
   if [ ! -f u360_shaders.c ] || [ "$(cat stamp 2>/dev/null)" != "$stamp" ]; then
     python3 "$VULKAN4XENON/tools/build_shaders.py" --xost "$XSDK/xenos-toolchain" --glslang "$GLSLANG" \
@@ -67,8 +67,20 @@ cmake -S "$ROOT/console/xsdk" -B "$OUT/cmake" -G Ninja \
 # U360_OWN_ONLY=1: only the console's own sources (main.cpp, the u360 C, shaders), not the player's C: a compile
 # check while the player is translated again.
 if [ "${U360_OWN_ONLY:-0}" = 1 ]; then
+  # Each with ninja's own command for it alone, to a scratch object: as targets they pull the player's whole C in first
+  # (order-only dependencies), which another build may be rewriting, and the objects of a real build stay as they are.
   objs="$(cd "$OUT/cmake" && ninja -t targets all | grep -oE '^[^:]*/(main\.cpp|big_alloc\.c|probe64\.c|probe64_raw\.S|u360_shaders\.c|u360_imports\.c|u360_ogg\.c|u360_pack\.c|u360_readahead\.c|u360_video\.c|srt_[a-z0-9_]*\.c)\.(o|obj):' | sed 's/:$//' | sort -u)"
-  (cd "$OUT/cmake" && ninja -j"$JOBS" $objs)
+  [ -n "$objs" ] || { echo "no own sources found in the build"; exit 1; }
+  OWN="$OUT/own"; rm -rf "$OWN"; mkdir -p "$OWN"
+  export OWN
+  if (cd "$OUT/cmake" && printf '%s\n' $objs | xargs -P "$JOBS" -I{} sh -c '
+      n="$(basename "$1")"
+      cmd="$(ninja -t commands -s "$1" | sed -E "s# -o [^ ]+# -o $OWN/$n#; s# -MF [^ ]+# -MF $OWN/$n.d#")"
+      sh -c "$cmd" > "$OWN/$n.log" 2>&1 && echo "  ok      $n" || { echo "  FAILED  $n"; grep -E "error|undefined" "$OWN/$n.log" | head -20; exit 1; }' _ {}); then
+    :
+  else
+    echo "own sources: NOT ALL COMPILED"; exit 1
+  fi
   echo "own sources compiled"
   exit 0
 fi

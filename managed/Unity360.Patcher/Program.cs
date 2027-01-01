@@ -56,6 +56,7 @@ internal static class Program
                         }
                         return 0;
                     }
+                case "scripttable": return ScriptTable(Need("in"), Need("out"), Need("kept").Split(';').ToHashSet(StringComparer.Ordinal));
                 case "uobjects":
                     {
                         // short names of every UnityEngine.Object class (porting aids)
@@ -87,6 +88,45 @@ internal static class Program
             "Spine.SkeletonData", "Spine.BoneData", "Spine.SlotData", "Spine.IkConstraintData", "Spine.TransformConstraintData",
             "Spine.PathConstraintData", "Spine.EventData", "Spine.ConstraintData" },
     };
+
+    // Cult360.Player's Generated/ScriptTypes.g.cs: every script class C# can name, by a hash of "assembly|full name"
+    // (ScriptTypes.cs). One it cannot (not public, generic, the same name in two assemblies or a namespace's) is left to
+    // the runtime's own search.
+    // Only assemblies the AOT build keeps whole (kept): elsewhere typeof alone leaves a class that cannot be made, where
+    // the runtime's search finds none and the loader passes over the component (UnityEngine.Grid).
+    static int ScriptTable(string dir, string outFile, HashSet<string> kept)
+    {
+        var names = new Dictionary<string, int>(StringComparer.Ordinal);
+        var spaces = new HashSet<string>(StringComparer.Ordinal);
+        var found = new List<(string Asm, string Name)>();
+        foreach (var f in Dlls(dir))
+        {
+            using var asm = AssemblyDefinition.ReadAssembly(f, ReadParams(dir));
+            foreach (var t in asm.MainModule.Types)
+            {
+                names[t.FullName] = names.GetValueOrDefault(t.FullName) + 1;
+                for (string ns = t.Namespace; ns.Length > 0; ns = ns.Contains('.') ? ns.Substring(0, ns.LastIndexOf('.')) : "") if (!spaces.Add(ns)) break;
+                if (kept.Contains(asm.Name.Name) && t.IsPublic && !t.IsAbstract && !t.HasGenericParameters && IsUnityObject(t) && Regex.IsMatch(t.FullName, @"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+                    && !t.CustomAttributes.Any(c => c.AttributeType.Name == "ObsoleteAttribute"))
+                    found.Add((asm.Name.Name, t.FullName));
+            }
+        }
+        static ulong Key(string s) { ulong h = 14695981039346656037; foreach (char c in s) h = (h ^ c) * 1099511628211; return h; }
+        var rows = found.Where(x => names[x.Name] == 1 && !spaces.Contains(x.Name)).Select(x => (Key: Key(x.Asm + "|" + x.Name), x.Name)).OrderBy(x => x.Key).ToList();
+        if (rows.Select(r => r.Key).Distinct().Count() != rows.Count) throw new InvalidOperationException("script table: two classes share a hash");
+        var sb = new System.Text.StringBuilder("// Written by Unity360.Patcher scripttable; not committed.\nnamespace Cult360.Player;\nstatic partial class ScriptTypes\n{\n");
+        sb.Append("    static System.ReadOnlySpan<ulong> Keys => new ulong[]\n    {\n");
+        for (int i = 0; i < rows.Count; i += 6) sb.Append("        ").Append(string.Join(", ", rows.Skip(i).Take(6).Select(r => "0x" + r.Key.ToString("x")))).Append(",\n");
+        sb.Append("    };\n    static partial void Find(ulong key, ref System.RuntimeTypeHandle h)\n    {\n        switch (System.MemoryExtensions.BinarySearch(Keys, key))\n        {\n");
+        for (int i = 0; i < rows.Count; i++)
+            sb.Append("            case ").Append(i).Append(": h = typeof(global::").Append(string.Join(".", rows[i].Name.Split('.').Select(p => "@" + p))).Append(").TypeHandle; break;\n");
+        sb.Append("        }\n    }\n}\n");
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outFile))!);
+        string text = sb.ToString();
+        if (!File.Exists(outFile) || File.ReadAllText(outFile) != text) File.WriteAllText(outFile, text);
+        Console.WriteLine($"scripttable: {rows.Count} of {found.Count} script classes");
+        return 0;
+    }
 
     static bool EngineSide(string file)
     {
@@ -214,6 +254,35 @@ internal static class Program
                             else if (ins.OpCode == OpCodes.Ldc_I4 && (int)ins.Operand == 36) { ins.Operand = 52; widenedLookups++; }
                         }
                 Console.WriteLine($"publicize: Rewired's private-member lookups widened to public members too ({widenedLookups})");
+                // Each of its callbacks (SafeDelegate) notes the delegate's MethodInfo in a field nothing reads: the first
+                // one made the runtime index every method a delegate can point at, a tenth of the boot before the first
+                // frame, and keep the table. The field stays null, as where the lookup throws.
+                var wrapper = asm.MainModule.GetType("Rewired.Utils.SafeDelegate`1")?.NestedTypes.FirstOrDefault(t => t.Methods.Any(m => m.IsConstructor
+                    && m.HasBody && m.Body.Instructions.Any(i => i.Operand is MethodReference r && r.Name == "GetMethodInfo" && r.DeclaringType.Name == "ReflectionTools")));
+                var noted = new List<Instruction>();
+                string? notedIn = null;
+                if (wrapper != null)
+                    foreach (var md in wrapper.Methods)
+                        if (md.HasBody)
+                            foreach (var ins in md.Body.Instructions)
+                                if (ins.Operand is MethodReference r && r.Name == "GetMethodInfo" && r.DeclaringType.Name == "ReflectionTools" && r.Parameters.Count == 1
+                                    && ins.Next?.OpCode == OpCodes.Stfld) { noted.Add(ins); notedIn = ((FieldReference)ins.Next.Operand).Name; }
+                bool read = false;
+                if (notedIn != null)
+                    foreach (var t in asm.MainModule.GetTypes())
+                        foreach (var md in t.Methods)
+                            if (md.HasBody)
+                                foreach (var ins in md.Body.Instructions)
+                                    read |= (ins.OpCode == OpCodes.Ldfld || ins.OpCode == OpCodes.Ldflda) && ins.Operand is FieldReference fr && fr.Name == notedIn && fr.DeclaringType.Name == wrapper!.Name;
+                if (!read)
+                    foreach (var ins in noted)
+                    {
+                        // (the delegate on the stack goes, null comes: in place, so branches to it still hold)
+                        var il = wrapper!.Methods.First(m => m.HasBody && m.Body.Instructions.Contains(ins)).Body.GetILProcessor();
+                        ins.OpCode = OpCodes.Pop; ins.Operand = null;
+                        il.InsertAfter(ins, il.Create(OpCodes.Ldnull));
+                    }
+                Console.WriteLine($"publicize: Rewired's callbacks no longer look up their methods ({(read ? 0 : noted.Count)})");
             }
             asm.Write(dst);
         }
@@ -600,6 +669,8 @@ internal static class Program
         ["System.Void System.IO.StreamWriter::.ctor(System.String)"] = "FileWriter",
         // CloverPit's saves (PlatformDataMaster._Save_Desktop): the whole file handed to the host, written off the frame
         ["System.Void System.IO.File::WriteAllText(System.String,System.String)"] = "WriteAllText",
+        // Addressables' catalog, the settings: the file in one read (Platform.ReadText)
+        ["System.String System.IO.File::ReadAllText(System.String)"] = "ReadText",
         // and its save backup at every launch (PlatformMaster): the copy written off the frame as well
         ["System.Void System.IO.File::Copy(System.String,System.String)"] = "CopyFile",
         // NativeAOT keeps no metadata tokens (InvalidOperationException): PPv2 orders its parameters by them.
@@ -611,7 +682,10 @@ internal static class Program
     static readonly (string type, string call, string platform)[] ScopedReplacements =
     {
         ("Febucci.UI.Core.TAnimBuilder", "System.Reflection.Assembly[] System.AppDomain::GetAssemblies()", "GameAssemblies"),
-        ("Febucci.UI.Core.TAnimBuilder", "System.Type[] System.Reflection.Assembly::GetTypes()", "TypesOf"),
+        ("Febucci.UI.Core.TAnimBuilder", "System.Type[] System.Reflection.Assembly::GetTypes()", "TextEffectTypesOf"),
+        // A* Pathfinding's graph classes (AstarData.FindGraphTypes, in AstarPath.Awake): every type of every assembly
+        ("Pathfinding.AstarData", "System.Reflection.Assembly[] System.AppDomain::GetAssemblies()", "GraphAssemblies"),
+        ("Pathfinding.AstarData", "System.Type[] System.Reflection.Assembly::GetTypes()", "GraphTypesOf"),
         // PPv2's effect classes (PostProcessManager.ReloadBaseTypes, at the first PostProcessVolume's OnEnable)
         ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Reflection.Assembly[] System.AppDomain::GetAssemblies()", "PostProcessAssemblies"),
         ("UnityEngine.Rendering.PostProcessing.RuntimeUtilities", "System.Type[] System.Reflection.Assembly::GetTypes()", "PostProcessTypesOf"),
@@ -1270,6 +1344,8 @@ internal static class Program
     {
         "Awake", "Start", "Update", "FixedUpdate", "LateUpdate", "OnEnable", "OnDisable", "OnDestroy",
         "OnApplicationQuit", "OnBecameVisible", "OnBecameInvisible", "OnWillRenderObject", "OnParticleSystemStopped",
+        "OnRectTransformDimensionsChange", "OnCanvasGroupChanged", "OnDidApplyAnimationProperties", "OnCanvasHierarchyChanged",
+        "OnTransformParentChanged", "OnBeforeTransformParentChanged", "OnTransformChildrenChanged",
     };
     static readonly HashSet<string> ColliderMessages = new(StringComparer.Ordinal) { "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D" };
     static readonly HashSet<string> CollisionMessages = new(StringComparer.Ordinal) { "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D" };
@@ -1334,7 +1410,9 @@ internal static class Program
     // Each assembly's MonoBehaviour classes and the message-like instance methods each declares (__U360Messages.Types()
     // and .Names(), '|'-separated): MessageSet.Find asks reflection only about a class that declares the name. It asked
     // for 25 names on every class of every behaviour's chain, each a pass over the class's methods in NativeAOT's
-    // metadata: 11% of the room's build in host_native samples.
+    // metadata: 11% of the room's build in host_native samples. A name with a thunk (GenerateThunks) is written
+    // name=<kind><k>: __U360Messages.Thunk(k) makes its delegate, so the declared ones need no pass either (11% of the New
+    // Game press).
     static void GenerateMessageIndex(List<AssemblyDefinition> assemblies)
     {
         int classes = 0, files = 0;
@@ -1343,11 +1421,21 @@ internal static class Program
             var mod = asm.MainModule;
             if (mod.GetType("__U360Messages") != null) continue;
             var list = new List<(TypeDefinition t, string names)>();
+            var calls = new List<MethodDefinition>();
+            string Entry(TypeDefinition t, string name)
+            {
+                if (t.Methods.Count(m => !m.IsStatic && m.Name == name) != 1) return name;
+                string prefix = "__u360_m_" + name + "_";
+                var th = t.Methods.FirstOrDefault(m => m.IsStatic && m.Name.StartsWith(prefix, StringComparison.Ordinal) && m.Name.Length == prefix.Length + 1);
+                if (th == null) return name;
+                calls.Add(th);
+                return name + "=" + th.Name[^1] + (calls.Count - 1);
+            }
             foreach (var t in AllTypes(mod))
             {
                 if (t.Name == "<Module>" || !t.IsClass || t.IsValueType || HasGenerics(t) || !IsMonoBehaviour(t)) continue;
-                var names = t.Methods.Where(m => !m.IsStatic && MessageLike(m.Name)).Select(m => m.Name).Distinct().OrderBy(x => x, StringComparer.Ordinal);
-                list.Add((t, string.Join("|", names)));
+                var names = t.Methods.Where(m => !m.IsStatic && MessageLike(m.Name)).Select(m => m.Name).Distinct().OrderBy(x => x, StringComparer.Ordinal).Select(x => Entry(t, x)).ToList();
+                list.Add((t, names.Count == 0 ? "" : "|" + string.Join("|", names) + "|"));
             }
             if (list.Count == 0) continue;
             var core = mod.TypeSystem.CoreLibrary;
@@ -1384,6 +1472,46 @@ internal static class Program
             il.Emit(OpCodes.Ret);
             reg.Methods.Add(types);
             reg.Methods.Add(namesM);
+            // Thunk(k): the delegate of thunk k, 64 to a method (one of them all would be one function of half a megabyte)
+            var action = new GenericInstanceType(new TypeReference("System", "Action`2", mod, core));
+            action.GenericArguments.Add(mod.TypeSystem.Object);
+            action.GenericArguments.Add(mod.TypeSystem.Object);
+            action.ElementType.GenericParameters.Add(new GenericParameter("T1", action.ElementType));
+            action.ElementType.GenericParameters.Add(new GenericParameter("T2", action.ElementType));
+            var ctor = new MethodReference(".ctor", mod.TypeSystem.Void, action) { HasThis = true };
+            ctor.Parameters.Add(new ParameterDefinition(mod.TypeSystem.Object));
+            ctor.Parameters.Add(new ParameterDefinition(mod.TypeSystem.IntPtr));
+            MethodDefinition Pick(string name, int shift, int count, Action<ILProcessor, int> one)
+            {
+                var m = new MethodDefinition(name, MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, action);
+                m.Parameters.Add(new ParameterDefinition("k", ParameterAttributes.None, mod.TypeSystem.Int32));
+                var g = m.Body.GetILProcessor();
+                var at = Enumerable.Range(0, count).Select(_ => g.Create(OpCodes.Nop)).ToArray();
+                g.Emit(OpCodes.Ldarg_0);
+                if (shift > 0) { g.Emit(OpCodes.Ldc_I4, shift); g.Emit(OpCodes.Shr); }
+                else { g.Emit(OpCodes.Ldc_I4, 63); g.Emit(OpCodes.And); }
+                g.Emit(OpCodes.Switch, at);
+                g.Emit(OpCodes.Ldnull);
+                g.Emit(OpCodes.Ret);
+                for (int i = 0; i < count; i++) { g.Append(at[i]); one(g, i); g.Emit(OpCodes.Ret); }
+                reg.Methods.Add(m);
+                return m;
+            }
+            if (calls.Count > 0)
+            {
+                var parts = new List<MethodDefinition>();
+                for (int from = 0; from < calls.Count; from += 64)
+                {
+                    int f0 = from;
+                    parts.Add(Pick("Thunk" + parts.Count, 0, Math.Min(64, calls.Count - from), (g, i) =>
+                    {
+                        g.Emit(OpCodes.Ldnull);
+                        g.Emit(OpCodes.Ldftn, calls[f0 + i]);
+                        g.Emit(OpCodes.Newobj, ctor);
+                    }));
+                }
+                Pick("Thunk", 6, parts.Count, (g, i) => { g.Emit(OpCodes.Ldarg_0); g.Emit(OpCodes.Call, parts[i]); });
+            }
             mod.Types.Add(reg);
             classes += list.Count;
             files++;

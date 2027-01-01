@@ -448,11 +448,12 @@ static struct { unsigned char* px; int w, h, fresh; } dump_tex[TRACE_IDS];
 
 void u360_plat_render_wait(void) {}
 void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* out);
+void u360_expand_scene(const u360_frame* f, const u360_item* it, float* out);
 
 /* The frame written to the dump file (tools/draw_dump.py). */
 static void dump_frame(const u360_frame* f) {
-    unsigned v, i;
-    unsigned head[7];   /* tools/draw_dump.py reads it */
+    unsigned v, i, vs = 0;
+    unsigned head[8];   /* tools/draw_dump.py reads it */
     head[0] = (unsigned)frame_no;
     head[1] = 20 + f->view_count * (unsigned)sizeof(u360_view) + f->item_count * (unsigned)sizeof(u360_item) +
               f->vertex_count * (unsigned)sizeof(u360_vertex) + f->fx_count * (unsigned)sizeof(u360_fx) +
@@ -464,12 +465,16 @@ static void dump_frame(const u360_frame* f) {
     head[6] = f->vertex3d_count;
     /* the GPU's meshes after the CPU's vertices, their items pointing there (mesh and block kept to tell them) */
     for (i = 0; i < f->item_count; i++) if (f->items[i].mesh) head[6] += f->items[i].count;
+    for (i = 0; i < f->item_count; i++) if (f->items[i].mesh && f->items[i].mode >= 56) vs += f->items[i].count;
+    head[7] = vs;   /* then the scene program's varyings, 40 floats a vertex, its items' blocks pointing there */
     head[1] += (head[6] - f->vertex3d_count) * (unsigned)sizeof(u360_vertex3d);
-    fwrite(head, 4, 7, dump_file);
+    head[1] += vs * 160 + 4;
+    fwrite(head, 4, 8, dump_file);
     fwrite(f->views, sizeof(u360_view), f->view_count, dump_file);
-    for (i = 0, v = f->vertex3d_count; i < f->item_count; i++) {
+    for (i = 0, v = f->vertex3d_count, vs = 0; i < f->item_count; i++) {
         u360_item it = f->items[i];
         if (it.mesh) { it.first = v; v += it.count; }
+        if (it.mesh && it.mode >= 56) { it.block = vs; vs += it.count; }
         fwrite(&it, sizeof(it), 1, dump_file);
     }
     fwrite(f->vertices, sizeof(u360_vertex), f->vertex_count, dump_file);
@@ -481,6 +486,14 @@ static void dump_frame(const u360_frame* f) {
             if (!o) exit(3);
             u360_expand_mesh(f, &f->items[i], o);
             fwrite(o, sizeof(*o), f->items[i].count, dump_file);
+            free(o);
+        }
+    for (i = 0; i < f->item_count; i++)
+        if (f->items[i].mesh && f->items[i].mode >= 56) {
+            float* o = (float*)malloc((size_t)f->items[i].count * 160);
+            if (!o) exit(3);
+            u360_expand_scene(f, &f->items[i], o);
+            fwrite(o, 160, f->items[i].count, dump_file);
             free(o);
         }
     for (i = 0; i < f->item_count; i++) {
@@ -699,7 +712,7 @@ void u360_plat_draw(const u360_frame* f) {
                 for (v = 0; v < f->view_count; v++)
                     for (i = f->views[v].first_item; i < f->views[v].first_item + f->views[v].items && i < f->item_count; i++) {
                         const u360_item* it = &f->items[i];
-                        if (it->mode < 40 || it->mode > 55 || it->mode == 51 || it->mode == 52 || it->mesh) continue;
+                        if (it->mode < 40 || it->mode > 65 || it->mode == 51 || it->mode == 52 || it->mode == 60 || it->mesh) continue;
                         if (it->first + it->count > f->vertex3d_count || it->count == 0) continue;
                         {
                             const u360_vertex3d* q = &f->vertices3d[it->first];
@@ -732,7 +745,7 @@ void u360_plat_draw(const u360_frame* f) {
         if (view->first_item + view->items > f->item_count) { bad_lists++; return; }
         for (i = view->first_item; i < view->first_item + view->items; i++) {
             const u360_item* it = &f->items[i];
-            if (((it->mode >= 40 && it->mode <= 48) || it->mode == 50) && it->mesh) {   /* a GPU mesh draw: its index range and blocks */
+            if (((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 56 && it->mode <= 62 && it->mode != 60)) && it->mesh) {   /* a GPU mesh draw: its index range and blocks */
                 const u360_mesh3d* m = u360_mesh3d_at(it->mesh - 1);
                 if (!m || it->count % 3 != 0 || it->first + it->count > m->ni || it->block >= f->block3d_count || it->env >= f->env3d_count) {
                     bad_lists++;
@@ -743,7 +756,7 @@ void u360_plat_draw(const u360_frame* f) {
                 continue;
             }
             if (it->mode >= 52 && it->mode <= 54 && it->block >= f->fx_count) { bad_lists++; return; }
-            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 53 && it->mode <= 55)) {   /* 3D items index the clip-space vertices */
+            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 53 && it->mode <= 55) || (it->mode >= 63 && it->mode <= 65)) {   /* 3D items index the clip-space vertices */
                 if (it->count % 3 != 0 || it->first + it->count > f->vertex3d_count) { bad_lists++; return; }
                 draw_items++;
                 draw_vertices3d += it->count;
@@ -1055,6 +1068,8 @@ int main(int argc, char** argv) {
     /* The module's data segments: the C stage's file (work/managed/c, from the repository's root), or
      * U360_PLAYER_DATA; the console reads <root>/GameData/PLAYER.DAT (stage_console.py puts it there). */
     u360_player_data_at(getenv("U360_PLAYER_DATA") ? getenv("U360_PLAYER_DATA") : "work/managed/c/PLAYER.DAT");
+    /* U360_START_WAIT_MS: wait before the game starts, for a profiler to find this process's thread in its boot */
+    if (getenv("U360_START_WAIT_MS")) { printf("[host] waiting\n"); fflush(stdout); Sleep((unsigned long)atol(getenv("U360_START_WAIT_MS"))); }
     for (i = 0; i < TRACE_IDS; i++) tex_bytes[i] = -1;
     started = clock();
     /* meshes drawn from GPU copies, as the console draws them (U360_GPU3D=0: transformed here, the old path);

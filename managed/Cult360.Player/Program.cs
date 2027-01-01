@@ -224,12 +224,13 @@ namespace Cult360.Player
             Effects.Bypass = true;
             RenderList.WorldCanvasesIn3D = true;
             RenderList.RenderersIn3D = true;
-            // The lighting decals: drawn by the game only into the colour grade's mask (StencilLighting_MaskEffect), never on screen.
+            // The lighting decals: drawn by the game only into the colour grade's mask (StencilLighting_MaskEffect), never on screen
+            // (Scene3D.GatherShapes takes the balls and the plain pools; the other kinds of pool are still left out).
             Scene3D.NotDrawn.Add("COTL/StencilLighting_"); Scene3D.NotDrawn.Add("Hidden/BlendModes/DecalSpriteLighting");
             // VolumetricFog: every material of it subtracts a _NoiseIntensity above 3 from its noise, so its alpha is 0 on the PC too;
             // the dummy writes no colour; the screen-space cloud shadows and sunlight multiply the whole screen (not run here).
-            // Particles blended "overlay" with the screen behind them (the intro's PS_GodRays): solid slabs without it
-            Scene3D.NotDrawn.Add("Hidden/BlendModes/ParticlesAdditive");
+            // Particles blended "overlay" with the screen behind them (the intro's PS_GodRays): ConsoleHost3D.OverlayBlended
+            if (SceneLook.Off) Scene3D.NotDrawn.Add("Hidden/BlendModes/ParticlesAdditive");
             Scene3D.NotDrawn.Add("VolumetricFog"); Scene3D.NotDrawn.Add("Hidden/ScreenSpaceOverlayDummy"); Scene3D.NotDrawn.Add("COTL/ScreenSpaceOverlay_");
             if (console)
             {
@@ -257,6 +258,7 @@ namespace Cult360.Player
             if (console) ConsoleHost.SelfCheck();
             BootStep("self-check");
             Test64.Step("AssetDb.Init");
+            AssetDb.ClassTable = ScriptTypes.Of;
             AssetDb.Init(System.IO.Path.GetFullPath(data));
             BootStep("asset index");
             if (test64)
@@ -560,6 +562,34 @@ namespace Cult360.Player
                 if (root == null) Console.WriteLine("  TREE no " + want); else Node(root.Transform, "  ");
                 return;
             }
+            if (inspect != null && inspect.StartsWith("path:"))
+            {
+                // path:Type.Member.Member: a static member, then members of what it holds (fields or properties), and the fields
+                // of the last (a post effect's parameters by their values).
+                const System.Reflection.BindingFlags every = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+                var parts = inspect.Substring(5).Split('.');
+                object at = null; System.Type ty = null;
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies()) if ((ty = asm.GetType(parts[0])) != null) break;
+                object Member(System.Type t, object o, string name)
+                {
+                    for (; t != null; t = t.BaseType)
+                    {
+                        var f = t.GetField(name, every); if (f != null) return f.GetValue(o);
+                        var q = t.GetProperty(name, every); if (q != null) return q.GetValue(o);
+                    }
+                    return null;
+                }
+                for (int i = 1; i < parts.Length && ty != null; i++) { at = Member(ty, at, parts[i]); ty = at?.GetType(); }
+                Console.WriteLine($"  PATH {inspect.Substring(5)} = {at ?? "null"}");
+                if (at != null)
+                    foreach (var fi in at.GetType().GetFields(every))
+                    {
+                        object v; try { v = fi.GetValue(at); } catch { v = "?"; }
+                        if (v != null && fi.FieldType.Name.EndsWith("Parameter", StringComparison.Ordinal)) v = $"{Member(v.GetType(), v, "value") ?? "null"} (over {Member(v.GetType(), v, "overrideState")})";
+                        Console.WriteLine($"    {fi.Name} = {v ?? "null"}");
+                    }
+                return;
+            }
             if (inspect != null && inspect.StartsWith("comp:"))
             {
                 // comp:TypeName: every live component of that script type and its fields (public and private)
@@ -586,6 +616,7 @@ namespace Cult360.Player
             }
             if (inspect != null && inspect.StartsWith("mat:"))
             {
+                string Facts(MaterialState st) { var sf = ShaderFacts.Of(st.Shader); return sf == null ? "unknown" : $"blend {sf.SrcBlend(st)}/{sf.DstBlend(st)} zwrite {sf.ZWrite(st)} cull {sf.Cull(st)}{(sf.Cutout ? " cutout" : "")}"; }
                 // mat:WORD: every live renderer whose GameObject path contains WORD: its materials' shader, queue, keywords,
                 // textures, colours and floats (why an object draws dark, flat or white on the console).
                 string want = inspect.Substring(4);
@@ -603,7 +634,7 @@ namespace Cult360.Player
                         {
                             if (m == null) { Console.WriteLine("    (null material)"); continue; }
                             var ms = MaterialState.Of(m);
-                            var sb = new System.Text.StringBuilder($"    MATERIAL {m.name} shader={m.shader?.name} queue={m.renderQueue} keywords=[{string.Join(" ", ms.Keywords)}]");
+                            var sb = new System.Text.StringBuilder($"    MATERIAL {m.name} shader={m.shader?.name} queue={Scene3D.QueueFor(ms, m)}{(ms.RenderQueue >= 0 ? " (the material's)" : "")} state={Facts(ms)} keywords=[{string.Join(" ", ms.Keywords)}]");
                             foreach (var kv in ms.Textures) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value?.name}");
                             foreach (var kv in ms.Vectors) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value}");
                             foreach (var kv in ms.Floats) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value}");
@@ -651,6 +682,14 @@ namespace Cult360.Player
                     Count(cv.GameObject.Transform, true);
                     Console.WriteLine($"  CANVAS {PathOf(cv.GameObject)} mode={cv.Mode} active={cv.GameObject.ActiveInHierarchy} enabled={cv.Enabled} cam={(cv.WorldCamera == null ? "-" : cv.WorldCamera.name)} objects {all} ({active} active), canvas renderers {crs} ({crActive} active)");
                 }
+                return;
+            }
+            if (inspect == "globals")
+            {
+                // The shaders' global values (Shader.SetGlobal*): what the scene's fades, wind and lights are driven by.
+                foreach (var kv in ShaderProps.Globals.Vectors) Console.WriteLine($"  GLOBAL {ShaderProps.Name(kv.Key)} = {kv.Value}");
+                foreach (var kv in ShaderProps.Globals.Floats) Console.WriteLine($"  GLOBAL {ShaderProps.Name(kv.Key)} = {kv.Value}");
+                foreach (var kv in ShaderProps.Globals.Textures) Console.WriteLine($"  GLOBAL {ShaderProps.Name(kv.Key)} = {kv.Value?.name} {kv.Value?.width}x{kv.Value?.height}");
                 return;
             }
             if (inspect == "cameras" || inspect == "lights")

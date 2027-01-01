@@ -467,7 +467,8 @@ namespace Unity360.Engine
             if (n.Cache is Info hit) { lastSprite = s; lastInfo = hit; return hit; }
             if (!infos.TryGetValue(s, out var i))
             {
-                i = FromData((n as NAsset)?.Source) ?? new Info();
+                var co = (n as NAsset)?.Source;
+                i = FromBytes(co) ?? FromData(co) ?? new Info();
                 infos.Add(s, i);
             }
             n.Cache = i;
@@ -490,6 +491,160 @@ namespace Unity360.Engine
             if (!(renderDataKey is List<object> k) || k.Count < 2) return null;
             var g = k[0];
             return Tree.Int(g, "data[0]") + "-" + Tree.Int(g, "data[1]") + "-" + Tree.Int(g, "data[2]") + "-" + Tree.Int(g, "data[3]") + ":" + (k[1] is long l ? l : 0);
+        }
+
+        static readonly bool checkSprites = Environment.GetEnvironmentVariable("U360_SPRITE_CHECK") == "1";
+        static int spritesChecked, spritesDifferent;
+
+        /// <summary>
+        /// FromData read straight from the object's bytes: a scene's or a menu's sprites come by the hundred, and their
+        /// trees (used once, here) were 16% of the New Game press. Null when it has a tree already. U360_SPRITE_CHECK=1
+        /// reads both ways and compares.
+        /// </summary>
+        static Info FromBytes(ChobObject co)
+        {
+            if (co == null || !co.Encoded(out var c)) return null;
+            var i = new Info();
+            PPtr texture = default, atlas = default;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case "m_Name": i.Name = c.Str() ?? ""; break;
+                    case "m_PixelsToUnits": i.PixelsPerUnit = c.Float(100f); break;
+                    case "m_RenderDataKey": i.RenderKey = Key(ref c); break;
+                    case "m_Rect": { var r = c.Vec(); i.Rect = new Rect(r.x, r.y, r.z, r.w); break; }
+                    case "m_Pivot": { var v = c.Vec(); i.Pivot = new Vector2(v.x, v.y); break; }
+                    case "m_Border": i.Border = c.Vec(); break;
+                    case "m_AtlasTags":
+                        {
+                            int tags = c.List();
+                            if (tags > 0) i.AtlasTags = new string[tags];
+                            for (int k = 0; k < tags; k++) i.AtlasTags[k] = c.Str() ?? "";
+                            break;
+                        }
+                    case "m_SpriteAtlas": atlas = c.Ptr(); break;
+                    case "m_RD": RenderData(ref c, i, out texture); break;
+                    default: c.Skip(); break;
+                }
+            // (from here on others may read: the bytes are done with)
+            i.Texture = AssetDb.Resolve(co.File, texture) as Texture2D;
+            if (!atlas.IsNull) { i.AtlasFile = co.File; i.AtlasPtr = atlas; i.IncludedAtlas = AssetDb.Resolve(co.File, atlas) as SpriteAtlas; }
+            Simplified(i);
+            if (checkSprites)
+            {
+                var o = FromData(co);
+                spritesChecked++;
+                string what = i.Name != o.Name ? "name" : i.RenderKey != o.RenderKey ? "key" : !i.PixelsPerUnit.Equals(o.PixelsPerUnit) ? "units" : !i.Rect.Equals(o.Rect) ? "rect"
+                    : !i.Pivot.Equals(o.Pivot) ? "pivot" : !i.Border.Equals(o.Border) ? "border" : !i.AtlasTags.AsSpan().SequenceEqual(o.AtlasTags) ? "tags"
+                    : !ReferenceEquals(i.Texture, o.Texture) ? "texture" : !ReferenceEquals(i.IncludedAtlas, o.IncludedAtlas) ? "atlas" : !i.TextureRect.Equals(o.TextureRect) ? "texture rect"
+                    : !i.TextureRectOffset.Equals(o.TextureRectOffset) ? "offset" : !i.UvTransform.Equals(o.UvTransform) ? "uv" : i.SettingsRaw != o.SettingsRaw ? "settings"
+                    : !i.Vertices.AsSpan().SequenceEqual(o.Vertices) ? "vertices" : !i.Triangles.AsSpan().SequenceEqual(o.Triangles) ? "triangles" : null;
+                if (what != null) { spritesDifferent++; Log.Line($"SPRITE CHECK {co.File.Name} {co.PathId} {o.Name}: {what} differs"); }
+                if (spritesChecked % 200 == 0) Log.Line($"SPRITE CHECK {spritesChecked} sprites read both ways, {spritesDifferent} different");
+            }
+            return i;
+        }
+
+        static string Key(ref ChobCursor c)
+        {
+            int n = c.List();
+            if (n < 2) { for (; n > 0; n--) c.Skip(); return null; }
+            long a = 0, b = 0, d = 0, e = 0;
+            for (int k = c.Map(); k > 0; k--)
+                switch (c.Key())
+                {
+                    case "data[0]": a = c.Int(); break;
+                    case "data[1]": b = c.Int(); break;
+                    case "data[2]": d = c.Int(); break;
+                    case "data[3]": e = c.Int(); break;
+                    default: c.Skip(); break;
+                }
+            long id = c.Int();
+            for (n -= 2; n > 0; n--) c.Skip();
+            return a + "-" + b + "-" + d + "-" + e + ":" + id;
+        }
+
+        static void RenderData(ref ChobCursor c, Info i, out PPtr texture)
+        {
+            texture = default;
+            int count = 0, channels = 0, dataAt = -1, dataLen = 0;
+            Span<int> ch = stackalloc int[16 * 4];   // stream, offset, format, dimension
+            byte[] listed = null;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case "texture": texture = c.Ptr(); break;
+                    case "textureRect": { var r = c.Vec(); i.TextureRect = new Rect(r.x, r.y, r.z, r.w); break; }
+                    case "textureRectOffset": { var v = c.Vec(); i.TextureRectOffset = new Vector2(v.x, v.y); break; }
+                    case "uvTransform": i.UvTransform = c.Vec(); break;
+                    case "settingsRaw": i.SettingsRaw = (int)c.Int(); break;
+                    case "m_IndexBuffer":
+                        {
+                            int len = c.Bytes();
+                            if (len >= 0)
+                            {
+                                var t = new ushort[len / 2];
+                                for (int k = 0; k < t.Length; k++) t[k] = (ushort)(c.D[c.P + 2 * k] | c.D[c.P + 2 * k + 1] << 8);
+                                c.P += len;
+                                i.Triangles = t;
+                            }
+                            else
+                            {
+                                len = c.List();
+                                var t = new ushort[len / 2];
+                                for (int k = 0; k < len; k++) { int b = (byte)c.Int(); if (k / 2 < t.Length) t[k / 2] |= (ushort)(b << (k & 1) * 8); }
+                                i.Triangles = t;
+                            }
+                            break;
+                        }
+                    case "m_VertexData":
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case "m_VertexCount": count = (int)c.Int(); break;
+                                case "m_DataSize":
+                                    dataLen = c.Bytes();
+                                    if (dataLen >= 0) { dataAt = c.P; c.P += dataLen; }
+                                    else
+                                    {
+                                        dataLen = c.List();
+                                        if (dataLen >= 16) { listed = new byte[dataLen]; dataAt = 0; }
+                                        for (int k = 0; k < dataLen; k++) { byte b = (byte)c.Int(); if (listed != null) listed[k] = b; }
+                                    }
+                                    break;
+                                case "m_Channels":
+                                    channels = c.List();
+                                    for (int k = 0; k < channels; k++)
+                                        for (int q = c.Map(); q > 0; q--)
+                                        {
+                                            int at = c.Key() switch { "stream" => 0, "offset" => 1, "format" => 2, "dimension" => 3, _ => -1 };
+                                            int v = (int)c.Int();
+                                            if (at >= 0 && k < 16) ch[4 * k + at] = v;
+                                        }
+                                    break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    default: c.Skip(); break;
+                }
+            if (dataAt < 0 || count == 0 || channels == 0) { i.Triangles = new ushort[0]; return; }
+            // as ReadMesh: the streams one after another, a stream's channels together
+            channels = Math.Min(channels, 16);
+            Span<int> stride = stackalloc int[16];
+            int streams = 0;
+            for (int k = 0; k < channels; k++)
+            {
+                int dim = ch[4 * k + 3] & 0xF, s = ch[4 * k] & 15;
+                if (ch[4 * k + 3] > 0) streams = Math.Max(streams, s + 1);
+                if (dim != 0) stride[s] = Math.Max(stride[s], ch[4 * k + 1] + dim * formatSize[Math.Min(12, ch[4 * k + 2])]);
+            }
+            int start = 0, ps = ch[0] & 15;
+            for (int s = 0; s < ps; s++) start = (start + stride[s] * count + 15) & ~15;
+            var data = listed ?? c.D;
+            var vs = new Vector2[count];
+            for (int v = 0, at = start + ch[1]; v < count && at + 8 <= dataLen; v++, at += stride[ps])
+                vs[v] = new Vector2(BitConverter.ToSingle(data, dataAt + at), BitConverter.ToSingle(data, dataAt + at + 4));
+            i.Vertices = vs;
         }
 
         static Info FromData(ChobObject co)
@@ -912,6 +1067,9 @@ namespace Unity360.Engine
         public Shader QueueKeyShader;
         /// <summary>The console host's draw flags for it (ConsoleHost3D), kept the same way.</summary>
         public int HostFlags, HostFlagsVersion = -1;
+        /// <summary>Its scene shader's look (SceneLook), kept while Version and Props stay.</summary>
+        public SceneLook Look;
+        public int LookVersion = -1, LookProps = -1;
         /// <summary>The particle shader's keywords as bits (ParticleFx), kept while Version stays.</summary>
         public int FxFlags, FxVersion = -1;
         public Shader HostFlagsShader;
@@ -970,6 +1128,19 @@ namespace Unity360.Engine
             foreach (var e in Tree.List(sp, "m_Colors"))
                 if (e is List<object> p && p.Count == 2 && p[0] is string name)
                     Vectors[ShaderProps.Id(name)] = new Vector4(Tree.Float(p[1], "r"), Tree.Float(p[1], "g"), Tree.Float(p[1], "b"), Tree.Float(p[1], "a"));
+        }
+
+        /// <summary>The properties its shader declares that it has no value of, at their defaults: a material made from a shader by
+        /// a script has them all (BlendModes' effects ask HasProperty before they hand the texture and tint over).</summary>
+        public MaterialState Declare()
+        {
+            var facts = ShaderFacts.Of(Shader);
+            if (facts == null) return this;
+            foreach (var p in facts.Declared)
+                if (p.Kind == 'f') { if (!Floats.ContainsKey(p.Id)) Floats[p.Id] = p.Value.x; }
+                else if (p.Kind == 'v') { if (!Vectors.ContainsKey(p.Id)) Vectors[p.Id] = p.Value; }
+                else if (!Textures.ContainsKey(p.Id)) Textures[p.Id] = null;
+            return this;
         }
 
         public MaterialState Clone()

@@ -92,9 +92,15 @@ namespace Unity360.Engine
         // subsequence of the ordered list.
         static void Insert(List<NBehaviour> list, NBehaviour b)
         {
-            int i = list.Count;
-            while (i > 0 && list[i - 1].ExecOrder > b.ExecOrder) i--;
-            list.Insert(i, b);
+            // (most come last; the rest by halves: a walk back past thousands of later ones was 3% of the intro's load)
+            int lo = 0, hi = list.Count, order = b.ExecOrder;
+            if (hi == 0 || list[hi - 1].ExecOrder <= order) { list.Add(b); return; }
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (list[mid].ExecOrder > order) hi = mid; else lo = mid + 1;
+            }
+            list.Insert(lo, b);
         }
 
         /// <summary>A behaviour has an invoke waiting: RunInvokes looks at it until it has none.</summary>
@@ -310,6 +316,9 @@ namespace Unity360.Engine
         public static void DrainScriptTicks(Dictionary<Type, long> a, Dictionary<Type, long> b = null,
                                             Dictionary<Type, long> bytesA = null, Dictionary<Type, long> bytesB = null)
         {
+            // Not counted: nothing to gather, and the walk over every behaviour (26,800 in the first rooms) held the
+            // console's frame up 27 ms at each 300-frame report (run 18).
+            if (!Profile) return;
             static void Add(Dictionary<Type, long> x, Dictionary<Type, long> y, Type t, long n)
             {
                 if (n <= 0) return;

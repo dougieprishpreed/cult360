@@ -26,7 +26,13 @@ namespace Unity360.Engine
         static int lastFrame = -100000;
         /// <summary>The frame of the last pass.</summary>
         public static int LastFrame => lastFrame;
-        static bool passedThisLoad;
+        static bool passedThisLoad, emptyScene;
+        /// <summary>The loader's empty scene is the active one and has not asked for its pass yet.</summary>
+        public static bool InEmptyScene => emptyScene;
+        /// <summary>The heap after the last full collection a load, a pass or memory pressure took.</summary>
+        public static long HeapAfterFull;
+        const long SettleBytes = 24L << 20;
+        const string EmptyScene = "BufferScene";
 
         /// <summary>
         /// A single scene load activated. The game's loader (SceneLoader.load_cr) goes through its
@@ -43,6 +49,10 @@ namespace Unity360.Engine
             // it and grew the console's player 135 -> 151 MB, the thirty-eighth run).
             ControllerData.KeepWithAsset = ControllerData.WarmScene(name);
             if (name == "scene_load_helper") { if (!LightHeap()) Run("after " + name); passedThisLoad = true; return; }
+            // Cult of the Lamb's empty scene: its loader (MMTransition.LoadScene) destroys its pools, lets its UI assets go and
+            // asks for the pass itself a few frames on (Requested), when the scene left is gone for good.
+            if (name == EmptyScene) { emptyScene = passedThisLoad = true; return; }
+            emptyScene = false;
             if (passedThisLoad) { passedThisLoad = false; if (!LightHeap()) Settle(name); return; }
             if (!LightHeap()) Run("after " + name);
         }
@@ -77,6 +87,15 @@ namespace Unity360.Engine
         public static bool Roomy(long heap) =>
             RoomyMB > 0 && HeapAfterPass != 0 && ChobFile.FreeMemoryMB != null && heap - HeapAfterPass < (40L << 20) && ChobFile.FreeMemoryMB() >= RoomyMB;
 
+        /// <summary>
+        /// Free memory (MB) from which the empty scene's pass is left out (U360_PLENTY_MB, 170: the way to the title has over
+        /// 200, and the title's own load collects when it ends), and from which a pass takes one collection, not two
+        /// (U360_ONE_ROUND_MB, 90): 1.2 and 1.8 s of run 18's loads.
+        /// </summary>
+        static readonly int PlentyMB = int.TryParse(Environment.GetEnvironmentVariable("U360_PLENTY_MB"), out var pm) ? pm : 170;
+        static readonly int OneRoundMB = int.TryParse(Environment.GetEnvironmentVariable("U360_ONE_ROUND_MB"), out var om) ? om : 90;
+        static bool Free(int mb) => mb > 0 && ChobFile.FreeMemoryMB != null && ChobFile.FreeMemoryMB() >= mb;
+
         /// <summary>A round that let go fewer than this leaves too little behind it for another full collection (1.2-1.7 s on the console).</summary>
         const int RoundWorth = 500;
 
@@ -93,8 +112,20 @@ namespace Unity360.Engine
         {
             if (!SceneLoader.Prepared(name)) return;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp(), heap0 = GC.GetTotalMemory(false);
-            Run("after " + name);
+            // (Cult of the Lamb's pass ran with the scene left already destroyed: a second one here held up Game Biome Intro's
+            // load for 5.2 s, 2 of them this collection, and let go 217 of 68,635 assets, run 18)
+            if (!PassedEmpty) Run("after " + name);
+            PassedEmpty = false;
+            lastFrame = Clock.FrameCount;   // (SceneLoader.CollectIfGrown takes none for this activation)
+            // (a build collects on its way when memory asks for it: the one after Game Biome Intro's activation let go 2 of
+            // 137 MB for a sixth of a second here, 2.5 s on the console)
+            if (HeapAfterFull != 0 && heap0 - HeapAfterFull < SettleBytes)
+            {
+                Log.Line($"GC after {name}: none, the heap is {heap0 >> 20} MB, {HeapAfterFull >> 20} after the last full one");
+                return;
+            }
             GC.Collect(2, GCCollectionMode.Forced, true, true);
+            HeapAfterFull = GC.GetTotalMemory(false);
             HeapAfterPass = GC.GetTotalMemory(false);
             Log.Line($"GC after {name}: heap {heap0 >> 20} -> {GC.GetTotalMemory(false) >> 20} MB in "
                 + $"{(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; {HeapSplit()}");
@@ -117,12 +148,26 @@ namespace Unity360.Engine
                 + $"pinned {Mb(g.Length > 4 ? g[4].SizeAfterBytes : 0)} MB";
         }
 
+        static bool PassedEmpty;
+
+        /// <summary>The game's loading screen is about to lift (its black still whole): the last moment a collection
+        /// shows as nothing but a longer load. The host's PressureGc takes it, and clears it.</summary>
+        public static bool CoverLifting;
+
         /// <summary>
         /// The game's own Resources.UnloadUnusedAssets right after each load (SceneLoader.loop_cr, the
-        /// hourglass on screen): the pass of this load already did it.
+        /// hourglass on screen): the pass of this load already did it. Cult of the Lamb's comes between its empty scene and
+        /// the one it loads: this load's pass.
         /// </summary>
         public static void Requested()
         {
+            if (emptyScene)
+            {
+                emptyScene = false;
+                PassedEmpty = true;
+                if (!LightHeap() && !Free(PlentyMB)) Run("in the empty scene");
+                return;
+            }
             if (Clock.FrameCount - lastFrame < 1800) return;
             Run("Resources.UnloadUnusedAssets");
         }
@@ -203,8 +248,9 @@ namespace Unity360.Engine
             // Animation data only live animators use stays cached (the rest is read again when needed).
             Animators.RetainLiveData();
 
-            var weak = new WeakReference[cands.Count];
-            for (int i = 0; i < cands.Count; i++) { cands[i].UnloadCandidate = true; weak[i] = new WeakReference(cands[i].Managed); }
+            // (handles, not WeakReference objects: 50,000 to 70,000 of those to allocate, mark, move and finalize a pass)
+            var weak = new System.Runtime.InteropServices.GCHandle[cands.Count];
+            for (int i = 0; i < cands.Count; i++) { cands[i].UnloadCandidate = true; weak[i] = System.Runtime.InteropServices.GCHandle.Alloc(cands[i].Managed, System.Runtime.InteropServices.GCHandleType.Weak); }
             var aside = AssetDb.WeakenBuilt();
             var weakFiles = AssetDb.WeakenFiles();
             var held = LetGo(cands, weak);
@@ -236,7 +282,8 @@ namespace Unity360.Engine
                 released += now;
                 // the records it released leave every list (the registries, the colliders' query index) before the next
                 if (now > 0) { Typed.CleanAll(); Physics.ForgetScene(); Physics3D.ForgetScene(); }
-                if (now < RoundWorth) break;
+                // (a second round frees what the released records held: with memory to spare the load's own collections do)
+                if (now < RoundWorth || Free(OneRoundMB)) break;
             }
             if (traceUnload != null) TraceKept(cands, alive);
             int files = AssetDb.RestoreFiles(weakFiles);   // first: nothing may load a file while the table is empty
@@ -248,13 +295,14 @@ namespace Unity360.Engine
                 if (weak[i].Target is UObject o) { r.Managed = o; if (held.TryGetValue(o, out var h)) ((NComponent)r).TakeBack(h); }
                 else { Objects.Unloaded(r); released++; }
             }
+            for (int i = 0; i < weak.Length; i++) weak[i].Free();
             AssetDb.RestoreBuilt(aside);
             Audio.ReleaseUnloaded();   // the host mixer's copies of clips that went
             Atlases.Prune();
             Released += released;
             Passes++;
             long heap1 = GC.GetTotalMemory(false);
-            HeapAfterPass = GC.GetTotalMemory(false);
+            HeapAfterPass = HeapAfterFull = GC.GetTotalMemory(false);
             Log.Line($"UNLOAD {why}: {released} of {cands.Count} assets let go ({rounds} collections) in {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; "
                 + $"heap {heap0 >> 20} -> {heap1 >> 20} MB, live objects {Objects.LiveCount}; {files} converted files no longer read let go");
         }
@@ -265,7 +313,7 @@ namespace Unity360.Engine
         /// holds one through the collections).
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static ConditionalWeakTable<UObject, object> LetGo(List<NObject> cands, WeakReference[] weak)
+        static ConditionalWeakTable<UObject, object> LetGo(List<NObject> cands, System.Runtime.InteropServices.GCHandle[] weak)
         {
             var held = new ConditionalWeakTable<UObject, object>();
             for (int i = 0; i < cands.Count; i++)

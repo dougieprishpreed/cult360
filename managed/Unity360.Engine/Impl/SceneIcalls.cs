@@ -416,10 +416,13 @@ namespace Unity360.Engine
             if (CollectEveryBytes <= 0) return;
             if (!always && (GC.GetTotalMemory(false) < collectAt || ChobFile.Ample)) return;
             if (AssetUnload.LightHeap()) return;   // a menu's load, or plenty free: nothing worth the pause
+            // the game's empty scene between two: it asks for its unload pass itself a few frames on (run 18: 1.6 s)
+            if (always && AssetUnload.InEmptyScene) { collectAt = GC.GetTotalMemory(false) + CollectEveryBytes; return; }
             // the unload pass of this activation just collected everything (its collections compact too)
             if (always && AssetUnload.LastFrame == Clock.FrameCount) { collectAt = GC.GetTotalMemory(false) + CollectEveryBytes; return; }
             GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
             collectAt = GC.GetTotalMemory(false) + CollectEveryBytes;
+            AssetUnload.HeapAfterFull = GC.GetTotalMemory(false);
         }
 
         /// <summary>Called at the start of a frame: loads requested in an earlier frame complete now.</summary>

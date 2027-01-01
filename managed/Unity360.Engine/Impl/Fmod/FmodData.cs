@@ -456,7 +456,7 @@ namespace Unity360.Engine.Fmod
 
         public static FBank Load(string path, string name)
         {
-            var root = FJson.Parse(File.ReadAllText(path));
+            var root = FJson.Parse(Platform.ReadText(path));
             var b = new FBank { Name = name };
             var ps = FJson.Obj(root, "parameters");
             if (ps != null)
