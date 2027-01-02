@@ -202,6 +202,7 @@ namespace Cult360.Player
                             break;
                         }
                 }
+            TestBot.Wrap();
             if ((Capture.Frames.Count > 0 || Capture.Every > 0) && Capture.Path == null) Capture.Path = System.IO.Path.GetFullPath("work/preview/capture.jsonl");
             // U360_HOST_TRANSFORMS=1: sprites listed as the console lists them (their own vertices and a map,
             // large meshes in strips), for captures of the console's path
@@ -226,7 +227,8 @@ namespace Cult360.Player
             RenderList.RenderersIn3D = true;
             // The lighting decals: drawn by the game only into the colour grade's mask (StencilLighting_MaskEffect), never on screen
             // (Scene3D.GatherShapes takes the balls and the plain pools; the other kinds of pool are still left out).
-            Scene3D.NotDrawn.Add("COTL/StencilLighting_"); Scene3D.NotDrawn.Add("Hidden/BlendModes/DecalSpriteLighting");
+            Scene3D.NotDrawn.Add("COTL/StencilLighting_");
+            if (SceneLook.Off) Scene3D.NotDrawn.Add("Hidden/BlendModes/DecalSpriteLighting");
             // VolumetricFog: every material of it subtracts a _NoiseIntensity above 3 from its noise, so its alpha is 0 on the PC too;
             // the dummy writes no colour; the screen-space cloud shadows and sunlight multiply the whole screen (not run here).
             // Particles blended "overlay" with the screen behind them (the intro's PS_GodRays): ConsoleHost3D.OverlayBlended
@@ -298,9 +300,13 @@ namespace Cult360.Player
             var sw = System.Diagnostics.Stopwatch.StartNew();
             if (console)
             {
+                // An exception no script call caught: logged, the rest of its frame left out, and the game goes on, as Unity's own
+                // loop would (one in a camera's callback ended run 19 at the dashboard). Two seconds of nothing else: stop.
+                int thrown = 0;
                 int rc = ConsoleHost.Play(f =>
                 {
-                    PlayerLoop.Frame(ConsoleHost.Delta);
+                    try { PlayerLoop.Frame(ConsoleHost.Delta); thrown = 0; }
+                    catch (Exception e) when (++thrown <= 60) { if (thrown <= 3) Exceptions.Report(e, null, "the frame"); }
                     return !Icalls.QuitRequested;
                 });
                 Audio.EndCapture();
@@ -448,6 +454,13 @@ namespace Cult360.Player
         /// <summary>Debug report: time scale and every live Animator's state.</summary>
         static void DumpState(int frame)
         {
+            // several at once: --inspect one|another
+            var all = inspect;
+            foreach (var one in (all ?? "").Split('|')) { inspect = one.Length > 0 ? one : null; DumpOne(frame); }
+            inspect = all;
+        }
+        static void DumpOne(int frame)
+        {
             Console.WriteLine($"DUMP frame {frame} scene={Unity360.Engine.Scenes.Active?.Name} timeScale={UnityEngine.Time.timeScale} dt={UnityEngine.Time.deltaTime}");
             // Every live coroutine: owner, iterator, its state number and what it waits on.
             foreach (var c in Coroutines.Live)
@@ -590,6 +603,23 @@ namespace Cult360.Player
                     }
                 return;
             }
+            if (inspect != null && inspect.StartsWith("so:"))
+            {
+                // so:TypeName: every loaded ScriptableObject of that type and its fields
+                string sw = inspect.Substring(3);
+                foreach (var o in Objects.Live())
+                {
+                    if (o.Managed == null || o.Managed.GetType().Name != sw) continue;
+                    var sb = new System.Text.StringBuilder($"  SO {o.Name}:");
+                    foreach (var fi in o.Managed.GetType().GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
+                    {
+                        object v; try { v = fi.GetValue(o.Managed); } catch { v = "?"; }
+                        sb.Append(' ').Append(fi.Name).Append('=').Append(v?.ToString() ?? "null");
+                    }
+                    Console.WriteLine(sb.ToString());
+                }
+                return;
+            }
             if (inspect != null && inspect.StartsWith("comp:"))
             {
                 // comp:TypeName: every live component of that script type and its fields (public and private)
@@ -601,7 +631,8 @@ namespace Cult360.Player
                     foreach (var c in g.Components)
                     {
                         if (c.Managed == null || c.Managed.GetType().Name != want) continue;
-                        var sb = new System.Text.StringBuilder($"  COMP {g.Name} active={g.ActiveInHierarchy}:");
+                        string at = g.Name; for (var pt = g.Transform?.Parent; pt != null; pt = pt.Parent) at = pt.GameObject.Name + "/" + at;
+                        var sb = new System.Text.StringBuilder($"  COMP {at} active={g.ActiveInHierarchy}:");
                         foreach (var fi in c.Managed.GetType().GetFields(anyf))
                         {
                             object v; try { v = fi.GetValue(c.Managed); } catch { v = "?"; }
@@ -628,9 +659,12 @@ namespace Cult360.Player
                     if (path.IndexOf(want, StringComparison.OrdinalIgnoreCase) < 0) continue;
                     foreach (var c in g.Components)
                     {
-                        if (!(c.Managed is UnityEngine.Renderer r)) continue;
-                        Console.WriteLine($"  RENDERER {path} {r.GetType().Name} active={g.ActiveInHierarchy} enabled={c.Enabled} layer={g.Layer} materials={r.sharedMaterials.Length}");
-                        foreach (var m in r.sharedMaterials)
+                        var gr = (c as NBehaviour)?.Managed as UnityEngine.UI.Graphic;
+                        var r = c.Managed as UnityEngine.Renderer;
+                        if (r == null && gr == null) continue;
+                        var shown = r != null ? r.sharedMaterials : new[] { gr.material };
+                        Console.WriteLine($"  RENDERER {path} {(r != null ? r.GetType().Name : gr.GetType().Name)} active={g.ActiveInHierarchy} enabled={c.Enabled} layer={g.Layer} materials={shown.Length}");
+                        foreach (var m in shown)
                         {
                             if (m == null) { Console.WriteLine("    (null material)"); continue; }
                             var ms = MaterialState.Of(m);
@@ -642,6 +676,118 @@ namespace Cult360.Player
                             Console.WriteLine(sb.ToString());
                         }
                     }
+                }
+                return;
+            }
+            if (inspect != null && inspect.StartsWith("layer:"))
+            {
+                // layer:N: every live renderer on that layer: its place, size, axes, shader, material's values and its block's.
+                int want = int.Parse(inspect.Substring(6));
+                string PathOf(NGameObject g) { string p = g.Name; for (var t = g.Transform.Parent; t != null; t = t.Parent) p = t.GameObject.Name + "/" + p; return p; }
+                foreach (var g in Typed.GameObjects)
+                {
+                    if (g.IsAsset || g.Layer != want || !g.ActiveInHierarchy) continue;
+                    foreach (var c in g.Components)
+                    {
+                        if (!(c.Managed is UnityEngine.Renderer r) || !(c is NRenderer nr)) continue;
+                        var w = g.Transform.WorldRef;
+                        var m = r.sharedMaterial;
+                        var sb = new System.Text.StringBuilder($"  LAYER {PathOf(g)} {r.GetType().Name} enabled={c.Enabled} shader={m?.shader?.name} material={m?.name} at=({w.m03:f2},{w.m13:f2},{w.m23:f2}) x=({w.m00:f2},{w.m10:f2},{w.m20:f2}) y=({w.m01:f2},{w.m11:f2},{w.m21:f2}) z=({w.m02:f2},{w.m12:f2},{w.m22:f2})");
+                        void Values(string what, MaterialState ms)
+                        {
+                            if (ms == null) return;
+                            sb.Append(" | ").Append(what).Append(" [").Append(string.Join(" ", ms.Keywords)).Append(']');
+                            foreach (var kv in ms.Textures) if (kv.Value != null) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value.name} {kv.Value.width}x{kv.Value.height}");
+                            foreach (var kv in ms.Vectors) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value}");
+                            foreach (var kv in ms.Floats) sb.Append($" {ShaderProps.Name(kv.Key)}={kv.Value}");
+                        }
+                        if (m != null) Values("material", MaterialState.Of(m));
+                        Values("block", nr.Block);
+                        Console.WriteLine(sb.ToString());
+                    }
+                }
+                return;
+            }
+            if (inspect == "bare")
+            {
+                // Every draw of the frame's scene lists with no picture though its material or sprite may have one: whose it is.
+                foreach (var v in Scene3D.Build())
+                    foreach (var l in new[] { v.Opaque, v.Transparent })
+                        foreach (var d in l)
+                        {
+                            if (d.Texture != null || d.Mesh == null || d.Mesh.Vertices.Length <= 4) continue;
+                            string p = d.Name;
+                            if (d.Renderer != null && Objects.Of(d.Renderer) is NComponent oc && oc.GameObject != null) { p = oc.GameObject.Name; for (var t = oc.GameObject.Transform.Parent; t != null; t = t.Parent) p = t.GameObject.Name + "/" + p; }
+                            var sp = (Objects.Of(d.Renderer) as NSpriteRenderer)?.Sprite;
+                            Console.WriteLine($"  BARE {p}: kind {d.Kind} vertices {d.Mesh.Vertices.Length} shader={d.Mat?.Shader?.name} material={d.Material?.name} sprite={(sp != null ? sp.name + " texture " + (sp.texture != null ? sp.texture.name : "none") : "-")} colour {d.Color}");
+                            if (d.Mat != null)
+                                Console.WriteLine("    " + string.Join(" ", d.Mat.Textures.Where(kv => kv.Value != null).Select(kv => $"{ShaderProps.Name(kv.Key)}={kv.Value.name} {kv.Value.width}x{kv.Value.height} wrap {kv.Value.wrapMode}"))
+                                    + " | " + string.Join(" ", d.Mat.Vectors.Select(kv => $"{ShaderProps.Name(kv.Key)}={kv.Value}")) + " | " + string.Join(" ", d.Mat.Floats.Select(kv => $"{ShaderProps.Name(kv.Key)}={kv.Value}")));
+                        }
+                return;
+            }
+            if (inspect == "paper")
+            {
+                // Every Stylizer (the title's and the white room's paper look): its palettes, pattern, grain and where their texels are.
+                string Tx(UnityEngine.Texture t) { var s = (Objects.Of(t) as NAsset)?.Source; return t == null ? "none" : $"{t.name} {t.width}x{t.height} filter={t.filterMode} wrap={t.wrapMode} [{(s != null ? s.File.Path + " " + s.PathId : "made")}]"; }
+                foreach (var o in Objects.Live())
+                {
+                    if (!(o is NBehaviour nb) || !(nb.Managed is Beffio.Dithering.Stylizer st) || nb.GameObject == null) continue;
+                    var g = st.profile != null ? st.profile.grain : null;
+                    Console.WriteLine($"  PAPER {nb.GameObject.Name} asset={nb.GameObject.IsAsset} active={nb.GameObject.ActiveInHierarchy} enabled={nb.Enabled} intensity={st.EffectIntensity} dither={st.Dither} grain={st.Grain}/{st.Grain_Old}/{st.Grain_New} second={st.UseSecondPalette} lerp={st.LerpPalette} mask={st.UseColorMask}");
+                    if (st.Palette != null) Console.WriteLine($"    palette {st.Palette.name} count={st.Palette.MixedColorCount} {Tx(st.Palette.Texture)}");
+                    if (st.Palette2 != null) Console.WriteLine($"    palette2 {st.Palette2.name} count={st.Palette2.MixedColorCount} {Tx(st.Palette2.Texture)}");
+                    if (st.Pattern != null) Console.WriteLine($"    pattern {st.Pattern.name} {Tx(st.Pattern.Texture)}");
+                    if (g != null) Console.WriteLine($"    grain {st.profile.name} enabled={g.enabled} colored={g.settings.colored} intensity={g.settings.intensity} size={g.settings.size} luminance={g.settings.luminanceContribution} animated={g.settings.animated}");
+                }
+                return;
+            }
+            if (inspect == "wind")
+            {
+                // Every sprite whose shader moves its vertices: its sprite's second textures (the wind map), place and size.
+                var told = new HashSet<string>();
+                foreach (var o in Objects.Live())
+                {
+                    if (!(o is NSpriteRenderer sr) || sr.Destroyed || sr.GameObject == null || sr.GameObject.IsAsset || !sr.GameObject.ActiveInHierarchy || sr.Sprite == null || sr.Materials.Length == 0) continue;
+                    var wms = MaterialState.Of(sr.Materials[0]);
+                    if (wms == null || !wms.Keywords.Contains("_ANIMATEVERTEX_ON")) continue;
+                    var ns = Objects.Of(sr.Sprite) as NAsset; var info = Sprites.Of(sr.Sprite);
+                    if (!told.Add(info.Name + sr.Materials[0].name)) continue;
+                    string second = "";
+                    if (ns?.Source != null)
+                        foreach (var s2 in Tree.List(Tree.Get(ns.Source.Tree, "m_RD"), "secondaryTextures")) second += " own:" + Tree.Str(s2, "name") + "=" + Tree.Ptr(s2, "texture").PathId;
+                    if (info.IncludedAtlas != null && (Objects.Of(info.IncludedAtlas) as NAsset)?.Source is ChobObject ac)
+                    {
+                        foreach (var e in Tree.List(ac.Tree, "m_RenderDataMap"))
+                        {
+                            var sec = Tree.List(Tree.Get(e, "second"), "secondaryTextures");
+                            if (sec.Count == 0 && e is System.Collections.Generic.List<object> le && le.Count > 1) sec = Tree.List(le[1], "secondaryTextures");
+                            if (sec.Count > 0) { second += $" atlas {ac.File.Path} {ac.PathId}: {sec.Count} " + Tree.Str(sec[0], "name") + "=" + Tree.Ptr(sec[0], "texture").PathId; break; }
+                        }
+                    }
+                    var w = sr.GameObject.Transform.LocalToWorld; var bx = info.LocalBounds;
+                    Console.WriteLine($"  WIND {sr.Name} sprite={info.Name} material={sr.Materials[0].name} box=({bx.x:0.00},{bx.y:0.00})..({bx.z:0.00},{bx.w:0.00}) verts={info.Vertices.Length} at=({w.m03:0.0},{w.m13:0.0},{w.m23:0.0}) x=({w.m00:0.00},{w.m10:0.00},{w.m20:0.00}) y=({w.m01:0.00},{w.m11:0.00},{w.m21:0.00}) atlas={(info.IncludedAtlas != null)} second:{second}");
+                }
+                return;
+            }
+            if (inspect != null && inspect.StartsWith("key:"))
+            {
+                // key:NAME: every loaded texture whose name has NAME in it, with its key in the console's texture pack.
+                foreach (var o in Objects.Live())
+                    if (o is NAsset na && na.Source != null && na.Managed is UnityEngine.Texture kt && kt.name.Contains(inspect.Substring(4), StringComparison.Ordinal))
+                        Console.WriteLine($"  KEY {kt.name} {kt.width}x{kt.height} filter={kt.filterMode} wrap={kt.wrapMode} {na.Source.File.Path} {na.Source.PathId}");
+                return;
+            }
+            if (inspect == "casters")
+            {
+                // Every live renderer that casts a shadow, by shader and size; the big ones and the moving ones by name.
+                string PathOf(NGameObject g) { string p = g.Name; for (var t = g.Transform.Parent; t != null; t = t.Parent) p = t.GameObject.Name + "/" + p; return p; }
+                foreach (var o in Objects.Live())
+                {
+                    if (!(o is NRenderer nr) || nr.GameObject == null || nr.GameObject.IsAsset || !nr.GameObject.ActiveInHierarchy || !nr.Enabled || nr.CastShadows == 0) continue;
+                    var b = ((UnityEngine.Renderer)nr.Managed).bounds;
+                    var m = nr.Materials.Length > 0 ? nr.Materials[0] : null;
+                    Console.WriteLine($"  CASTER {nr.CastShadows} {nr.Managed.GetType().Name} layer={nr.GameObject.Layer} at=({b.center.x:f1},{b.center.y:f1},{b.center.z:f1}) size=({b.size.x:f1},{b.size.y:f1},{b.size.z:f1}) shader={m?.shader?.name} material={m?.name} {PathOf(nr.GameObject)}");
                 }
                 return;
             }
@@ -709,7 +855,7 @@ namespace Cult360.Player
                     if (!(o is NLight l) || l.GameObject == null || l.GameObject.IsAsset) continue;
                     var scripts = new List<string>();
                     foreach (var c in l.GameObject.Components) if (c is NBehaviour nb && nb.Managed != null) scripts.Add(nb.Managed.GetType().Name);
-                    Console.WriteLine($"  LIGHT {PathOf(l.GameObject)} active={l.GameObject.ActiveInHierarchy} enabled={l.Enabled} type={l.Type} color={l.Color} intensity={l.Intensity} range={l.Range} spot={l.SpotAngle} mask=0x{l.CullingMask:x} pos={l.GameObject.Transform.Position} [{string.Join(",", scripts)}]");
+                    Console.WriteLine($"  LIGHT {PathOf(l.GameObject)} active={l.GameObject.ActiveInHierarchy} enabled={l.Enabled} type={l.Type} color={l.Color} intensity={l.Intensity} shadows={l.Shadows} strength={l.ShadowStrength} towards={l.GameObject.Transform.Rotation * UnityEngine.Vector3.forward} range={l.Range} spot={l.SpotAngle} mask=0x{l.CullingMask:x} pos={l.GameObject.Transform.Position} [{string.Join(",", scripts)}]");
                 }
                 Console.WriteLine($"  AMBIENT {Scene3D.Ambient} fog={Scene3D.FogOn} {Scene3D.FogMode} {Scene3D.FogStart}-{Scene3D.FogEnd} density={Scene3D.FogDensity} color={Scene3D.FogColor}");
                 return;

@@ -123,6 +123,8 @@ namespace Cult360.Player
         static readonly Dictionary<RenderTexture, float[]> frameTargets = new Dictionary<RenderTexture, float[]>(ReferenceEqualityComparer.Instance as IEqualityComparer<RenderTexture>);
         static readonly bool traceItems = Environment.GetEnvironmentVariable("U360_PREVIEW_ITEMS") == "1";
         static readonly string traceCam = Environment.GetEnvironmentVariable("U360_PREVIEW_CAMERA");
+        // (its light shapes are gathered too, which only the console host asks for)
+        static readonly bool GradeTraced = traceCam != null && (Scene3D.Graded = c => c.Name == traceCam) != null;
         static int cw, ch;
 
         public static void Write(int frame)
@@ -180,8 +182,8 @@ namespace Cult360.Player
                     if (ReferenceEquals(rv.Camera, v.Camera))
                         foreach (var it in rv.Items) if (it.Kind == "videonear") RasterItem(it, fullW, fullH);
                 if (traceCam != null && v.Camera.Name == traceCam)
-                    foreach (var d in v.Opaque.Concat(v.Transparent))
-                        Console.WriteLine($"PREVIEW    draw {d.Name} kind={d.Kind} indices={(d.Triangles != null ? d.Triangles.Length : d.Mesh != null && d.SubMesh < d.Mesh.SubMeshes.Count ? d.Mesh.SubMeshes[d.SubMesh].Length : 0)} queue={d.Queue} shader={(d.Mat?.Shader != null ? Objects.Of(d.Mat.Shader)?.Name : "-")} tex={d.Texture?.name} color={d.Color} kw={string.Join(" ", d.Mat?.Keywords ?? new List<string>())} at={(Vector3)d.World.GetColumn(3)} seq={d.Sequence}");
+                    foreach (var d in v.Opaque.Concat(v.Transparent).Concat(v.Shapes))
+                        Console.WriteLine($"PREVIEW    draw {d.Name} kind={d.Kind} indices={(d.Triangles != null ? d.Triangles.Length : d.Mesh != null && d.SubMesh < d.Mesh.SubMeshes.Count ? d.Mesh.SubMeshes[d.SubMesh].Length : 0)} queue={d.Queue} shader={(d.Mat?.Shader != null ? Objects.Of(d.Mat.Shader)?.Name : "-")} tex={d.Texture?.name} color={d.Color} kw={string.Join(" ", d.Mat?.Keywords ?? new List<string>())} at={(Vector3)d.World.GetColumn(3)} seq={d.Sequence} fill={d.Fill} size={d.World.GetColumn(0).magnitude:0.00}");
                 if (Environment.GetEnvironmentVariable("U360_TRACE_DRAWS") == "1")
                 {
                     // U360_TRACE_DRAWS=1: what each camera draws, grouped (the draw counts of a view)

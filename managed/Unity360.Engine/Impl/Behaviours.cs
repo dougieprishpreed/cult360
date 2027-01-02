@@ -15,6 +15,12 @@ namespace Unity360.Engine
     {
         public MessageSet Messages;
         public bool Awoken, Started, StartQueued;
+        /// <summary>
+        /// Between its OnEnable and its OnDisable: each is sent only when this changes, as Unity's own flag pairs them. A
+        /// script enabled by another's Awake in the same activation had OnEnable twice (TrailPicker, AraTrail): the trail's
+        /// second Camera.onPreCull stayed after its OnDisable and threw at the first room change (run 19).
+        /// </summary>
+        public bool Added;
         /// <summary>PlayerLoop.OffScreen: -1 not known yet, 0 always updated, 1 a world-space text's TextAnimator (OffCr its renderer).</summary>
         internal int OffKind = -1;
         internal NCanvasRenderer OffCr;
@@ -462,11 +468,23 @@ namespace Unity360.Engine
                 Send(b, b.Messages.Awake);
                 if (b.Destroyed || !b.GameObject.ActiveInHierarchy) return;
             }
-            if (b.Enabled)
-            {
-                Send(b, b.Messages.OnEnable);
-                QueueStart(b);
-            }
+            if (b.Enabled) Enable(b);
+        }
+
+        static void Enable(NBehaviour b)
+        {
+            if (b.Added) return;
+            b.Added = true;
+            Send(b, b.Messages.OnEnable);
+            if (b.Added) QueueStart(b);
+        }
+
+        /// <summary>OnDisable, when its OnEnable was sent (the object going inactive, the script switched off or destroyed).</summary>
+        public static void Disable(NBehaviour b)
+        {
+            if (!b.Added) return;
+            b.Added = false;
+            Send(b, b.Messages.OnDisable);
         }
 
         public static void QueueStart(NBehaviour b)
@@ -483,11 +501,9 @@ namespace Unity360.Engine
             if (!b.GameObject.ActiveInHierarchy) return;
             if (value)
             {
-                if (!b.Awoken) { Activate(b); return; }
-                Send(b, b.Messages.OnEnable);
-                QueueStart(b);
+                if (!b.Awoken) Activate(b); else Enable(b);
             }
-            else Send(b, b.Messages.OnDisable);
+            else Disable(b);
         }
 
         public static void Invoke(NBehaviour b, string method, float time, float repeat)

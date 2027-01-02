@@ -441,7 +441,7 @@ int u360_plat_pad(int index, u360_pad* out) {
  * (tools comparing two ways of writing it, such as ConsoleHost's U360_DRAW=managed). */
 static FILE* dump_file;
 static FILE* dump_keys;   /* <file>.keys: "id key" for each texture as the platform got it */
-static long dump_every;
+static long dump_every, dump_from, dump_to = 0x7fffffff;   /* (U360_DUMP_FROM, U360_DUMP_TO: the frames between) */
 static FILE* dump_px;     /* <file>.px: the runtime textures' pixels (fonts, videos) the dumped frames draw, as last given:
                            * "frame id width height" u32 each, then RGBA */
 static struct { unsigned char* px; int w, h, fresh; } dump_tex[TRACE_IDS];
@@ -496,8 +496,8 @@ static void dump_frame(const u360_frame* f) {
             fwrite(o, 160, f->items[i].count, dump_file);
             free(o);
         }
-    for (i = 0; i < f->item_count; i++) {
-        int id = f->items[i].texture;
+    for (i = 0; i < f->item_count + 3 * f->fx_count; i++) {   /* the items' textures and their effects' (the paper's tile) */
+        int id = i < f->item_count ? f->items[i].texture : f->fx[(i - f->item_count) / 3].textures[(i - f->item_count) % 3];
         if (id >= 0 && id < TRACE_IDS && dump_px && dump_tex[id].fresh) {
             unsigned ph[4];
             ph[0] = (unsigned)frame_no; ph[1] = (unsigned)id; ph[2] = (unsigned)dump_tex[id].w; ph[3] = (unsigned)dump_tex[id].h;
@@ -712,7 +712,7 @@ void u360_plat_draw(const u360_frame* f) {
                 for (v = 0; v < f->view_count; v++)
                     for (i = f->views[v].first_item; i < f->views[v].first_item + f->views[v].items && i < f->item_count; i++) {
                         const u360_item* it = &f->items[i];
-                        if (it->mode < 40 || it->mode > 65 || it->mode == 51 || it->mode == 52 || it->mode == 60 || it->mesh) continue;
+                        if (it->mode < 40 || it->mode > 72 || it->mode == 66 || it->mode == 68 || it->mode == 69 || it->mode == 51 || it->mode == 52 || it->mode == 60 || it->mesh) continue;
                         if (it->first + it->count > f->vertex3d_count || it->count == 0) continue;
                         {
                             const u360_vertex3d* q = &f->vertices3d[it->first];
@@ -723,7 +723,7 @@ void u360_plat_draw(const u360_frame* f) {
                     }
         }
     }
-    if (dump_file && dump_every > 0 && frame_no % dump_every == 0) dump_frame(f);
+    if (dump_file && dump_every > 0 && frame_no % dump_every == 0 && (long)frame_no >= dump_from && (long)frame_no <= dump_to) dump_frame(f);
     {
         unsigned drawn[64], nd = 0, cur = 0, k;
         int open = 0;
@@ -745,7 +745,7 @@ void u360_plat_draw(const u360_frame* f) {
         if (view->first_item + view->items > f->item_count) { bad_lists++; return; }
         for (i = view->first_item; i < view->first_item + view->items; i++) {
             const u360_item* it = &f->items[i];
-            if (((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 56 && it->mode <= 62 && it->mode != 60)) && it->mesh) {   /* a GPU mesh draw: its index range and blocks */
+            if (((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 56 && it->mode <= 62 && it->mode != 60) || it->mode == 67) && it->mesh) {   /* a GPU mesh draw: its index range and blocks */
                 const u360_mesh3d* m = u360_mesh3d_at(it->mesh - 1);
                 if (!m || it->count % 3 != 0 || it->first + it->count > m->ni || it->block >= f->block3d_count || it->env >= f->env3d_count) {
                     bad_lists++;
@@ -755,8 +755,8 @@ void u360_plat_draw(const u360_frame* f) {
                 draw_meshes3d++;
                 continue;
             }
-            if (it->mode >= 52 && it->mode <= 54 && it->block >= f->fx_count) { bad_lists++; return; }
-            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 53 && it->mode <= 55) || (it->mode >= 63 && it->mode <= 65)) {   /* 3D items index the clip-space vertices */
+            if (((it->mode >= 52 && it->mode <= 54) || it->mode == 66 || it->mode == 68 || it->mode == 69) && it->block >= f->fx_count) { bad_lists++; return; }
+            if ((it->mode >= 40 && it->mode <= 48) || it->mode == 50 || (it->mode >= 53 && it->mode <= 55) || (it->mode >= 63 && it->mode <= 65) || (it->mode >= 70 && it->mode <= 72) || it->mode == 74 || it->mode == 75) {   /* 3D items index the clip-space vertices */
                 if (it->count % 3 != 0 || it->first + it->count > f->vertex3d_count) { bad_lists++; return; }
                 draw_items++;
                 draw_vertices3d += it->count;
@@ -1054,6 +1054,8 @@ int main(int argc, char** argv) {
         if (colon && colon > path + 1) {
             *colon = 0;
             dump_every = atol(colon + 1);
+            if (getenv("U360_DUMP_FROM")) dump_from = atol(getenv("U360_DUMP_FROM"));
+            if (getenv("U360_DUMP_TO")) dump_to = atol(getenv("U360_DUMP_TO"));
             dump_file = fopen(path, "wb");
             {
                 static char kp[1100];

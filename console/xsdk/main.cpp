@@ -380,7 +380,10 @@ const VkDeviceSize VERTEX3D_RING_GPU = 3 * 512 * 1024;
 // 3-6 MB: the heap 2 MB (a full heap starts over), 512 KB a frame for changing meshes, 256 KB of constants (1,000 draws).
 const VkDeviceSize MESH_HEAP = 2 * 1024 * 1024;
 const VkDeviceSize DYN_RING = 512 * 1024;
-const VkDeviceSize UBO_RING = 256 * 1024;
+// Run 19 (build 52): Cult's first room draws 1,100 meshes looking down the bridge, and its next ones 1,600. What came last
+// was left out, the lamps in the light mask and the nearest grass: torches went dark and grass flickered as the view moved
+// (1,018 meshes a frame, the 256 KB full). Now the start alone: constants_room makes it as large as a frame needs.
+const VkDeviceSize UBO_RING = 256 * 1024, UBO_RING_MOST = 4 * 1024 * 1024;
 const unsigned MESH_STRIDE = 36;   // pos 3 floats, normal 3, uv 2, colour 4 bytes
 // Evict least recently used textures above this: the XEX image is ~100 MB and
 // the player's linear memory reaches ~220 MB in a level, of 512 MB. A new
@@ -472,14 +475,16 @@ const size_t LOAD_ARENA = 8u << 20;
 
 // 3D items: modes 40-48, and 50 (opaque or cut out, depth tested, not written: PS1Shader's _ZWrite 0, the alarm siren);
 // their pipelines' index (9 for mode 50), -1 for other items
-static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m >= 53 && m <= 59 ? (int)m - 43 : m >= 61 && m <= 65 ? (int)m - 44 : -1; }
+static inline int mode3d(unsigned m) { return m >= 40 && m <= 48 ? (int)m - 40 : m == 50 ? 9 : m >= 53 && m <= 59 ? (int)m - 43 : m >= 61 && m <= 65 ? (int)m - 44 : m == 67 ? 22 : (m >= 70 && m <= 72) || m == 74 || m == 75 ? (int)m - 47 : -1; }
 // (56-59, the scene program: 13-16; the light shapes 61-65: 17-21; made when first drawn, scene3d)
 // Whether a 3D item writes depth: the next camera's depth clear is needed after it
 static inline bool writes_depth(unsigned m) { return m == 40 || m == 42 || m == 45 || m == 47 || m == 56 || m == 59; }
 // (53 and 54, the game's particle shader in the scene: 10 and 11, their pipelines made when first drawn, particle3d)
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_PREMULTEX, MODE_PREMULGAMMA, MODE_LIGHTRAY,
-       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_PARTICLE, MODE_PARTICLEPOLAR, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
-       MODE_GRAIN, MODE_BLUR7A, MODE_GRADE, MODES };
+       MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_LOGO, MODE_PARTICLE, MODE_PARTICLEPOLAR, MODE_LINES, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
+       MODE_GRAIN, MODE_BLUR7A, MODE_GRADE, MODE_ROOM, MODE_PAPER, MODE_UIUBER, MODE_GOOP, MODE_TRAIL, MODES };
+// Items with a u360_fx: four textures, twenty-eight floats (particle_layout_)
+static inline bool mode_fx(int m) { return m == MODE_PARTICLE || m == MODE_PARTICLEPOLAR || m == MODE_LINES || m == MODE_ROOM || m == MODE_PAPER; }
 // The effects (items' modes 8-17, Unity360.Engine's Effects): a second
 // texture and twelve floats; the blits (from MODE_COPY) replace their target.
 const int FIRST_FX = MODE_KNIGHT, FIRST_BLIT = MODE_COPY;
@@ -908,10 +913,21 @@ private:
     VkPipelineLayout pipe_layout_;
     VkPipelineLayout ray_layout_;   // the light ray: three textures, its floats for the fragment stage
     VkPipelineLayout particle_layout_;   // the particle shader: four textures, twenty-eight floats (u360_fx)
-    VkPipeline particle3d_[2][2];        // [polar noises][writing depth]
+    VkPipeline particle3d_[4][2];        // [polar noises; 2 goop.frag; 3 trail.frag][writing depth; trail.frag: whatever is nearer]
     VkPipeline particle3d(int polar, int zwrite);
-    VkPipeline scene_pipes_[9][2][3] = {};   // [mode - 56, 61-65 from 4][the long fragment][culled: none, counter-clockwise, clockwise]
-    VkShaderModule scene_vert_ = VK_NULL_HANDLE, volume_vert_ = VK_NULL_HANDLE, scene_frags_[5] = {};   // scene, scenelong, volume, lightpool, overlaid
+    VkPipeline scene_pipes_[16][2][3] = {};   // [mode - 56, 61-65 from 4][the long fragment][culled: none, counter-clockwise, clockwise]
+    VkShaderModule scene_vert_ = VK_NULL_HANDLE, volume_vert_ = VK_NULL_HANDLE, shadow_vert_ = VK_NULL_HANDLE, scene_frags_[12] = {};   // scene, scenelong, volume, lightpool, overlaid, shadow
+    // The depth a graded view's pass leaves to be read (view clear bit 8; mode 66): an image of its own, 3.7 MB, made when
+    // a room with lights and shadows by place is first drawn; the other targets' depth stays in eDRAM and has no memory.
+    Tex room_depth_;
+    VkImageView room_depth_view_ = VK_NULL_HANDLE;   // both parts, for the framebuffer (room_depth_.view: the depth alone)
+    VkRenderPass room_pass_ = VK_NULL_HANDLE;
+    VkFramebuffer room_fb_ = VK_NULL_HANDLE;
+    VkImageView room_fb_of_ = VK_NULL_HANDLE;   // the target's view room_fb_ was made with
+    bool room_ready_ = false;     // this frame's depth is there
+    unsigned room_retry_ = 0;     // no memory for it before this frame
+    bool make_room_depth();
+    VkFramebuffer room_framebuffer(Target& t);
     VkPipeline scene3d(unsigned mode, int longer, int drop);
     std::vector<unsigned> short_targets_;   // render textures this frame's draws left something out of (a texture not loaded yet)
     bool bind_fx(VkCommandBuffer cmd, const u360_frame* f, const u360_item& it, VkDescriptorSet tset);
@@ -941,7 +957,11 @@ private:
     };
     std::vector<MeshRes> mesh_res_;
     std::vector<int> env_at_;   // this frame: each env block's offset in the uniform ring (-1 not written yet)
+    std::vector<int> block_at_;   // and each draw block's (a caster's second draw has the first one's)
     std::vector<unsigned char> mesh_scratch_;
+    VkDeviceSize ubo_ring_ = UBO_RING;   // a frame's part of ubo_buf_
+    void constants_room(const u360_frame* f);
+    void point_constants();
     bool gpu_meshes_ = false, dyn_full_logged_ = false, ubo_full_logged_ = false, heap_full_logged_ = false;
     VkBuffer mesh_buf_ = VK_NULL_HANDLE, dyn_buf_ = VK_NULL_HANDLE, ubo_buf_ = VK_NULL_HANDLE;
     VkDeviceMemory mesh_mem_ = VK_NULL_HANDLE, dyn_mem_ = VK_NULL_HANDLE, ubo_mem_ = VK_NULL_HANDLE;
@@ -1276,6 +1296,12 @@ bool Renderer::init() {
     rpi.dependencyCount = 2;
     rpi.pDependencies = dep;
     if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &rt_pass_), "vkCreateRenderPass (render texture)")) return false;
+    // the same, its depth left to be read too (room_depth_)
+    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &room_pass_), "vkCreateRenderPass (depth to read)")) room_pass_ = VK_NULL_HANDLE;
+    att[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     a.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &rt_pass_load_), "vkCreateRenderPass (render texture again)")) return false;
@@ -1440,6 +1466,12 @@ bool Renderer::init() {
     frags_[MODE_GRAIN] = module(filmgrain_frag_spirv, FILMGRAIN_FRAG_SPIRV_BYTES);
     frags_[MODE_BLUR7A] = module(blur7a_frag_spirv, BLUR7A_FRAG_SPIRV_BYTES);
     frags_[MODE_GRADE] = module(grade_frag_spirv, GRADE_FRAG_SPIRV_BYTES);   // mode 60: the game's colour grade
+    frags_[MODE_ROOM] = module(room_frag_spirv, ROOM_FRAG_SPIRV_BYTES);      // mode 66: the same with the room's lights and shadows by place
+    frags_[MODE_PAPER] = module(paper_frag_spirv, PAPER_FRAG_SPIRV_BYTES);   // mode 68: the game's paper look (Stylizer)
+    frags_[MODE_LINES] = module(uilines_frag_spirv, UILINES_FRAG_SPIRV_BYTES);   // mode 69: UI/UI_WorldPosTexture_Lines
+    frags_[MODE_UIUBER] = module(uiuber_frag_spirv, UIUBER_FRAG_SPIRV_BYTES);   // mode 73: UI_UberShader
+    frags_[MODE_GOOP] = module(goop_frag_spirv, GOOP_FRAG_SPIRV_BYTES);   // modes 53 and 54 whose values say so: Watercolor/Watercolor-Sprite
+    frags_[MODE_TRAIL] = module(trail_frag_spirv, TRAIL_FRAG_SPIRV_BYTES);   // the same: COTL/FX_Trail_A
     pass_frags_[PF_SPRITE] = frags_[MODE_SPRITE];
     pass_frags_[PF_INV] = module(am_inv_frag_spirv, AM_INV_FRAG_SPIRV_BYTES);
     pass_frags_[PF_STRAIGHT] = module(am_straight_frag_spirv, AM_STRAIGHT_FRAG_SPIRV_BYTES);
@@ -1515,7 +1547,7 @@ VkPipeline Renderer::pipeline(int mode, int stencil) {
     return pipes_[mode][stencil];
 }
 VkPipelineLayout Renderer::layout_of(int mode) const {
-    return mode == MODE_LIGHTRAY ? ray_layout_ : mode == MODE_PARTICLE || mode == MODE_PARTICLEPOLAR ? particle_layout_
+    return mode == MODE_LIGHTRAY ? ray_layout_ : mode_fx(mode) ? particle_layout_
          : mode >= FIRST_FX ? fx_layout_ : pipe_layout_;
 }
 
@@ -1533,19 +1565,32 @@ VkPipeline Renderer::ui_pipeline(int mode, unsigned uistencil) {
 
 VkPipeline Renderer::particle3d(int polar, int zwrite) {
     VkPipeline& p = particle3d_[polar][zwrite];
-    if (!p) p = make_pipeline3d(frags_[polar ? MODE_PARTICLEPOLAR : MODE_PARTICLE], zwrite ? 5 : 1, false, VK_NULL_HANDLE, 0, particle_layout_);
+    if (!p) p = make_pipeline3d(frags_[polar == 3 ? MODE_TRAIL : polar == 2 ? MODE_GOOP : polar ? MODE_PARTICLEPOLAR : MODE_PARTICLE], !zwrite ? 1 : polar == 3 ? 19 : 5, false, VK_NULL_HANDLE, 0, particle_layout_);
     return p;
 }
 
 // The scene program's pipelines and the light shapes', made when first drawn: 56 opaque or cut out, 57 that without depth
 // writes, 58 blended, 59 that writing depth; 61 a lamp's glow added on, 62 it in the light mask (the target's alpha), 63 a
-// pool of light in it, 64 the mask emptied, 65 particles overlaid on the picture (63-65 from u360_vertex3d).
+// pool of light in it, 64 the mask emptied, 65 particles overlaid on the picture (63-65 from u360_vertex3d), 67 what casts a
+// shadow into the ground's map.
 VkPipeline Renderer::scene3d(unsigned mode, int longer, int drop) {
-    int k = mode >= 61 ? (int)mode - 57 : (int)mode - 56;
-    if (k < 0 || k > 8) return VK_NULL_HANDLE;
+    int k = mode >= 70 ? (int)mode - 60 : mode == 67 ? 9 : mode >= 61 ? (int)mode - 57 : (int)mode - 56;
+    if (k < 0 || k > 15) return VK_NULL_HANDLE;
     if (k > 3) longer = 0;
     VkPipeline& p = scene_pipes_[k][longer][drop];
     if (p) return p;
+    if (k == 9) {
+        if (!mesh_layout_) return VK_NULL_HANDLE;
+        if (!shadow_vert_) shadow_vert_ = module(u360_shadow_vert_spirv, U360_SHADOW_VERT_SPIRV_BYTES);
+        if (!scene_frags_[5]) scene_frags_[5] = module(shadow_frag_spirv, SHADOW_FRAG_SPIRV_BYTES);
+        return p = make_pipeline3d(scene_frags_[5], 14, true, shadow_vert_, 0);
+    }
+    if (k > 9) {   // a light's glow on the ground: blended 2 x source x picture, the last added; over whatever stands there
+        VkShaderModule& fr = scene_frags_[k > 12 ? 9 : k - 4];
+        if (!fr) fr = k == 10 ? module(decal_frag_spirv, DECAL_FRAG_SPIRV_BYTES) : k == 11 ? module(decalhard_frag_spirv, DECALHARD_FRAG_SPIRV_BYTES)
+                    : k == 12 ? module(decaladd_frag_spirv, DECALADD_FRAG_SPIRV_BYTES) : module(flame_frag_spirv, FLAME_FRAG_SPIRV_BYTES);
+        return p = make_pipeline3d(fr, k == 12 ? 16 : k < 12 ? 15 : k == 14 ? 18 : 17);   // 14 and 15 (modes 74, 75): the title's flames
+    }
     if (k > 5) {
         static const int kinds[3] = { 11, 12, 13 };
         VkShaderModule& fr = scene_frags_[k == 8 ? 4 : 3];
@@ -1565,14 +1610,22 @@ VkPipeline Renderer::scene3d(unsigned mode, int longer, int drop) {
     return p = make_pipeline3d(fr, kinds[k], true, scene_vert_, drop);
 }
 
-// The particle shader's textures (its own, the gradient held at its ends, the two noises repeating) and values.
+// The particle shader's textures (its own, the gradient held at its ends, the two noises repeating) and values; for the
+// other programs with a u360_fx, each texture as it is read there (variant_set: 1 nearest, 2 and 4 repeating).
 bool Renderer::bind_fx(VkCommandBuffer cmd, const u360_frame* f, const u360_item& it, VkDescriptorSet tset) {
     if (!f->fx || it.block >= f->fx_count) return false;
     const u360_fx& x = f->fx[it.block];
     VkDescriptorSet sets[4] = { tset, white_.set, white_.set, white_.set };
+    static const unsigned char how[4][3] = { { 0, 6, 6 }, { 0, 1, 0 }, { 1, 1, 7 }, { 6, 6, 0 } };   // particles; 66, 68, 69
+    const unsigned char* h = how[it.mode == 66 ? 1 : it.mode == 68 ? 2 : it.mode == 69 ? 3 : 0];
     for (int k = 0; k < 3; ++k) {
+        if (x.textures[k] == U360_ITS_DEPTH) {
+            if (!room_ready_) return false;
+            sets[1 + k] = room_depth_.set;
+            continue;
+        }
         Tex* t = x.textures[k] >= 0 ? sampled(x.textures[k]) : NULL;
-        if (t && t->image) sets[1 + k] = k == 0 ? t->set : variant_set(t, 6);
+        if (t && t->image) sets[1 + k] = h[k] ? variant_set(t, h[k]) : t->set;
         else if (x.textures[k] >= 0) return false;   // not loaded yet: not drawn, rather than white
     }
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particle_layout_, 0, 4, sets, 0, NULL);
@@ -1794,22 +1847,32 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
     memset(&ba, 0, sizeof(ba));
     ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     ba.colorBlendOp = ba.alphaBlendOp = VK_BLEND_OP_ADD;
-    if (kind == 1 || kind == 5 || kind == 8) {
+    if (kind == 1 || kind == 5 || kind == 8 || kind == 19) {
         ba.blendEnable = VK_TRUE;
         ba.srcColorBlendFactor = ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         ba.dstColorBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    } else if (kind == 3) {
+    } else if (kind == 3 || kind == 16) {
         ba.blendEnable = VK_TRUE;
         ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
         ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    } else if (kind == 13) {   // 2 x the source x the picture, its alpha kept (mode 65)
+    } else if (kind == 13 || kind == 15) {   // 2 x the source x the picture, its alpha kept (mode 65)
         ba.blendEnable = VK_TRUE;
         ba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
         ba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
         ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else if (kind == 18) {   // the source less the picture, green and blue (mode 74)
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = ba.dstColorBlendFactor = ba.srcAlphaBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = ba.alphaBlendOp = VK_BLEND_OP_SUBTRACT;
+        ba.colorWriteMask = VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    } else if (kind == 14) {   // into the ground's map: the highest (mode 67)
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = ba.dstColorBlendFactor = ba.srcAlphaBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = ba.alphaBlendOp = VK_BLEND_OP_MAX;
+        ba.colorWriteMask = VK_COLOR_COMPONENT_G_BIT;
     } else if (kind == 10 || kind == 11) {   // into the light mask: alpha added to alpha (modes 62 and 63)
         ba.blendEnable = VK_TRUE;
         ba.srcColorBlendFactor = ba.dstColorBlendFactor = ba.srcAlphaBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1817,6 +1880,7 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
     } else {
         ba.blendEnable = VK_FALSE;
         if (kind == 12) ba.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;   // mode 64
+        if (kind == 17) ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT;   // mode 75
     }
     VkPipelineColorBlendStateCreateInfo cb;
     memset(&cb, 0, sizeof(cb));
@@ -1828,7 +1892,7 @@ VkPipeline Renderer::make_pipeline3d(VkShaderModule frag, int kind, bool gpu, Vk
     dss.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     dss.depthTestEnable = VK_TRUE;
     dss.depthWriteEnable = (kind == 0 || kind == 2 || kind == 5) ? VK_TRUE : VK_FALSE;
-    dss.depthCompareOp = kind == 11 || kind == 12 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
+    dss.depthCompareOp = kind == 11 || kind == 12 || (kind >= 14 && kind <= 16) || kind == 19 ? VK_COMPARE_OP_ALWAYS : VK_COMPARE_OP_LESS_OR_EQUAL;
     if (kind == 7 || kind == 8) {
         // Quick Outline (CloverPit's hover outline, OutlineAll): the mask sets the stencil to 1 over the object with depth
         // ignored and no colour; the fill draws where it is not 1, depth ignored (ZTest Always)
@@ -1995,22 +2059,7 @@ bool Renderer::init_meshes() {
     mesh_map_ = (unsigned char*)map;
     if (!make_buffer(&dyn_buf_, &dyn_mem_, &map, DYN_RING * FRAMES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
     dyn_map_ = (unsigned char*)map;
-    VkDescriptorBufferInfo bi[2];
-    VkWriteDescriptorSet wd[2];
-    memset(bi, 0, sizeof(bi));
-    memset(wd, 0, sizeof(wd));
-    for (int k = 0; k < 2; ++k) {
-        bi[k].buffer = ubo_buf_;
-        bi[k].offset = 0;
-        bi[k].range = k == 0 ? U360_BLOCK3D * sizeof(float) : U360_ENV3D * sizeof(float);
-        wd[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wd[k].dstSet = sets[k];
-        wd[k].dstBinding = 0;
-        wd[k].descriptorCount = 1;
-        wd[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        wd[k].pBufferInfo = &bi[k];
-    }
-    vkUpdateDescriptorSets(dev_, 2, wd, 0, NULL);
+    point_constants();
     VkDescriptorSetLayout three[3] = { set_layout_, ubo_layout_, ubo_layout_ };
     VkPushConstantRange push;
     push.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
@@ -2050,6 +2099,56 @@ bool Renderer::init_meshes() {
     logf("vk: meshes drawn from GPU copies (a %u MB heap, %u KB a frame for meshes that change, %u KB of constants a frame)",
          (unsigned)(MESH_HEAP >> 20), (unsigned)(DYN_RING >> 10), (unsigned)(UBO_RING >> 10));
     return true;
+}
+
+void Renderer::point_constants() {
+    VkDescriptorBufferInfo bi[2];
+    VkWriteDescriptorSet wd[2];
+    memset(bi, 0, sizeof(bi));
+    memset(wd, 0, sizeof(wd));
+    for (int k = 0; k < 2; ++k) {
+        bi[k].buffer = ubo_buf_;
+        bi[k].offset = 0;
+        bi[k].range = k == 0 ? U360_BLOCK3D * sizeof(float) : U360_ENV3D * sizeof(float);
+        wd[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wd[k].dstSet = k == 0 ? ubo_draw_set_ : ubo_env_set_;
+        wd[k].dstBinding = 0;
+        wd[k].descriptorCount = 1;
+        wd[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        wd[k].pBufferInfo = &bi[k];
+    }
+    vkUpdateDescriptorSets(dev_, 2, wd, 0, NULL);
+}
+
+// Room for the constants of every mesh this frame draws (on_view_ worked out): a larger buffer, once the GPU is done with
+// the frames that read the one before, a quarter over the need so that a slowly filling view doesn't ask each frame.
+void Renderer::constants_room(const u360_frame* f) {
+    if (!gpu_meshes_) return;
+    VkDeviceSize need = (VkDeviceSize)f->env3d_count * 768 + 1024;
+    for (unsigned i = 0; i < f->item_count; ++i)
+        if (f->items[i].mesh && on_view_[i] && mode3d(f->items[i].mode) >= 0) need += 256;
+    if (need <= ubo_ring_ || ubo_ring_ >= UBO_RING_MOST) return;
+    VkDeviceSize ring = (need + need / 4 + 0xFFFF) & ~(VkDeviceSize)0xFFFF;
+    if (ring > UBO_RING_MOST) ring = UBO_RING_MOST;
+    Stage marker("vk: more room for the draws' constants (waiting for the GPU)");
+    for (int k = 0; k < FRAMES; ++k)
+        if (k != frame_) vkWaitForFences(dev_, 1, &frames_[k].fence, VK_TRUE, ~(uint64_t)0);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* map = NULL;
+    if (!make_buffer(&buf, &mem, &map, ring * FRAMES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+        if (!ubo_full_logged_) logf("vk: no memory for %u KB of constants a frame", (unsigned)(ring >> 10));
+        return;   // the draws past the room are left out, and said
+    }
+    vkDestroyBuffer(dev_, ubo_buf_, NULL);
+    vkFreeMemory(dev_, ubo_mem_, NULL);
+    ubo_buf_ = buf;
+    ubo_mem_ = mem;
+    ubo_map_ = (unsigned char*)map;
+    logf("vk: frame %u draws %u meshes: %u KB of constants a frame now (%u before)", frame_no_, (unsigned)((need - 1024) >> 8), (unsigned)(ring >> 10),
+         (unsigned)(ubo_ring_ >> 10));
+    ubo_ring_ = ring;
+    point_constants();
 }
 
 // Whether mesh id has a copy for this frame's draws; *m the glue's mesh.
@@ -2560,11 +2659,139 @@ void Renderer::destroy_target(Target& t) {
         frames_[frame_].dead.push_back(g);
         t.fb = VK_NULL_HANDLE;
     }
+    if (room_fb_ && room_fb_of_ == t.tex.view) {
+        Garbage g;
+        memset(&g, 0, sizeof(g));
+        g.fb = room_fb_;
+        frames_[frame_].dead.push_back(g);
+        room_fb_ = VK_NULL_HANDLE;
+    }
     destroy(t.tex, false);
+}
+
+// The graded picture's depth, to be read by mode 66: false where there is no memory for it (tried again later).
+bool Renderer::make_room_depth() {
+    if (room_depth_.image) return true;
+    if (!room_pass_ || frame_no_ < room_retry_) return false;
+    room_retry_ = frame_no_ + 600;
+    VkImageCreateInfo ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = DEPTH_FORMAT;
+    ci.extent.width = W;
+    ci.extent.height = H;
+    ci.extent.depth = 1;
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    if (!vk(vkCreateImage(dev_, &ci, NULL, &image), "vkCreateImage (depth to read)")) return false;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev_, image, &req);
+    VkMemoryAllocateInfo ai;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (!vk(vkAllocateMemory(dev_, &ai, NULL, &mem), "vkAllocateMemory (depth to read)")) {
+        vkDestroyImage(dev_, image, NULL);
+        logf("vk: no memory for a depth to read: fill lights and shadows left out");
+        return false;
+    }
+    vkBindImageMemory(dev_, image, mem, 0);
+    VkImageViewCreateInfo vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = DEPTH_FORMAT;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    VkImageView both = VK_NULL_HANDLE, alone = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    bool ok = vk(vkCreateImageView(dev_, &vi, NULL, &both), "vkCreateImageView (depth to read)");
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    ok = ok && vk(vkCreateImageView(dev_, &vi, NULL, &alone), "vkCreateImageView (depth read)");
+    if (ok) {
+        VkDescriptorSetAllocateInfo di;
+        memset(&di, 0, sizeof(di));
+        di.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        di.descriptorPool = desc_pool_;
+        di.descriptorSetCount = 1;
+        di.pSetLayouts = &set_layout_;
+        ok = vk(vkAllocateDescriptorSets(dev_, &di, &set), "vkAllocateDescriptorSets (depth read)");
+    }
+    if (!ok) {
+        if (alone) vkDestroyImageView(dev_, alone, NULL);
+        if (both) vkDestroyImageView(dev_, both, NULL);
+        vkDestroyImage(dev_, image, NULL);
+        vkFreeMemory(dev_, mem, NULL);
+        return false;
+    }
+    VkDescriptorImageInfo ii = { sampler_point_, alone, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wr.dstSet = set;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wr.pImageInfo = &ii;
+    vkUpdateDescriptorSets(dev_, 1, &wr, 0, NULL);
+    room_depth_.image = image;
+    room_depth_.mem = mem;
+    room_depth_.view = alone;
+    room_depth_.set = set;
+    room_depth_view_ = both;
+    logf("vk: a depth to read, %dx%d, %u KB", W, H, (unsigned)(req.size >> 10));
+    return true;
+}
+
+// The target's framebuffer with that depth: VK_NULL_HANDLE where there is none (not the screen's size, no memory).
+VkFramebuffer Renderer::room_framebuffer(Target& t) {
+    if (t.tex.w != W || t.tex.h != H || !make_room_depth()) return VK_NULL_HANDLE;
+    room_depth_.last_used = frame_no_;
+    if (room_fb_ && room_fb_of_ == t.tex.view) return room_fb_;
+    if (room_fb_) {
+        Garbage g;
+        memset(&g, 0, sizeof(g));
+        g.fb = room_fb_;
+        frames_[frame_].dead.push_back(g);
+        room_fb_ = VK_NULL_HANDLE;
+    }
+    VkImageView fbv[2] = { t.tex.view, room_depth_view_ };
+    VkFramebufferCreateInfo fi;
+    memset(&fi, 0, sizeof(fi));
+    fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fi.renderPass = room_pass_;
+    fi.attachmentCount = 2;
+    fi.pAttachments = fbv;
+    fi.width = W;
+    fi.height = H;
+    fi.layers = 1;
+    if (!vk(vkCreateFramebuffer(dev_, &fi, NULL, &room_fb_), "vkCreateFramebuffer (depth to read)")) return room_fb_ = VK_NULL_HANDLE;
+    room_fb_of_ = t.tex.view;
+    return room_fb_;
 }
 
 // Render textures not drawn or sampled for 300 frames (a scene left behind).
 void Renderer::free_targets() {
+    if (room_depth_.image && frame_no_ - room_depth_.last_used > 300) {   // no such room for a while: its 3.7 MB back
+        Garbage g;
+        memset(&g, 0, sizeof(g));
+        g.fb = room_fb_;
+        g.view = room_depth_view_;
+        frames_[frame_].dead.push_back(g);
+        room_fb_ = VK_NULL_HANDLE;
+        room_depth_view_ = VK_NULL_HANDLE;
+        destroy(room_depth_, false);
+        room_retry_ = 0;
+    }
     for (std::map<unsigned, Target>::iterator i = targets_.begin(); i != targets_.end();) {
         if (frame_no_ - i->second.last_used > 300) {
             destroy_target(i->second);
@@ -3663,8 +3890,11 @@ void Renderer::frame(const u360_frame* f) {
     u360_vertex3d* ring3d = (u360_vertex3d*)(vmap3d_ + base3d);
     size_t used3d = 0, cap3d = vring3d_ / sizeof(u360_vertex3d);
     int vbs = 0;   // the bound vertex buffer: 0 the 2D ring, 1 the 3D ring, 2 a mesh's
-    VkDeviceSize ubo_base = (VkDeviceSize)frame_ * UBO_RING, ubo_used = 0;
+    constants_room(f);
+    VkDeviceSize ubo_base = (VkDeviceSize)frame_ * ubo_ring_, ubo_used = 0;
     env_at_.assign(f->env3d_count, -1);
+    block_at_.assign(f->block3d_count, -1);
+    room_ready_ = false;
     u360_vertex* ring = (u360_vertex*)(vmap_ + base);
     size_t used = 0, cap = VERTEX_RING / sizeof(u360_vertex);
     // More vertices than the ring holds: the largest items (a sky's or a cloud bank's layers, meshes of
@@ -3771,6 +4001,12 @@ void Renderer::frame(const u360_frame* f) {
             pass_cleared = !keep;
             if (again && keep && !(view.clear & 4)) ++rt_resumes_;
             rbi.framebuffer = t->fb;
+            if ((view.clear & 8) && !keep)   // its depth is read after it (mode 66)
+                if (VkFramebuffer rf = room_framebuffer(*t)) {
+                    rbi.renderPass = room_pass_;
+                    rbi.framebuffer = rf;
+                    room_ready_ = true;
+                }
             pw = (int)view.tw;
             ph = (int)view.th;
             // Cleared to its camera's colour, alpha too (a blit replaces it all).
@@ -3857,15 +4093,18 @@ void Renderer::frame(const u360_frame* f) {
                 const u360_mesh3d* m = NULL;
                 if (!gpu_meshes_ || !f->blocks3d || it.block >= f->block3d_count || it.env >= f->env3d_count) continue;
                 if (!mesh_current(it.mesh - 1, &m) || it.first + it.count > m->ni) continue;
-                if (ubo_used + 256 + 768 > UBO_RING) {
-                    if (!ubo_full_logged_) logf("vk: a frame's draw constants wanted over %u KB: draws left out", (unsigned)(UBO_RING >> 10));
+                if (ubo_used + 256 + 768 > ubo_ring_) {
+                    if (!ubo_full_logged_) logf("vk: a frame's draw constants wanted over %u KB: draws left out", (unsigned)(ubo_ring_ >> 10));
                     ubo_full_logged_ = true;
                     continue;
                 }
                 flush();
-                VkDeviceSize doff = ubo_used;
-                g_memcpy(ubo_map_ + ubo_base + doff, f->blocks3d + (size_t)it.block * U360_BLOCK3D, U360_BLOCK3D * sizeof(float));
-                ubo_used += 256;
+                if (block_at_[it.block] < 0) {
+                    block_at_[it.block] = (int)ubo_used;
+                    g_memcpy(ubo_map_ + ubo_base + ubo_used, f->blocks3d + (size_t)it.block * U360_BLOCK3D, U360_BLOCK3D * sizeof(float));
+                    ubo_used += 256;
+                }
+                VkDeviceSize doff = (VkDeviceSize)block_at_[it.block];
                 if (env_at_[it.env] < 0) {
                     env_at_[it.env] = (int)ubo_used;
                     g_memcpy(ubo_map_ + ubo_base + ubo_used, f->envs3d + (size_t)it.env * U360_ENV3D, U360_ENV3D * sizeof(float));
@@ -3917,7 +4156,7 @@ void Renderer::frame(const u360_frame* f) {
                 }
                 if (mode == 53 || mode == 54) {   // the particle shader: four textures and its values, a draw of its own
                     const float* v = f->fx && it.block < f->fx_count ? f->fx[it.block].v : NULL;
-                    VkPipeline pp = v ? particle3d(v[24] + v[25] > 0.0f ? 1 : 0, mode == 54 ? 1 : 0) : VK_NULL_HANDLE;
+                    VkPipeline pp = v ? particle3d(v[24] < -1.5f ? 3 : v[24] < 0.0f ? 2 : v[24] + v[25] > 0.0f ? 1 : 0, v[24] < -1.5f ? v[25] > 0.0f : mode == 54 ? 1 : 0) : VK_NULL_HANDLE;
                     if (!pp) continue;
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pp);
                     pushed = VK_NULL_HANDLE;
@@ -3992,10 +4231,22 @@ void Renderer::frame(const u360_frame* f) {
             // 49: the final image to the screen through the brightness setting's gamma (premulgamma.frag)
             // 51: Cult of the Lamb's LogoDesaturate_ScreenSpace (logo.frag, sixteen floats)
             int m = mode < 20 ? (int)PIPE_MODE[mode] : mode == 39 ? (int)MODE_PREMULTEX : mode == 49 ? (int)MODE_PREMULGAMMA
-                  : mode == 51 ? (int)MODE_LOGO : mode == 60 ? (int)MODE_GRADE : (int)MODE_SPRITE;
+                  : mode == 51 ? (int)MODE_LOGO : mode == 60 || mode == 66 ? (int)MODE_GRADE : mode == 68 ? (int)MODE_PAPER
+                  : mode == 69 ? (int)MODE_LINES : mode == 73 ? (int)MODE_UIUBER : (int)MODE_SPRITE;
             // 60: the camera's picture through its colour tables (grade.frag); as it is while a table is still to be loaded
             if (m == MODE_GRADE && (it.textures[0] < U360_RT_BASE
                 || std::find(short_targets_.begin(), short_targets_.end(), (unsigned)(it.textures[0] - U360_RT_BASE)) != short_targets_.end())) m = MODE_COPY;
+            // 66: the same with the room's fill lights and shadows, where its depth could be kept
+            if (mode == 66 && m == MODE_GRADE && room_ready_ && f->fx && it.block < f->fx_count) m = MODE_ROOM;
+            // 68: the paper look; the picture as it is while a palette is still to be loaded
+            if (mode == 68 && m == MODE_PAPER) {
+                bool there = f->fx && it.block < f->fx_count;
+                for (int k = 0; there && k < 3; ++k) {
+                    Tex* pt = f->fx[it.block].textures[k] >= 0 ? sampled(f->fx[it.block].textures[k]) : NULL;
+                    there = pt && pt->image;
+                }
+                if (!there) m = MODE_COPY;
+            }
             // 52: Cult of the Lamb's COTL/FX_ParticleMaster_A_UI (particle.frag, u360_fx)
             if (mode == 52) {
                 if (!f->fx || it.block >= f->fx_count) continue;
@@ -4031,7 +4282,7 @@ void Renderer::frame(const u360_frame* f) {
                 // three floats; the effects two and twelve).
                 flush();
                 bool ray = m == MODE_LIGHTRAY;
-                if (mode == 52) {
+                if (mode_fx(m)) {
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                     pushed = VK_NULL_HANDLE;
                     use_layout(particle_layout_);

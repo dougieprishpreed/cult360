@@ -201,6 +201,28 @@ namespace Unity360.Engine
             return t;
         }
 
+        // UI/Watercolor-Background on UIBackgroundMeshRenderer's mesh: what is behind, times a ramp along the sheet (all but black,
+        // then white), pushed about by a slow noise where it ends. Here black, thinning out over the strip the noise moves the
+        // end in (the mesh's own two outer corners: uv.x at its largest). Without the mesh's tangents the program reads the
+        // ramp's white end: nothing to see.
+        static readonly Dictionary<Shader, bool> inks = new Dictionary<Shader, bool>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+        static bool Ink(Material m)
+        {
+            var sh = m == null ? null : MaterialState.Of(m)?.Shader;
+            if (sh == null) return false;
+            if (!inks.TryGetValue(sh, out bool t)) inks[sh] = t = (Objects.Of(sh)?.Name ?? "") == "UI/Watercolor-Background";
+            return t;
+        }
+        static bool InkColors(MeshData mesh)
+        {
+            var uv = mesh.Uv[0]; var c = mesh.Colors; var tan = mesh.Tangents;
+            if (uv == null || c == null || tan == null || c.Length == 0 || uv.Length < c.Length || tan.Length < c.Length || tan[0].z <= 0f) return false;
+            float most = float.MinValue;
+            for (int i = 0; i < c.Length; i++) most = Math.Max(most, uv[i].x);
+            for (int i = 0; i < c.Length; i++) c[i] = new Color32(0, 0, 0, uv[i].x >= most - 1e-3f ? (byte)0 : (byte)243);
+            return true;
+        }
+
         static readonly bool traceUi = Environment.GetEnvironmentVariable("U360_TRACE_UI") == "1";
         // U360_TRACE_CR=name: why a screen-space canvas renderer (or one under an object of that name) is drawn or left out.
         static readonly string traceCr = Environment.GetEnvironmentVariable("U360_TRACE_CR");
@@ -271,7 +293,7 @@ namespace Unity360.Engine
             foreach (var cam in callbackCams)
             {
                 var managed = (Camera)cam.Managed;
-                Camera.onPreCull?.Invoke(managed);
+                Raise(Camera.onPreCull, managed, "Camera.onPreCull");
                 if (WillRender.Count > 0)
                 {
                     var xf = CamXform.Of(cam);
@@ -284,7 +306,7 @@ namespace Unity360.Engine
                         catch (System.Reflection.TargetInvocationException e) { Exceptions.Report(e.InnerException ?? e, b, "OnWillRenderObject"); }
                     }
                 }
-                Camera.onPreRender?.Invoke(managed);
+                Raise(Camera.onPreRender, managed, "Camera.onPreRender");
             }
         }
 
@@ -292,7 +314,15 @@ namespace Unity360.Engine
         public static void PostRender()
         {
             if (Camera.onPostRender == null) return;
-            foreach (var cam in callbackCams) if (!cam.Destroyed) Camera.onPostRender((Camera)cam.Managed);
+            foreach (var cam in callbackCams) if (!cam.Destroyed) Raise(Camera.onPostRender, (Camera)cam.Managed, "Camera.onPostRender");
+        }
+
+        /// <summary>A camera's event, as Unity raises it: an exception in a script's callback is logged and the frame goes on (one ended run 19).</summary>
+        static void Raise(Camera.CameraCallback call, Camera cam, string what)
+        {
+            if (call == null) return;
+            try { call(cam); }
+            catch (System.Exception e) { Exceptions.Report(e, null, what); }
         }
 
         /// <summary>Whether a camera sees the GameObject's sprite (its box through the camera, as the culling in SpriteItem).</summary>
@@ -1653,6 +1683,17 @@ namespace Unity360.Engine
                                 var uv1 = mesh.Uv[1];
                                 itemTint.a *= uv1 != null && uv1.Length > 0 ? Mathf.Clamp01(uv1[0].x) : 0f;
                                 if (itemTint.a <= 0f) continue;
+                            }
+                            if (Ink(mat))
+                            {
+                                if (!InkColors(mesh)) continue;
+                                tex = UnityEngine.Texture2D.whiteTexture; mat = null;
+                            }
+                            else if (Effects.ModeOf(MaterialState.Of(mat)?.Shader) == Effects.UiUber && Effects.IsBackdropMaterial(mat))
+                            {
+                                var by = Effects.BackdropTint(MaterialState.Of(mat));
+                                if (Effects.SceneGraded) { tex = Effects.Backdrop; itemTint.r *= by.x; itemTint.g *= by.y; itemTint.b *= by.z; }
+                                else { tex = UnityEngine.Texture2D.whiteTexture; mat = null; itemTint = new Color(0f, 0f, 0f, itemTint.a * 0.6f); }
                             }
                             var it = ownerUsed ? NewItem() : owner;
                             ownerUsed = true;

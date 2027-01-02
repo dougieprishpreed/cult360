@@ -139,6 +139,8 @@ namespace Unity360.Engine
         public int VisibleFrame = int.MinValue / 2;
         public Material[] Materials = new Material[0];
         public int SortingLayerID, SortingOrder;
+        /// <summary>ShadowCastingMode: 0 off, 1 on, 2 both faces, 3 its shadow alone.</summary>
+        public byte CastShadows;
         /// <summary>Materials made by Renderer.material (instances owned by this renderer).</summary>
         public bool[] Instanced = new bool[0];
         // Scene3D's per-frame lookups, kept: the MeshFilter beside it (while its GameObject's components stay) and each
@@ -155,7 +157,7 @@ namespace Unity360.Engine
         internal MaterialState[] States = new MaterialState[0];
         int statesAt = -1;
         /// <summary>Its MaterialPropertyBlock's values (Renderer.SetPropertyBlock), or null.</summary>
-        internal MaterialState Block;
+        public new MaterialState Block;
         public MaterialState StateOf(int slot, Material m)
         {
             if (statesAt != MaterialState.Replaced) { Array.Clear(States); statesAt = MaterialState.Replaced; }
@@ -173,11 +175,13 @@ namespace Unity360.Engine
                 if (list[i] is PPtr p) Materials[i] = b.Resolve(p) as Material;
             SortingLayerID = (int)Tree.Int(co.Tree, "m_SortingLayerID");
             SortingOrder = (int)Tree.Int(co.Tree, "m_SortingOrder");
+            CastShadows = (byte)Tree.Int(co.Tree, "m_CastShadows", 255);
         }
 
         public override void CopyFrom(NComponent src, Dictionary<NObject, NObject> map)
         {
             var s = (NRenderer)src;
+            CastShadows = s.CastShadows;
             Materials = (Material[])s.Materials.Clone();
             Instanced = new bool[Materials.Length];
             SortingLayerID = s.SortingLayerID; SortingOrder = s.SortingOrder;

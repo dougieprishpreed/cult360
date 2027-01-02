@@ -1124,6 +1124,7 @@ namespace Unity360.Engine
         /// <summary>Files read whole so far, and their bytes.</summary>
         public static int HotReads; public static long HotBytes;
         int blockMisses;
+        static int missFrame, frameMisses; static ChobFile missFile;
 
         void TryHold()
         {
@@ -1186,7 +1187,9 @@ namespace Unity360.Engine
                 ReadFully(fs, dst, at, count);
                 return;
             }
-            if (FreeMemoryMB != null && blockMisses >= HotMinBlocks && (long)blockMisses * BlockBytes * 2 >= length && length <= (long)HotMaxMB << 20)
+            // (in play only when this frame alone asks for half of it: the first attack of run 19 waited ~150 ms for 2.9 MB,
+            // for five particle systems of it)
+            if (FreeMemoryMB != null && blockMisses >= HotMinBlocks && (SceneLoader.Loading || (missFile == this && missFrame == Clock.FrameCount && (long)frameMisses * BlockBytes * 2 >= length)) && (long)blockMisses * BlockBytes * 2 >= length && length <= (long)HotMaxMB << 20)
             {
                 TryHold();
                 if (hot == this)
@@ -1257,6 +1260,8 @@ namespace Unity360.Engine
             b.Count = got;
             BlockReads++;
             blockMisses++;
+            if (missFile != this || missFrame != Clock.FrameCount) { missFile = this; missFrame = Clock.FrameCount; frameMisses = 0; }
+            frameMisses++;
             if (TraceThrash > 0)
             {
                 if (thrashFrame != Clock.FrameCount) { thrashFrame = Clock.FrameCount; thrashMisses.Clear(); }
@@ -1570,6 +1575,27 @@ namespace Unity360.Engine
             static object[] MakeSmallLongs() { var a = new object[1152]; for (int i = 0; i < a.Length; i++) a[i] = (long)(i - 128); return a; }
             static readonly object FloatZero = 0f, FloatOne = 1f, FloatMinusOne = -1f, FloatHalf = 0.5f;
 
+            /// <summary>
+            /// A particle system's module nobody reads (PConfig.Read), stepped over rather than made: those the port doesn't
+            /// run, and of the rest the ones that are off and no script switches on. They are 60% of a system's 19 KB, each
+            /// curve and gradient a tree of its own: the first hit of a fight made 3.2 MB of them in one frame (run 19).
+            /// </summary>
+            bool ModuleToSkip(string key)
+            {
+                int n = key.Length;
+                if (n < 9 || key[n - 1] != 'e' || key[n - 6] != 'M' || key[0] == 'm' || !key.EndsWith("Module", StringComparison.Ordinal)) return false;
+                switch (key)
+                {
+                    case "CustomDataModule": case "TrailModule": case "ColorBySpeedModule": case "NoiseModule": case "SizeBySpeedModule": case "CollisionModule":
+                    case "ClampVelocityModule": case "RotationBySpeedModule": case "LightsModule": case "LifetimeByEmitterSpeedModule": case "TriggerModule": case "ExternalForcesModule":
+                        return true;
+                    case "UVModule": case "RotationModule": case "ForceModule": case "InheritVelocityModule": case "SubModule":
+                        // a map: its count, then its first key and value ("enabled", false)
+                        return p + 10 <= d.Length && ChobFile.U32At(d, p + 1) > 0 && ChobFile.U32At(d, p + 5) < Strings.Length && Strings[ChobFile.U32At(d, p + 5)] == "enabled" && d[p + 9] == 1;
+                }
+                return false;
+            }
+
             public object Value()
             {
                 byte tag = d[p++];
@@ -1693,7 +1719,9 @@ namespace Unity360.Engine
                                 uint ki = U32();
                                 keyIdx[at + i] = ki;
                                 h = (h ^ ki) * 1099511628211UL;
-                                lazyKey = Scan.IsHoleKey(Strings[ki]);
+                                string key = Strings[ki];
+                                if (d[p] == 9 && ModuleToSkip(key)) { Skip(); continue; }
+                                lazyKey = Scan.IsHoleKey(key);
                                 vals[i] = Value();
                                 lazyKey = false;
                             }

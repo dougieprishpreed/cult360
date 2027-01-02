@@ -91,6 +91,42 @@ namespace Unity360.Engine
         public const int ParamCountMax = 16;
         /// <summary>COTL/FX_ParticleMaster_A and its UI twin on a canvas or a 2D camera (its values: ParticleFx).</summary>
         public const int Particle = 52;
+        /// <summary>UI/UI_WorldPosTexture_Lines on a canvas (the recommended controller's eye; its values: LinesFx).</summary>
+        public const int Lines = 69;
+        /// <summary>UI_UberShader where it does more than a sprite's (UberShows): the picture nudged a few times a second
+        /// (_DOODLE_UV), its grey, its fill (uiuber.frag). P0-2 _FillColor, P3 _FillColorLerpFade, P4 the wobble's size,
+        /// P5 its waves across the picture and P6 its phase (in turns), P7 _GrayscaleLerpFade.</summary>
+        public const int UiUber = 73;
+        static readonly int doodleId = ShaderProps.Id("_DOODLE_UV"), size3Id = ShaderProps.Id("_Size3"), speed3Id = ShaderProps.Id("_Speed3"),
+            fillColorId = ShaderProps.Id("_FillColor"), fillFadeId = ShaderProps.Id("_FillColorLerpFade"), isGreyId = ShaderProps.Id("_IsGrayscale"),
+            greyFadeId = ShaderProps.Id("_GrayscaleLerpFade");
+        public static bool UberShows(MaterialState ms) => ms != null
+            && ((ms.Shader is Shader own && ReferenceEquals(own, backdropShader)) || F(ms, doodleId, 0f) != 0f || F(ms, fillFadeId, 0f) > 0f || (F(ms, isGreyId, 0f) != 0f && F(ms, greyFadeId, 0f) > 0f));
+        // DoGames/UI/Blur: the sheet behind a menu, the screen so far a little blurred, grey, times _MultiplyColor.
+        static Shader backdropShader;
+        static readonly int multiplyColorId = ShaderProps.Id("_MultiplyColor");
+        public static bool IsBackdropMaterial(Material m) => backdropShader != null && ReferenceEquals(MaterialState.Of(m)?.Shader, backdropShader);
+        public static Vector4 BackdropTint(MaterialState ms) => V(ms, multiplyColorId, Vector4.one);
+        /// <summary>The finished scene at half its size, drawn by the host while a menu's sheet shows it (Backdrop); SceneGraded:
+        /// the last frame had a scene it can be drawn from.</summary>
+        public static RenderTexture Backdrop => backdrop ??= HostTarget("the scene behind a menu", Math.Max(1, Icalls.ScreenWidth / 2), Math.Max(1, Icalls.ScreenHeight / 2));
+        static RenderTexture backdrop;
+        public static bool IsBackdrop(Texture t) => backdrop != null && ReferenceEquals(t, backdrop);
+        public static bool SceneGraded;
+        static void UberParams(MaterialState ms, float[] p)
+        {
+            if (ReferenceEquals(ms.Shader, backdropShader)) { p[7] = 1f; return; }
+            var c = V(ms, fillColorId, Vector4.one);
+            p[0] = Mathf.Clamp01(c.x); p[1] = Mathf.Clamp01(c.y); p[2] = Mathf.Clamp01(c.z); p[3] = Mathf.Clamp01(F(ms, fillFadeId, 0f));
+            if (F(ms, doodleId, 0f) != 0f)
+            {
+                const float turns = 4f / (2f * MathF.PI);   // the program's sines take four times the uv
+                float size = F(ms, size3Id, 1f), t = ShaderProps.Globals.Floats.TryGetValue(globalUnscaledId, out var gu) ? gu : Clock.Time - Clock.TimeSinceLevelLoadBase;
+                float phase = MathF.Floor(t * F(ms, speed3Id, 5f)) * turns;
+                p[4] = 0.0005f * size; p[5] = size * turns; p[6] = phase - MathF.Floor(phase);
+            }
+            if (F(ms, isGreyId, 0f) != 0f) p[7] = Mathf.Clamp01(F(ms, greyFadeId, 0f));
+        }
 
         static readonly Dictionary<string, int> passModes = new Dictionary<string, int>
         {
@@ -130,8 +166,11 @@ namespace Unity360.Engine
             else if (shader == "Sprites/BishopDarkness") mode = Darkness;
             else if (shader == "Cuphead/Sprites/FastBlurSprites") mode = BlurSprite;
             else if (passModes.TryGetValue(shader, out int pm)) mode = pm;
-            else if (shader == "LogoDesaturate_ScreenSpace") mode = Logo;
+            else if (shader == "LogoDesaturate_ScreenSpace" || shader == "LogoDesaturate") mode = Logo;
             else if (shader.StartsWith("COTL/FX_ParticleMaster_A", StringComparison.Ordinal)) mode = Particle;
+            else if (shader == "UI/UI_WorldPosTexture_Lines") mode = Lines;
+            else if (shader == "UI_UberShader") mode = UiUber;
+            else if (shader == "DoGames/UI/Blur") { mode = UiUber; backdropShader = sh; }
             modes[sh] = mode;
             return mode;
         }
@@ -141,7 +180,9 @@ namespace Unity360.Engine
         {
             if (it.Effect >= 0) return it.Effect;
             if (it.Kind == "mask") return Mask;
-            return ModeOf(MaterialState.Of(it.Material)?.Shader);
+            var ms = MaterialState.Of(it.Material);
+            int mode = ModeOf(ms?.Shader);
+            return mode == UiUber && !UberShows(ms) ? Sprite : mode;
         }
 
         static readonly int outlineColorId = ShaderProps.Id("_OutlineColor"), dimId = ShaderProps.Id("_DimFactor"),
@@ -182,6 +223,14 @@ namespace Unity360.Engine
             p[13] = lo;
             p[14] = Math.Abs(hi - lo) > 1e-6f ? 1f / (hi - lo) : 1e6f;
             p[15] = 1f / sh;
+            if (Objects.Of(ms?.Shader)?.Name == "LogoDesaturate")
+            {
+                // the title's: the same by its own uv, not the screen's, and its texel's colours (logo.frag: a height of -1)
+                p[3] = 0f;
+                p[8] = 2f * size.x * ns; p[9] = 2f * size.y * ns;
+                p[10] = F(ms, noiseSpeedId, 0f) * ns * (ShaderProps.Globals.Floats.TryGetValue(globalUnscaledId, out var gu) && F(ms, useUnscaledId, 1f) != 0f ? gu : levelTime);
+                p[15] = -1f;
+            }
         }
 
         static float F(MaterialState ms, int id, float def) => ms != null && ms.Floats.TryGetValue(id, out float v) ? v : def;
@@ -217,6 +266,7 @@ namespace Unity360.Engine
                 p[3] = F(ms, cutoffGreenId, 0f); p[4] = F(ms, cutoffBlueId, 0f); p[5] = F(ms, blendValueId, 0f);
             }
             else if (mode == Logo && p.Length >= ParamCountMax) LogoParams(ms, p);
+            else if (mode == UiUber) UberParams(ms, p);
             else if (mode == MonochromeNoBlack)
             {
                 var b = V(ms, monoBaseId, Vector4.one);

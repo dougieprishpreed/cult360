@@ -12,6 +12,9 @@ namespace Unity360.Engine
         public Color Color = Color.white;
         public float Intensity = 1f, Range = 10f, SpotAngle = 30f;
         public int CullingMask = -1;
+        /// <summary>LightShadows (0 none, 1 hard, 2 soft) and how dark they are.</summary>
+        public int Shadows;
+        public float ShadowStrength = 1f;
 
         public override void Load(ChobObject co, SceneBuild b)
         {
@@ -22,6 +25,7 @@ namespace Unity360.Engine
             Range = Tree.Float(t, "m_Range", 10f);
             SpotAngle = Tree.Float(t, "m_SpotAngle", 30f);
             CullingMask = (int)Tree.Int(Tree.Get(t, "m_CullingMask"), "m_Bits", -1);
+            Shadows = (int)Tree.Int(Tree.Get(t, "m_Shadows"), "m_Type"); ShadowStrength = Tree.Float(Tree.Get(t, "m_Shadows"), "m_Strength", 1f);
             if (!All.Contains(this)) All.Add(this);
         }
 
@@ -30,6 +34,7 @@ namespace Unity360.Engine
             var s = (NLight)src;
             if (!All.Contains(this)) All.Add(this);
             Type = s.Type; Color = s.Color; Intensity = s.Intensity; Range = s.Range; SpotAngle = s.SpotAngle; CullingMask = s.CullingMask;
+            Shadows = s.Shadows; ShadowStrength = s.ShadowStrength;
         }
 
         public static readonly List<NLight> All = new List<NLight>();
@@ -359,7 +364,7 @@ namespace Unity360.Engine
             public float Distance;
             /// <summary>0 mesh, 1 sprite, 2 canvas mesh (world space UI), 3 skinned (posed), 4 outline hull (world-space vertices, front faces culled),
             /// 5 line (a LineRenderer's world-space quads, unlit, not culled), 6 a lamp's glowing ball (Fill.r its strength, Fill.g 1 on
-            /// screen, 0 in the grade's mask), 7 a pool of light on the ground (the mask's)</summary>
+            /// screen, 0 in the grade's mask), 7 a pool of light on the ground (the mask's), 8 a light's glow on the ground (the screen's)</summary>
             public int Kind;
             /// <summary>Sprites and canvas meshes: their own vertices, uvs, colours, triangles (Mesh null).</summary>
             public Vector3[] Vertices;
@@ -382,11 +387,15 @@ namespace Unity360.Engine
             /// <summary>Quick Outline's passes: 0 a plain draw; 1 its mask (the stencil marked over the object, nothing drawn,
             /// depth ignored); 2 its fill (drawn on top where the mask is not, depth ignored, both faces).</summary>
             public int Pass;
+            /// <summary>Its renderer's ShadowCastingMode (NRenderer.CastShadows).</summary>
+            public byte Cast;
+            /// <summary>A kept sprite's draw the wind moves: its world matrix is new every frame.</summary>
+            public bool Moves;
 
             internal Draw Copy() => (Draw)MemberwiseClone();
             internal void Reset()
             {
-                Centered = false; Pass = 0; HasMvp = false; Fill = default;
+                Centered = false; Pass = 0; Cast = 0; Moves = false; HasMvp = false; Fill = default;
                 Mesh = null; SubMesh = 0; World = default; Material = null; Mat = null; Texture = null; Color = Color.white;
                 Queue = 0; Distance = 0f; Kind = 0; Vertices = null; Uv = null; Colors = null; Triangles = null; Renderer = null; Owner = null;
                 Skin = null; Name = null; Sequence = 0; SortLayer = SortOrder = 0; Stamp = 0;
@@ -417,6 +426,17 @@ namespace Unity360.Engine
             /// <summary>The camera's picture goes through the colour grade; the light shapes that pick its table (GatherShapes).</summary>
             public bool Graded;
             public readonly List<Draw> Shapes = new List<Draw>();
+            /// <summary>The camera has the game's paper effect on (Stylizer), which its picture goes through last.</summary>
+            public bool Styled;
+            /// <summary>
+            /// What lies on the ground of a graded view, kept in a map of its own (MapW x MapH units from MapX, MapY; the
+            /// ground is z = 0, up is -z): the room's fill lights (Fills), which light what stands in them by its place and not by
+            /// its place on the screen, and the heights of what casts shadows (Casters) along the sun's rays (a point h above the
+            /// ground lands at h x SunX, h x SunY from under it; ShadowStrength 0: none). FillX, FillY: the same for the fills' axis.
+            /// </summary>
+            public bool Ground;
+            public float MapX, MapY, MapW, MapH, SunX, SunY, ShadowStrength, FillX, FillY;
+            public readonly List<Draw> Fills = new List<Draw>(), Casters = new List<Draw>();
             public float OverUiDepth;
             public readonly List<NLight> Lights = new List<NLight>();
             public Vector3 Eye;
@@ -841,7 +861,7 @@ namespace Unity360.Engine
                 v.Camera = cam; v.ViewM = cam.WorldToCamera; v.Proj = DepthProjection(cam); v.VP = v.Proj * v.ViewM; v.Pixel = cam.PixelRect; v.Target = cam.Target;
                 v.Clear = cam.ClearFlags; v.Background = cam.Background; v.Eye = cam.GameObject.Transform.Position;
                 v.SetPlanes();
-                v.Opaque.Clear(); v.Transparent.Clear(); v.OverUi.Clear(); v.Lights.Clear(); v.Shapes.Clear();
+                v.Opaque.Clear(); v.Transparent.Clear(); v.OverUi.Clear(); v.Lights.Clear(); v.Shapes.Clear(); v.Fills.Clear(); v.Casters.Clear();
                 {
                     int slot = views.Count & 7;
                     if (!SameMatrix(slotVp[slot], v.VP)) { slotVp[slot] = v.VP; vpStamp[slot]++; }
@@ -851,13 +871,21 @@ namespace Unity360.Engine
                     var l = NLight.All[li];
                     if (!l.Destroyed && l.Enabled && l.GameObject.ActiveInHierarchy && !l.GameObject.IsAsset && (l.CullingMask & cam.CullingMask) != 0) v.Lights.Add(l);
                 }
+                bool whole = v.Target == null && ((int)v.Clear == 2 || (int)v.Clear == 1) && v.Pixel.width >= Icalls.ScreenWidth && v.Pixel.height >= Icalls.ScreenHeight;
+                v.Graded = whole && Graded != null && Graded(cam);
+                v.Styled = whole && Styled != null && Styled(cam);
+                v.Ground = v.Graded && PlaceGround(v);
+                wantCasters = v.Ground && v.ShadowStrength > 0f;
+                culledCasters.Clear();
                 int mask = cam.CullingMask;
                 // indexed loops: the translated List enumerators cost a call a step
                 for (int i = 0; i < liveMeshes.Count; i++) { var r = liveMeshes[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) { Gather(v, r); passed++; } }
                 for (int i = 0; i < liveSprites.Count; i++) { var r = liveSprites[i]; if ((mask & (1 << r.GameObject.Layer)) != 0) GatherSprite(v, r); }
                 for (int i = 0; i < liveCanvases.Count; i++) { var cv = liveCanvases[i]; if ((mask & (1 << cv.GameObject.Layer)) != 0) GatherCanvas(v, cv); }
-                v.Graded = v.Target == null && Graded != null && ((int)v.Clear == 2 || (int)v.Clear == 1) && v.Pixel.width >= Icalls.ScreenWidth && v.Pixel.height >= Icalls.ScreenHeight && Graded(cam);
+                for (int i = 0; i < askedUsed; i++) { var a = asked[i]; if ((mask & (1 << a.Layer)) != 0 && (a.Camera == null || ReferenceEquals(a.Camera, cam))) GatherAsked(v, a); }
                 if (v.Graded) GatherShapes(v);
+                if (wantCasters) GatherCasters(v);
+                wantCasters = false;
                 SortDraws(v.Transparent, false);
                 SortDraws(v.Opaque, true);
                 SplitOverUi(v);
@@ -1027,13 +1055,13 @@ namespace Unity360.Engine
                         {
                             var ft0 = Objects.Of(sk0.RootBone) is NTransform rb0 ? rb0 : go0.Transform;   // (Objects.Of: null for a null or destroyed one, as Unity's != null)
                             if (ReferenceEquals(fc.Frame[fs], ft0) && fc.WorldVer[fs] == ft0.WorldVersion && sk0.LocalBounds.extents != Vector3.zero
-                                && fc.Md[fs] == null) { CulledDraws++; return; }
+                                && fc.Md[fs] == null) { CulledDraws++; return; }   // (none of this game's casts a shadow)
                         }
                     }
                     else if (fc.Md[fs] is MeshData md0 && r.FilterAt == go0.ComponentsVersion && r.FilterCache is NMeshFilter mf0 && !mf0.Destroyed
                              && ReferenceEquals(mf0.Data, md0) && fc.MdVer[fs] == md0.Version && fc.WorldVer[fs] == go0.Transform.WorldVersion
                              && !(r is NSkinnedMeshRenderer))
-                    { CulledDraws++; return; }
+                    { CulledDraws++; if (wantCasters && r.CastShadows != 0) culledCasters.Add(r); return; }
                 }
             }
             if (debugHide != null && Array.IndexOf(debugHide, r.GameObject.Name) >= 0) return;
@@ -1082,6 +1110,7 @@ namespace Unity360.Engine
                     sc.Culled[sslot] = true;
                     sc.WorldVer[sslot] = tr0.WorldVersion; sc.VpStamp[sslot] = vpStamp[sslot]; sc.Md[sslot] = md; sc.MdVer[sslot] = md.Version;
                     CulledDraws++;
+                    if (wantCasters && r.CastShadows != 0) culledCasters.Add(r);
                     return;
                 }
             }
@@ -1099,7 +1128,7 @@ namespace Unity360.Engine
                     cs.Culled[slot] = Culled(v.VP, world, md.Bounds);
                     cs.WorldVer[slot] = tr0.WorldVersion; cs.VpStamp[slot] = vpStamp[slot]; cs.Md[slot] = md; cs.MdVer[slot] = md.Version;
                 }
-                if (cs.Culled[slot]) { CulledDraws++; return; }
+                if (cs.Culled[slot]) { CulledDraws++; if (wantCasters && r.CastShadows != 0) culledCasters.Add(r); return; }
                 mvpNow = cs.Mvp[slot]; hasMvpNow = true;
             }
             else hasMvpNow = false;
@@ -1149,6 +1178,7 @@ namespace Unity360.Engine
                 if (special >= SpecialLightVolume)
                 {
                     if (special == SpecialLightVolume && ms.Keywords.Contains("ADDITIVE_ON")) GatherVolume(v, r, md, sub, in world, mat, ms, v.Transparent);
+                    else if (special == SpecialGlowDecal) GatherGlow(v, r, mat, ms, in world);
                     continue;
                 }
                 if (special == SpecialStencilOnly)
@@ -1175,7 +1205,7 @@ namespace Unity360.Engine
                 d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? (Color)col : Color.white;
                 if (r.Block != null) ApplyBlock(r.Block, d);
                 d.Fill = FillOf(ms, r.Block);
-                d.Queue = QueueOf(ms, mat); d.Name = r.Name;
+                d.Queue = QueueOf(ms, mat); d.Name = r.Name; d.Cast = r.CastShadows;
                 d.Centered = centered; d.Center = center;
                 Add(v, d);
             }
@@ -1196,6 +1226,136 @@ namespace Unity360.Engine
         static float Value(MaterialState ms, MaterialState block, int id, float def) =>
             block != null && block.Floats.TryGetValue(id, out float b) ? b : ms != null && ms.Floats.TryGetValue(id, out float m) ? m : def;
 
+        /// <summary>Whether this camera's picture goes through the game's paper effect (the host's).</summary>
+        public static Func<NCamera, bool> Styled;
+        /// <summary>U360_ROOM=0: no map of the ground (no shadows; the fill lights by their place on the screen, as build 52).</summary>
+        static readonly bool roomMap = !SceneLook.Off && Environment.GetEnvironmentVariable("U360_ROOM") != "0";
+        public static bool RoomMap => roomMap && SpritesAsMeshes;
+        /// <summary>The sun's shadows are drawn (QualitySettings.shadows: the characters' round stand-in shows without them).</summary>
+        public static bool Shadows => RoomMap && !noShadows;
+        static readonly bool noShadows = Environment.GetEnvironmentVariable("U360_SHADOWS") == "0";
+        public const int MapTexels = 512;
+        static bool wantCasters;
+        static readonly List<NRenderer> culledCasters = new List<NRenderer>();
+
+        /// <summary>The ground's map for a view that looks down on it: from under the camera on, 32 units along its way and 52 across
+        /// (what a 60 degree camera 8 units up sees), more for a camera higher up; on its own texel grid, so a shadow's edge doesn't
+        /// crawl as the camera moves.</summary>
+        static bool PlaceGround(View v)
+        {
+            v.ShadowStrength = 0f;
+            if (!RoomMap || v.Camera.Ortho) return false;
+            var f = v.Camera.GameObject.Transform.Rotation * Vector3.forward;
+            float h = -v.Eye.z, l = MathF.Sqrt(f.x * f.x + f.y * f.y);
+            if (h < 1f || f.z < 0.15f) return false;
+            float deep = h <= 9f ? 32f : h <= 14f ? 48f : 64f, dx = l > 1e-3f ? f.x / l : 0f, dy = l > 1e-3f ? f.y / l : 0f;
+            v.MapW = MathF.Abs(dx) > 0.5f ? deep : deep * 1.625f; v.MapH = MathF.Abs(dy) > 0.5f || l <= 1e-3f ? deep : deep * 1.625f;
+            float tx = v.MapW / MapTexels, ty = v.MapH / MapTexels;
+            v.MapX = MathF.Floor((v.Eye.x + (dx * deep - v.MapW) * 0.5f) / tx) * tx;
+            v.MapY = MathF.Floor((v.Eye.y + (dy * deep - v.MapH) * 0.5f) / ty) * ty;
+            var sun = SceneLook.Sun(v);
+            if (sun == null || sun.Shadows == 0 || noShadows) return true;
+            var to = sun.GameObject.Transform.Rotation * Vector3.forward;
+            if (to.z < 0.2f) return true;
+            v.SunX = to.x / to.z; v.SunY = to.y / to.z; v.ShadowStrength = Mathf.Clamp01(sun.ShadowStrength);
+            return true;
+        }
+
+        static bool Casts(MaterialState ms) => SceneLook.Of(ms) is SceneLook l && l.Opaque && l.Lit;
+
+        /// <summary>
+        /// What casts shadows on a graded view's ground from outside its picture (the trees in front of the camera: a shadow that came
+        /// and went with its tree's own culling would flash). What it draws itself is drawn again by the glue (Draw.Cast).
+        /// </summary>
+        static void GatherCasters(View v)
+        {
+            float k = MathF.Sqrt(1f + v.SunX * v.SunX + v.SunY * v.SunY);
+            for (int i = 0; i < culledCasters.Count && v.Casters.Count < 160; i++)
+            {
+                var r = culledCasters[i];
+                if (r.CastShadows == 255 || r.Materials.Length == 0) continue;
+                float x, y, z, rad;
+                if (r.CullCache is SpriteCull s) { if (!s.HasCenter) continue; x = s.Center.x; y = s.Center.y; z = s.Center.z; rad = s.Radius; }
+                else if (r.CullCache is CullSlots c && c.SphereWorldVer >= 0) { x = c.Sx; y = c.Sy; z = c.Sz; rad = c.Sr; }
+                else continue;
+                if (-z + rad < 0.1f || v.SphereOut(x - z * v.SunX, y - z * v.SunY, 0f, rad * k)) continue;
+                var mat = r.Materials[0]; var ms = r.StateOf(0, mat);
+                if (r is NSpriteRenderer sr)
+                {
+                    if (sr.DrawMode != SpriteDrawMode.Simple || !Casts(ms)) continue;
+                    var info = Sprites.Of(sr.Sprite);
+                    if (info == null || info.Vertices.Length == 0) continue;
+                    var d = NewDraw();
+                    d.Kind = 1; d.Mesh = MeshOf(info, sr.FlipX, sr.FlipY, Sprites.RenderUvs(sr.Sprite)).Mesh; d.World = r.GameObject.Transform.WorldRef; d.Material = mat; d.Mat = ms;
+                    d.Texture = Sprites.BoundTexture(sr.Sprite); d.Color = sr.Color; d.Name = r.Name; d.Cast = r.CastShadows;
+                    if (d.Texture != null) v.Casters.Add(d);
+                    continue;
+                }
+                var md = r.FilterCache?.Data;
+                if (md == null) continue;
+                for (int sub = 0; sub < md.SubMeshes.Count && sub < r.Materials.Length; sub++)
+                {
+                    if (md.Topologies[sub] != MeshTopology.Triangles || md.SubMeshes[sub].Length == 0) continue;
+                    mat = r.Materials[sub]; ms = r.StateOf(sub, mat);
+                    if (!Casts(ms)) continue;
+                    var d = NewDraw();
+                    d.Mesh = md; d.SubMesh = sub; d.World = r.GameObject.Transform.WorldRef; d.Material = mat; d.Mat = ms; d.Name = r.Name; d.Cast = r.CastShadows; d.Owner = r;
+                    d.Texture = ms.Textures.TryGetValue(mainTexId, out var tx) ? tx : null;
+                    if (r.Block != null && r.Block.Textures.TryGetValue(mainTexId, out var bt) && bt != null) d.Texture = bt;
+                    if (d.Texture != null) v.Casters.Add(d);
+                }
+            }
+        }
+
+        // ---- the wind ----
+        static readonly int windTimerId = ShaderProps.Id("_WindTimer"), windDensityId = ShaderProps.Id("_WindDensity");
+        static int windAt = -1; static float windX, windY, windScale;
+        /// <summary>A "billboard" shader's place: its size and middle kept, its sides along the camera's.</summary>
+        static void Turn(View v, ref Matrix4x4 w)
+        {
+            float x = MathF.Sqrt(w.m00 * w.m00 + w.m10 * w.m10 + w.m20 * w.m20), y = MathF.Sqrt(w.m01 * w.m01 + w.m11 * w.m11 + w.m21 * w.m21),
+                z = MathF.Sqrt(w.m02 * w.m02 + w.m12 * w.m12 + w.m22 * w.m22);
+            ref readonly var c = ref v.ViewM;   // (its rows: the camera's right, up and back)
+            w.m00 = c.m00 * x; w.m10 = c.m01 * x; w.m20 = c.m02 * x;
+            w.m01 = c.m10 * y; w.m11 = c.m11 * y; w.m21 = c.m12 * y;
+            w.m02 = -c.m20 * z; w.m12 = -c.m21 * z; w.m22 = -c.m22 * z;
+        }
+        /// <summary>
+        /// The UberShaders' vertex animation (_ANIMATEVERTEX_ON): a vertex moves along its own x and y by the wind noise at its
+        /// place less a half, times its height (at most 1 and 0.2), the noise scrolling with _WindTimer. The noise hardly changes over one
+        /// plant, so the whole of it is a shear of its world matrix here.
+        /// </summary>
+        static void Sway(ref Matrix4x4 w, SceneLook look, float top)
+        {
+            if (look.Sway == 0) return;
+            if (windAt != Clock.FrameCount)
+            {
+                windAt = Clock.FrameCount;
+                var t = ShaderProps.Globals.Vectors.TryGetValue(windTimerId, out var tv) ? tv : default;
+                windX = t.x; windY = t.y;
+                windScale = (ShaderProps.Globals.Floats.TryGetValue(windDensityId, out float wd) ? wd : 0f) / 12f;
+            }
+            float x = w.m03 + 0.5f, y = w.m13 + 0.5f, most = 0.2f / Math.Max(0.2f, top);
+            float sx = look.SwayX ? WindNoise((x + windX) * windScale, (y + windX) * windScale) : -0.5f;
+            float sy = Mathf.Clamp(look.SwayY ? WindNoise((x + windY) * windScale, (y + windY) * windScale) : -0.5f, -most, most);
+            if (look.Sway == 2)
+            {
+                w.m03 += w.m00 * sx + w.m01 * sy; w.m13 += w.m10 * sx + w.m11 * sy; w.m23 += w.m20 * sx + w.m21 * sy;
+                sx = -sx; sy = -sy;
+            }
+            w.m01 += w.m00 * sx + w.m01 * sy; w.m11 += w.m10 * sx + w.m11 * sy; w.m21 += w.m20 * sx + w.m21 * sy;
+        }
+
+        // The game's PerlinNoise texture less a half (512 texels, its red 0.497 +- 0.128, 3 to 15 waves over it, most at 5 to 10): six
+        // waves of that strength and those lengths, tiling as it does; the texture itself is only on the GPU's side.
+        static readonly float[] windWaves = { 5f, 2f, 0.13f, -3f, 6f, 1.71f, 7f, -5f, 2.94f, 4f, 9f, 4.02f, -9f, 3f, 5.27f, 11f, 4f, 0.88f };
+        static float WindNoise(float u, float v)
+        {
+            float s = 0f;
+            for (int i = 0; i < 18; i += 3) s += MathF.Cos(6.2831853f * (windWaves[i] * u + windWaves[i + 1] * v) + windWaves[i + 2]);
+            return s * 0.074f;
+        }
+
         static void GatherVolume(View v, NRenderer r, MeshData md, int sub, in Matrix4x4 world, Material mat, MaterialState ms, List<Draw> to)
         {
             var d = NewDraw();
@@ -1212,6 +1372,8 @@ namespace Unity360.Engine
 
         static void GatherShapes(View v)
         {
+            float fills = 0f;
+            v.FillX = v.FillY = 0f;
             for (int i = 0; i < liveMeshes.Count; i++)
             {
                 var r = liveMeshes[i];
@@ -1222,7 +1384,7 @@ namespace Unity360.Engine
                 if (md == null || md.Vertices.Length == 0) continue;
                 var ms = r.StateOf(0, r.Materials[0]);
                 int special = Special(ms);
-                if (special < SpecialLightVolume) continue;
+                if (special < SpecialLightVolume || special == SpecialGlowDecal) continue;
                 ref readonly var world = ref r.GameObject.Transform.WorldRef;
                 if (Culled(v.VP, world, md.Bounds)) continue;
                 if (special == SpecialLightVolume) { GatherVolume(v, r, md, 0, in world, r.Materials[0], ms, v.Shapes); continue; }
@@ -1232,24 +1394,56 @@ namespace Unity360.Engine
                 var col = ms.Vectors.TryGetValue(colorId, out var mc) ? mc : Vector4.one;
                 var own = ms.Vectors.TryGetValue(instanceColorId, out var oc) ? oc : new Vector4(1f, 1f, 1f, 0f);
                 float inf = Value(null, r.Block, influenceId, ShaderProps.Globals.Floats.TryGetValue(influenceId, out float gi) ? gi : 1f);
-                float over = inf + (1f - own.w) * (1f - inf);
+                float over = inf + (special == SpecialLightFill ? own.w : 1f - own.w) * (1f - inf);   // (a fill's weighs its own alpha the other way)
                 float k = over * over * col.w * col.x * own.x * inf;   // its texel's red x alpha to come
                 if (k < 0.004f) continue;
-                float half = Math.Min(0.5f, 0.5f / Math.Max(0.1f, Value(ms, r.Block, projectionId, 1f)));
-                var q = shapeQuads.Count > shapesUsed ? shapeQuads[shapesUsed] : null;
-                if (q == null) shapeQuads.Add(q = new Vector3[4]);
-                shapesUsed++;
-                for (int c = 0; c < 4; c++)
-                {
-                    float x = (c & 1) != 0 ? half : -half, z = (c & 2) != 0 ? half : -half;
-                    float y = Mathf.Clamp(-(world.m20 * x + world.m22 * z + world.m23) / world.m21, -1f, 1f);
-                    q[c] = world.MultiplyPoint3x4(new Vector3(x, y, z));
-                }
+                var q = OnGround(ms, r.Block, in world);
                 var d = NewDraw();
                 d.Kind = 7; d.World = Matrix4x4.identity; d.Material = r.Materials[0]; d.Mat = ms; d.Name = r.Name; d.Renderer = (Renderer)r.Managed; d.Owner = r;
                 d.Texture = tex; d.Vertices = q; d.Uv = shapeUv; d.Triangles = shapeTris; d.Color = new Color(0f, 0f, 0f, k * 0.5f);   // (0..2 in the 8 bits: lightpool.frag)
-                v.Shapes.Add(d);
+                if (special == SpecialLightFill && v.Ground)
+                {
+                    // on the ground's map: what stands in it is lit by its own place along the box's axis (the map's one slope: theirs by weight)
+                    v.Fills.Add(d);
+                    fills += k; v.FillX += k * world.m01 / world.m21; v.FillY += k * world.m11 / world.m21;
+                }
+                else v.Shapes.Add(d);
             }
+            if (fills > 0f) { v.FillX /= fills; v.FillY /= fills; }
+        }
+        /// <summary>A decal box's picture on the ground (z = 0), where its axis, its own y, meets it.</summary>
+        static Vector3[] OnGround(MaterialState ms, MaterialState block, in Matrix4x4 world)
+        {
+            float half = Math.Min(0.5f, 0.5f / Math.Max(0.1f, Value(ms, block, projectionId, 1f)));
+            var q = shapeQuads.Count > shapesUsed ? shapeQuads[shapesUsed] : null;
+            if (q == null) shapeQuads.Add(q = new Vector3[4]);
+            shapesUsed++;
+            for (int c = 0; c < 4; c++)
+            {
+                float x = (c & 1) != 0 ? half : -half, z = (c & 2) != 0 ? half : -half;
+                float y = Mathf.Clamp(-(world.m20 * x + world.m22 * z + world.m23) / world.m21, -1f, 1f);
+                q[c] = world.MultiplyPoint3x4(new Vector3(x, y, z));
+            }
+            return q;
+        }
+
+        // BlendModes' "DecalSpriteLighting" (the altar's glow, the bridge torches' on the stones): a decal like the pools, on the
+        // screen, its texel blended with the picture under it by a mode of the shader's keyword and added on. Kind 8; Pass 1
+        // Hard Light. Modes done: Overlay (and what comes near it), Hard Light.
+        static void GatherGlow(View v, NRenderer r, Material mat, MaterialState ms, in Matrix4x4 world)
+        {
+            if (!ms.Textures.TryGetValue(mainTexId, out var tex) || tex == null || Math.Abs(world.m21) < 1e-4f) return;
+            bool hard = ms.Keywords.Contains("BLENDMODES_MODE_HARDLIGHT") || ms.Keywords.Contains("BLENDMODES_MODE_LINEARLIGHT") || ms.Keywords.Contains("BLENDMODES_MODE_VIVIDLIGHT");
+            if (!hard && !ms.Keywords.Contains("BLENDMODES_MODE_OVERLAY") && !ms.Keywords.Contains("BLENDMODES_MODE_SOFTLIGHT") && !ms.Keywords.Contains("BLENDMODES_MODE_HUE")) return;
+            var col = ms.Vectors.TryGetValue(colorId, out var mc) ? mc : Vector4.one;
+            float inf = Value(null, r.Block, influenceId, ShaderProps.Globals.Floats.TryGetValue(influenceId, out float gi) ? gi : 1f);
+            if (inf * col.w < 0.004f) return;
+            var d = NewDraw();
+            d.Kind = 8; d.Pass = hard ? 1 : 0; d.World = Matrix4x4.identity; d.Material = mat; d.Mat = ms; d.Name = r.Name; d.Renderer = (Renderer)r.Managed; d.Owner = r;
+            d.Texture = tex; d.Vertices = OnGround(ms, r.Block, in world); d.Uv = shapeUv; d.Triangles = shapeTris;
+            d.Color = new Color(col.x * inf, col.y * inf, col.z * inf, col.w * inf);
+            d.Queue = Math.Max(2500, QueueOf(ms, mat)); d.Centered = true; d.Center = new Vector3(world.m03, world.m13, world.m23);
+            Add(v, d);
         }
         static readonly List<Vector3[]> shapeQuads = new List<Vector3[]>();
         static int shapesUsed;
@@ -1259,6 +1453,16 @@ namespace Unity360.Engine
         static readonly int fillAlphaId = ShaderProps.Id("_FillAlpha"), fillColorId = ShaderProps.Id("_FillColor"), doorId = ShaderProps.Id("_FadeIntoDoor");
         /// <summary>UberShader's and the Spine characters' fill (lerp(texel x tint, alpha x _FillColor, _FillAlpha)): the block's values over the material's.</summary>
         static Color FillOf(MaterialState ms, MaterialState block)
+        {
+            var fill = PlainFill(ms, block);
+            var look = SceneLook.Of(ms);
+            if (look == null || !look.Emits) return fill;
+            // the glow on top of it, the sum no more than _MaxEmission (of a texel still to come: taken as a half)
+            float most = look.EmitMost - 0.5f * (1f - fill.a);
+            fill.r = Math.Max(fill.r, Math.Min(fill.r + look.Emit.x, most)); fill.g = Math.Max(fill.g, Math.Min(fill.g + look.Emit.y, most)); fill.b = Math.Max(fill.b, Math.Min(fill.b + look.Emit.z, most));
+            return fill;
+        }
+        static Color PlainFill(MaterialState ms, MaterialState block)
         {
             float a = 0f, door = 0f;
             bool has = (block != null && block.Floats.TryGetValue(fillAlphaId, out a)) || (ms != null && ms.Floats.TryGetValue(fillAlphaId, out a));
@@ -1309,7 +1513,7 @@ namespace Unity360.Engine
         }
 
         // Shaders drawn otherwise than as a textured, lit surface: Quick Outline's (the asset CloverPit's hover outline uses).
-        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2, SpecialNotDrawn = 3, SpecialLightVolume = 4, SpecialLightDecal = 5;
+        const int SpecialNone = 0, SpecialStencilOnly = 1, SpecialOutlineFill = 2, SpecialNotDrawn = 3, SpecialLightVolume = 4, SpecialLightDecal = 5, SpecialLightFill = 6, SpecialGlowDecal = 7;
         static readonly Dictionary<Shader, int> specialShaders = new Dictionary<Shader, int>();
         /// <summary>Shaders (by the start of their names) whose surfaces this port doesn't draw: ones the game renders only into
         /// a buffer for an effect that isn't run here. Set before the first scene.</summary>
@@ -1324,8 +1528,11 @@ namespace Unity360.Engine
             // (rp06's computer). "Custom/Outline Fill" draws the outline.
             k = n == "Custom/Outline Mask" ? SpecialStencilOnly : n == "Custom/Outline Fill" ? SpecialOutlineFill : SpecialNone;
             foreach (var start in NotDrawn) if (n.StartsWith(start, StringComparison.Ordinal)) k = SpecialNotDrawn;
+            if (n.StartsWith("COTL/ScreenSpaceOverlay_", StringComparison.Ordinal) || n == "Hidden/ScreenSpaceOverlayDummy") k = SpecialNotDrawn;   // over the whole picture: ConsoleHost3D.Clouds
             if (!SceneLook.Off && n == "COTL/StencilLighting_Volumetric") k = SpecialLightVolume;
             if (!SceneLook.Off && n == "COTL/StencilLighting_DecalSprite") k = SpecialLightDecal;
+            if (!SceneLook.Off && n == "COTL/StencilLighting_DecalSprite_Fill") k = SpecialLightFill;   // a whole room's
+            if (!SceneLook.Off && n.StartsWith("Hidden/BlendModes/DecalSpriteLighting", StringComparison.Ordinal)) k = SpecialGlowDecal;   // a light's glow on the ground
             specialShaders[sh] = k;
             return k;
         }
@@ -1558,6 +1765,67 @@ namespace Unity360.Engine
             for (int i = nv; i < cv; i++) { s.Va[i] = s.Va[0]; s.Ua[i] = s.Ua[0]; s.Ca[i] = s.Ca[0]; }
             if (ct > nt) Array.Clear(s.Ta, nt, ct - nt);
             LineDraws(v, r, s, bounds);
+        }
+
+        // ---- Graphics.DrawMesh: meshes scripts ask for, for this frame ----
+        // (AraTrail, the trails of bullets and thrown things, asks for its own in Camera.onPreCull)
+        sealed class Asked
+        {
+            public NCamera Camera; public int Layer; public Material Material; public MaterialState Block;
+            public Vector3[] V = Array.Empty<Vector3>(); public Vector2[] U = Array.Empty<Vector2>(); public Color32[] C = Array.Empty<Color32>(); public int[] T = Array.Empty<int>();
+            public Bounds Box;
+        }
+        static readonly List<Asked> asked = new List<Asked>();
+        static int askedUsed;
+
+        /// <summary>The mesh as it is now, in world space (the script fills it again for its next camera).</summary>
+        public static void AskMesh(MeshData md, int sub, in Matrix4x4 world, Material mat, int layer, NCamera cam, MaterialState block)
+        {
+            if (md == null || mat == null || (uint)sub >= (uint)md.SubMeshes.Count || md.Topologies[sub] != MeshTopology.Triangles) return;
+            int n = md.Vertices.Length, t = md.SubMeshes[sub].Length;
+            if (n == 0 || t == 0 || askedUsed >= 512) return;
+            if (asked.Count == askedUsed) asked.Add(new Asked());
+            var a = asked[askedUsed++];
+            a.Camera = cam; a.Layer = layer & 31; a.Material = mat; a.Block = block;
+            // room to the next 32 vertices and 48 indices, the rest a point: a trail's size moves every frame
+            int cv = (n + 31) & ~31, ct = (t + 47) / 48 * 48;
+            if (a.V.Length != cv) { a.V = new Vector3[cv]; a.U = new Vector2[cv]; a.C = new Color32[cv]; }
+            if (a.T.Length != ct) a.T = new int[ct];
+            var uv = md.Uv[0]; var col = md.Colors;
+            Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+            for (int i = 0; i < n; i++)
+            {
+                var p = world.MultiplyPoint3x4(md.Vertices[i]);
+                a.V[i] = p; lo = Vector3.Min(lo, p); hi = Vector3.Max(hi, p);
+                a.U[i] = uv != null && i < uv.Length ? (uv[i].w > 0f && uv[i].w != 1f ? new Vector2(uv[i].x / uv[i].w, uv[i].y / uv[i].w) : new Vector2(uv[i].x, uv[i].y)) : default;
+                a.C[i] = col != null && i < col.Length ? col[i] : new Color32(255, 255, 255, 255);
+            }
+            for (int i = n; i < cv; i++) { a.V[i] = a.V[0]; a.U[i] = a.U[0]; a.C[i] = a.C[0]; }
+            Array.Copy(md.SubMeshes[sub], a.T, t);
+            Array.Clear(a.T, t, ct - t);
+            a.Box = new Bounds((lo + hi) * 0.5f, hi - lo);
+        }
+
+        /// <summary>A new frame: what scripts asked for was for the last one alone (the host draws it once the frame has run).</summary>
+        public static void ForgetMeshesAsked()
+        {
+            for (int i = 0; i < askedUsed; i++) { asked[i].Material = null; asked[i].Camera = null; asked[i].Block = null; }
+            askedUsed = 0;
+        }
+
+        static void GatherAsked(View v, Asked a)
+        {
+            if (Culled(v.VP, Matrix4x4.identity, a.Box)) { CulledDraws++; return; }
+            var ms = MaterialState.Of(a.Material);
+            var d = NewDraw();
+            d.Kind = 5; d.World = Matrix4x4.identity; d.Material = a.Material; d.Mat = ms;
+            d.Texture = ms != null && ms.Textures.TryGetValue(mainTexId, out var tx) ? tx : null;
+            d.Color = ms != null && ms.Vectors.TryGetValue(colorId, out var col) ? (Color)col : Color.white;
+            if (a.Block != null) ApplyBlock(a.Block, d);
+            d.Vertices = a.V; d.Uv = a.U; d.Colors = a.C; d.Triangles = a.T;
+            d.Queue = QueueOf(ms, a.Material); d.Name = "Graphics.DrawMesh";
+            d.Centered = true; d.Center = a.Box.center;
+            Add(v, d);
         }
 
         static void LineDraws(View v, NLineRenderer r, Strip s, Bounds bounds)
@@ -1918,6 +2186,7 @@ namespace Unity360.Engine
             public int Epoch = -1, Props, Version, Replaced, Bind, Runtime, VpStamp, BlockProps, LayerId, LayerIndex;
             public Material Mat; public MaterialState Ms, Block; public Texture Tex; public Sprites.Info Info; public Vector2[] Verts;
             public bool Tinted; public Color Tint;   // the material's _Color (a scene shader's: SceneLook)
+            public SceneLook Sways; public Matrix4x4 Still; public float Top;   // moved by the wind: its place without, its height
 
             public bool Same(SpriteCull sc, NSpriteRenderer r) =>
                 Epoch == sc.Epoch && r.Materials.Length > 0 && ReferenceEquals(r.Materials[0], Mat) && Mat.m_CachedPtr != IntPtr.Zero
@@ -1951,11 +2220,12 @@ namespace Unity360.Engine
             }
             else
             {
-                if (sc.Stamp[slot] == vpStamp[slot]) { if ((sc.Culled & bit) != 0) { CulledDraws++; return; } }
+                if (sc.Stamp[slot] == vpStamp[slot]) { if ((sc.Culled & bit) != 0) { CulledDraws++; if (wantCasters && r.CastShadows != 0) culledCasters.Add(r); return; } }
                 // the camera moved: its sphere against the view first (surely out), the whole test only for one not kept
                 else if (sc.HasCenter && v.SphereOut(sc.Center.x, sc.Center.y, sc.Center.z, sc.Radius))
                 {
                     sc.Stamp[slot] = vpStamp[slot]; sc.Culled |= bit; CulledDraws++;
+                    if (wantCasters && r.CastShadows != 0) culledCasters.Add(r);
                     return;
                 }
                 var kept = sc.Kept != null && views.Count < 8 ? sc.Kept[slot] : null;
@@ -1965,6 +2235,7 @@ namespace Unity360.Engine
                     if (sc.Stamp[slot] != vpStamp[slot]) { sc.Stamp[slot] = vpStamp[slot]; sc.Culled &= ~bit; }
                     r.VisibleFrame = Clock.FrameCount;
                     k.Color = kept.Tinted ? r.Color * kept.Tint : r.Color;
+                    if (kept.Sways != null) { k.World = kept.Still; if (kept.Sways.Bill) Turn(v, ref k.World); Sway(ref k.World, kept.Sways, kept.Top); }
                     if (kept.VpStamp != vpStamp[slot]) { kept.VpStamp = vpStamp[slot]; k.Distance = SortDistance(v, k.Center); }
                     if (kept.LayerId != r.SortingLayerID) { kept.LayerId = r.SortingLayerID; kept.LayerIndex = SortingLayers.Index(kept.LayerId); }
                     k.SortLayer = kept.LayerIndex; k.SortOrder = r.SortingOrder;
@@ -2012,10 +2283,14 @@ namespace Unity360.Engine
                     sc.Stamp[slot] = vpStamp[slot];
                     if (Culled(v.VP, world, lb)) sc.Culled |= bit; else sc.Culled &= ~bit;
                 }
-                if ((sc.Culled & bit) != 0) { CulledDraws++; return; }
+                if ((sc.Culled & bit) != 0) { CulledDraws++; if (wantCasters && r.CastShadows != 0) culledCasters.Add(r); return; }
                 spriteCenter = sc.Center;
                 r.VisibleFrame = Clock.FrameCount;
             }
+            bool sways = scene != null && (scene.Sway != 0 || scene.Bill) && r.DrawMode == SpriteDrawMode.Simple;
+            var still = world; float top = info.LocalBounds.w;
+            if (sways && scene.Bill) Turn(v, ref world);
+            if (sways) Sway(ref world, scene, top);
             var uv = Sprites.RenderUvs(r.Sprite);
             if (r.DrawMode != SpriteDrawMode.Simple)
             {
@@ -2024,7 +2299,7 @@ namespace Unity360.Engine
                 var ds = NewDraw();
                 ds.Kind = 1; ds.Mesh = SpritesAsMeshes ? z.Mesh : null; ds.World = world; ds.Material = mat0; ds.Mat = ms0; ds.Texture = Sprites.BoundTexture(r.Sprite);
                 ds.Color = spriteColor; ds.Queue = queue; ds.Vertices = z.Verts; ds.Uv = z.Uv; ds.Triangles = z.Tris; ds.Renderer = (Renderer)r.Managed; ds.Name = r.Name;
-                ds.Centered = true; ds.Center = spriteCenter;
+                ds.Centered = true; ds.Center = spriteCenter; ds.Cast = r.CastShadows;
                 Look(ds, look, reveal, ms0, mat0, r.Block);
                 Add(v, ds);
                 return;
@@ -2043,10 +2318,10 @@ namespace Unity360.Engine
                 var d1 = ks != null ? ks.D : NewDraw();
                 d1.Kind = 1; d1.Mesh = sm.Mesh; d1.SubMesh = 0; d1.World = world; d1.Material = mat0; d1.Mat = ms0;
                 d1.Texture = btex; d1.Color = spriteColor; d1.Queue = queue; d1.Vertices = sm.Verts; d1.Uv = uv; d1.Triangles = sm.TrisFrom;
-                d1.Renderer = (Renderer)r.Managed; d1.Name = r.Name; d1.Centered = true; d1.Center = spriteCenter;
+                d1.Renderer = (Renderer)r.Managed; d1.Name = r.Name; d1.Centered = true; d1.Center = spriteCenter; d1.Cast = r.CastShadows;
                 Look(d1, look, reveal, ms0, mat0, r.Block);
                 Add(v, d1);
-                if (ks != null) { ks.Tinted = tinted; ks.Tint = tint; ks.Keep(sc, r, info, vpStamp[slot]); }
+                if (ks != null) { ks.Tinted = tinted; ks.Tint = tint; ks.Sways = sways ? scene : null; ks.D.Moves = sways; ks.Still = still; ks.Top = top; ks.Keep(sc, r, info, vpStamp[slot]); }
                 if (was != null) CompareKept(was, d1, r);
                 return;
             }

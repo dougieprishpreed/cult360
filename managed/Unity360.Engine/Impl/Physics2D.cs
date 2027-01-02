@@ -1139,9 +1139,15 @@ namespace Unity360.Engine
             {
                 if (!contacts.TryGetValue(k, out var ct)) continue;
                 contacts.Remove(k);
-                if (CallbacksOnDisable) Send(ct, 2);
+                if (!CallbacksOnDisable) continue;
+                var was = leaving;
+                leaving = c;
+                try { Send(ct, 2); } finally { leaving = was; }
             }
         }
+        // The collider going off: its object is inactive by now, its scripts hear of the exit all the same (Cult of the Lamb's
+        // first fight: the intro's lighting volume ends its override in OnTriggerExit2D as it is switched off).
+        static NCollider2D leaving;
 
         public static void Step(float dt)
         {
@@ -1546,7 +1552,7 @@ namespace Unity360.Engine
         /// <summary>Messages go to the collider's GameObject and, if different, its rigidbody's GameObject.</summary>
         static void Deliver(NCollider2D self, NCollider2D other, bool trigger, int phase)
         {
-            if (!Alive(self) || self.GameObject == null || !self.GameObject.ActiveInHierarchy) return;
+            if (!Alive(self) || self.GameObject == null || (!self.GameObject.ActiveInHierarchy && !ReferenceEquals(self, leaving))) return;
             string name = trigger ? triggerNames[phase] : collisionNames[phase];
             object arg;
             if (trigger) arg = other.Managed;
@@ -1607,7 +1613,7 @@ namespace Unity360.Engine
                         : (phase == 0 ? ms.OnCollisionEnter2D : phase == 1 ? ms.OnCollisionStay2D : ms.OnCollisionExit2D);
                     if (m == null) continue;
                     var r = Behaviours.Send(b, m, arg);
-                    if (r is System.Collections.IEnumerator e) Coroutines.Start(b, e);
+                    if (r is System.Collections.IEnumerator e && go.ActiveInHierarchy) Coroutines.Start(b, e);
                 }
             }
             finally

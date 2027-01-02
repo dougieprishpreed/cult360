@@ -186,9 +186,11 @@ namespace Unity360.Engine
                 var file = (r as NAsset)?.Source?.File?.Name;
                 if (file != null && (file.StartsWith("globalgamemanagers", StringComparison.Ordinal) || file.Contains("unity default resources") || file.Contains("unity_builtin_extra")))
                     return false;
-                // Loaded GameObjects and components are prefabs' (scene objects aren't loaded assets here).
-                if (r is NGameObject g) return !g.DontDestroy;
-                if (r is NComponent c) return c.GameObject != null && c.GameObject.Persistent && !c.GameObject.DontDestroy;
+                // Of GameObjects and components, the prefabs' alone: a scene file's own objects are live, whatever holds them.
+                // (They counted too, which cost nothing while every pass ran between scenes; the one the game asks for as it
+                // changes rooms took the main camera, and nothing of the next room worked: the first run past the first fight.)
+                if (r is NGameObject g) return g.IsAsset && !g.DontDestroy;
+                if (r is NComponent c) return c.GameObject != null && c.GameObject.IsAsset && !c.GameObject.DontDestroy;
                 return true;
             }
             // Run-time assets (Sprite.Create, new Texture2D/Material/Mesh), as Unity unloads them too.

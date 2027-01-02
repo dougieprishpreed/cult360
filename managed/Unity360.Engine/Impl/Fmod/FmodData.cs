@@ -445,28 +445,139 @@ namespace Unity360.Engine.Fmod
         public int LengthMs => (int)Math.Round(End * 1000);
     }
 
+    /// <summary>
+    /// A bank's nodes, buses or events, each read from the bank's text when first asked for: only where each one lies is noted
+    /// as the bank loads. Whole, DLC1_Env's 1,023 nodes were 4 MB of objects made in the frame of a fight's first hit, for one
+    /// sound of them (run 19: 91 ms), and Master's 7,400 took 462 ms.
+    /// </summary>
+    sealed class FTable<T> where T : class
+    {
+        readonly byte[] text;
+        readonly Func<string, object, T> read;
+        readonly Dictionary<ulong, int> at;
+        readonly Dictionary<string, T> made = new Dictionary<string, T>();
+
+        public FTable(byte[] text, Dictionary<ulong, int> at, Func<string, object, T> read) { this.text = text; this.at = at; this.read = read; }
+
+        public int Count => at.Count;
+
+        public bool TryGetValue(string id, out T v)
+        {
+            v = null;
+            if (id == null) return false;
+            if (made.TryGetValue(id, out v)) return true;
+            ulong h = Hash;
+            foreach (char c in id) h = (h ^ c) * Prime;
+            if (!at.TryGetValue(h, out int p)) return false;
+            int end = p;
+            FBankText.Skip(text, ref end);
+            v = made[id] = read(id, FJson.Parse(Encoding.UTF8.GetString(text, p, end - p)));
+            return true;
+        }
+
+        /// <summary>Their ids, in the bank's order.</summary>
+        public IEnumerable<string> Ids()
+        {
+            foreach (int p in at.Values)
+            {
+                int q = p - 2;   // the key's closing quote, before its ':'
+                int start = q - 1;
+                while (text[start] != '"') start--;
+                yield return Encoding.UTF8.GetString(text, start + 1, q - start - 1);
+            }
+        }
+
+        internal const ulong Hash = 14695981039346656037UL, Prime = 1099511628211UL;
+    }
+
+    /// <summary>A converted bank's text (tools/convert_fmod.py writes it without spaces; ids are plain ASCII).</summary>
+    static class FBankText
+    {
+        /// <summary>Past the value at i.</summary>
+        public static void Skip(byte[] s, ref int i)
+        {
+            int depth = 0;
+            do
+            {
+                byte c = s[i++];
+                if (c == '"') { while (s[i] != '"') i += s[i] == '\\' ? 2 : 1; i++; }
+                else if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']') depth--;
+                else if (depth == 0) while (i < s.Length && s[i] != ',' && s[i] != '}' && s[i] != ']') i++;   // a number, true, false, null
+            } while (depth > 0);
+        }
+
+        /// <summary>Where each of the object at i's values starts, by its key's hash; i goes past the object.</summary>
+        public static Dictionary<ulong, int> Places(byte[] s, ref int i)
+        {
+            var d = new Dictionary<ulong, int>();
+            i++;
+            if (s[i] == '}') { i++; return d; }
+            while (true)
+            {
+                ulong h = Key(s, ref i);
+                d[h] = i;
+                Skip(s, ref i);
+                if (s[i++] == '}') return d;
+            }
+        }
+
+        /// <summary>The hash of the key at i; i goes past it and its ':'.</summary>
+        public static ulong Key(byte[] s, ref int i)
+        {
+            ulong h = FTable<FNode>.Hash;
+            i++;
+            while (s[i] != '"') h = (h ^ s[i++]) * FTable<FNode>.Prime;
+            i += 2;
+            return h;
+        }
+    }
+
     sealed class FBank
     {
         public string Name;
         public readonly Dictionary<string, FParam> Params = new Dictionary<string, FParam>();
-        public readonly Dictionary<string, FNode> Nodes = new Dictionary<string, FNode>();
-        public readonly Dictionary<string, FBus> Buses = new Dictionary<string, FBus>();
-        public readonly Dictionary<string, FEvent> Events = new Dictionary<string, FEvent>();
+        public FTable<FNode> Nodes;
+        public FTable<FBus> Buses;
+        public FTable<FEvent> Events;
         public int References;
 
         public static FBank Load(string path, string name)
         {
-            var root = FJson.Parse(Platform.ReadText(path));
+            byte[] text = File.ReadAllBytes(path);
             var b = new FBank { Name = name };
-            var ps = FJson.Obj(root, "parameters");
-            if (ps != null)
-                foreach (var kv in ps) b.Params[kv.Key] = FParam.Read(kv.Key, kv.Value);
-            var ns = FJson.Obj(root, "nodes");
-            if (ns != null) foreach (var kv in ns) b.Nodes[kv.Key] = FNode.Read(kv.Key, kv.Value);
-            var bs = FJson.Obj(root, "buses");
-            if (bs != null) foreach (var kv in bs) b.Buses[kv.Key] = FBus.Read(kv.Key, kv.Value);
-            var es = FJson.Obj(root, "events");
-            if (es != null) foreach (var kv in es) b.Events[kv.Key] = FEvent.Read(kv.Key, kv.Value, b);
+            Dictionary<ulong, int> nodes = null, buses = null, events = null;
+            int i = 1;
+            while (i < text.Length && text[i] == '"')
+            {
+                int k = i + 1;
+                FBankText.Key(text, ref i);
+                switch (Encoding.UTF8.GetString(text, k, i - 2 - k))
+                {
+                    case "nodes": nodes = FBankText.Places(text, ref i); break;
+                    case "buses": buses = FBankText.Places(text, ref i); break;
+                    case "events": events = FBankText.Places(text, ref i); break;
+                    case "parameters":
+                        {
+                            int from = i;
+                            FBankText.Skip(text, ref i);
+                            if (FJson.Parse(Encoding.UTF8.GetString(text, from, i - from)) is Dictionary<string, object> ps)
+                                foreach (var kv in ps) b.Params[kv.Key] = FParam.Read(kv.Key, kv.Value);
+                            break;
+                        }
+                    default: FBankText.Skip(text, ref i); break;
+                }
+                i++;   // ',' or the end's '}'
+            }
+            var none = new Dictionary<ulong, int>();
+            b.Nodes = new FTable<FNode>(text, nodes ?? none, FNode.Read);
+            b.Buses = new FTable<FBus>(text, buses ?? none, FBus.Read);
+            b.Events = new FTable<FEvent>(text, events ?? none, (id, o) =>
+            {
+                var e = FEvent.Read(id, o, b);
+                e.Path = FmodStudio.PathOf(id);
+                return e;
+            });
             return b;
         }
     }

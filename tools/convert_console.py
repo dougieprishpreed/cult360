@@ -333,6 +333,13 @@ def resize(img, w, h):
     return np.asarray(im.resize((w, h), Image.LANCZOS)).copy()
 
 
+def is_strip(w, h):
+    """A table of colours laid out in a strip (the colour grades' 1024 x 32, the paper palettes' 256 x 32, ramps): each texel
+    is a colour the picture takes as it is, so it stays BGRA8; fitted to DXT1's two colours a block the grades shifted by up
+    to 30 of 255."""
+    return min(w, h) <= 32 and max(w, h) >= 8 * min(w, h)
+
+
 def convert(src, dst, max_size, screen_scale=SCREEN_SCALE, scale_from=SCALE_FROM):
     for prefix, cap in SMALLER.items():
         if os.path.basename(src).startswith(prefix):
@@ -360,12 +367,12 @@ def convert(src, dst, max_size, screen_scale=SCREEN_SCALE, scale_from=SCALE_FROM
     # Point-sampled pixel art keeps its exact texels (BGRA8) up to --bgra-max; single-channel
     # font atlases (SDF) above 256 px go to DXT5's alpha, whose 8-level ramps suit distances.
     big_alpha = fmt == 1 and max(sw, sh) > 256
-    small = sw * sh <= 64 * 64 or max(sw, sh) <= BGRA_MAX
+    small = sw * sh <= 64 * 64 or max(sw, sh) <= BGRA_MAX or is_strip(ow, oh)
     if (sw % 4 or sh % 4) and not small and (big_alpha or fmt != 1):
         img = fit4(img)
         sh, sw = img.shape[:2]
         alpha = img[..., 3]
-    if not big_alpha and (fmt == 1 or sw % 4 or sh % 4 or small):
+    if not big_alpha and (fmt == 1 or sw % 4 or sh % 4 or small or is_strip(ow, oh)):
         kind = 3
         payload = img[..., [2, 1, 0, 3]].tobytes()   # BGRA
     elif alpha.min() == 255 or np.all((alpha == 0) | (alpha == 255)):

@@ -52,25 +52,55 @@ namespace Unity360.Engine
                 case System.Collections.Generic.List<int> li: return ListItems<int>.Of(li);
                 case null: return null;
             }
-            return list.GetType().GetField("_items", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)?.GetValue(list) as Array;
+            return Resized(list, -1, out var items) ? items : References(list) ? ListItems<object>.Of(AsObjects(list)) : null;
         }
 
+        // (No reflection into List<T>: the compiled player has none of its private fields.)
         public static void L_UnityEngine_NoAllocHelpers__ResizeList(object list, int size)
         {
-            if (list == null) return;
-            var t = list.GetType();
-            var bf = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-            var items = t.GetField("_items", bf);
-            var arr = items.GetValue(list) as Array;
-            if (arr == null || arr.Length < size)
+            if (list == null || size < 0 || Resized(list, size, out _)) return;
+            if (!References(list)) { Log.Line("NoAllocHelpers.ResizeList: no case for " + list.GetType()); return; }
+            var l = AsObjects(list);
+            ref var items = ref ListItems<object>.Ref(l);
+            if (items.Length < size)
             {
-                var n = Array.CreateInstance(t.GetGenericArguments()[0], size);
-                if (arr != null) Array.Copy(arr, n, arr.Length);
-                items.SetValue(list, n);
+                var n = (object[])Array.CreateInstance(items.GetType().GetElementType(), size);   // (its own element type, not object)
+                Array.Copy(items, n, l.Count);
+                items = n;
             }
-            t.GetField("_size", bf).SetValue(list, size);
-            var ver = t.GetField("_version", bf);
-            if (ver != null) ver.SetValue(list, (int)ver.GetValue(list) + 1);
+            System.Runtime.InteropServices.CollectionsMarshal.SetCount(l, size);
+        }
+
+        static bool References(object list) => list is System.Collections.Generic.IEnumerable<object>;
+
+        // A list of references, its type put aside: every List of references has the one layout.
+        static System.Collections.Generic.List<object> AsObjects(object list) => System.Runtime.CompilerServices.Unsafe.As<System.Collections.Generic.List<object>>(list);
+
+        // A list of values: its array, its count set first (size -1: left as it is); false for another.
+        static bool Resized(object list, int size, out Array items)
+        {
+            switch (list)
+            {
+                case System.Collections.Generic.List<Vector3> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Vector2> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Vector4> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Color32> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Color> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<int> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<ushort> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<float> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Matrix4x4> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<BoneWeight> l: items = Set(l, size); return true;
+                case System.Collections.Generic.List<Plane> l: items = Set(l, size); return true;
+            }
+            items = null;
+            return false;
+        }
+
+        static Array Set<T>(System.Collections.Generic.List<T> l, int size)
+        {
+            if (size >= 0) System.Runtime.InteropServices.CollectionsMarshal.SetCount(l, size);
+            return ListItems<T>.Of(l);
         }
 
     }

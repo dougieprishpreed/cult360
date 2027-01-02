@@ -1545,11 +1545,18 @@ namespace Unity360.Engine
             if (!rectProps.TryGetValue(tg.B.Attribute, out var p)) return false;
             int k = p.k;
             Vector2 Get2() => p.field == "m_AnchoredPosition" ? rt.AnchoredPosition : p.field == "m_SizeDelta" ? rt.SizeDelta : p.field == "m_AnchorMin" ? rt.AnchorMin : p.field == "m_AnchorMax" ? rt.AnchorMax : rt.Pivot;
+            // The pause menu's "Left" column: its animator bound it at 0, before its first layout, and put it back there each
+            // frame, half its panel off the screen's corner (NRectTransform.Drive).
+            var driven = (DrivenTransformProperties)((p.field switch
+            {
+                "m_AnchoredPosition" or "m_LocalPosition" => 2, "m_LocalScale" => 32, "m_AnchorMin" => 256, "m_AnchorMax" => 1024, "m_SizeDelta" => 4096, _ => 16384,
+            }) << k);
             if (p.field == "m_LocalPosition" || p.field == "m_LocalScale")
             {
                 tg.Default[0] = p.field == "m_LocalPosition" ? rt.LocalPosition[k] : rt.LocalScale[k];
                 tg.Set = v =>
                 {
+                    if (rt.Driven(driven)) return;
                     if (p.field == "m_LocalPosition") { var lp = rt.LocalPosition; lp[k] = v; rt.LocalPosition = lp; }
                     else { var ls = rt.LocalScale; ls[k] = v; rt.LocalScale = ls; }
                     rt.Invalidate();
@@ -1559,6 +1566,7 @@ namespace Unity360.Engine
             tg.Default[0] = Get2()[k];
             tg.Set = v =>
             {
+                if (rt.Driven(driven)) return;
                 var cur = Get2(); cur[k] = v;
                 switch (p.field)
                 {

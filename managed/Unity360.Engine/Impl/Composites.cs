@@ -87,88 +87,122 @@ namespace Unity360.Engine
 
         /// <summary>
         /// The outline of the union of regions (each a set of closed loops, filled by the even-odd rule). Every edge is cut
-        /// where another region's edges meet it; the parts inside another region go, as do two regions' shared borders; what is
-        /// left is joined into loops with the inside on the left.
+        /// wherever another meets it or has a corner within Near of it, until none does; what is left meets only at corners, so
+        /// each piece has one state on either side, and those with the inside on one side alone close into loops (the inside on
+        /// the left) however nearly two regions' borders coincide.
         /// </summary>
         public static List<Vector2[]> Union(List<List<Vector2[]>> regions)
         {
-            int n = regions.Count;
-            var loops = new List<Vector2[]>[n];
-            var boxes = new Rect[n];
-            for (int r = 0; r < n; r++)
-            {
-                loops[r] = new List<Vector2[]>();
-                float x0 = float.MaxValue, y0 = float.MaxValue, x1 = float.MinValue, y1 = float.MinValue;
-                for (int i = 0; i < regions[r].Count; i++)
-                {
-                    var l = Geometry.Ccw(regions[r][i]);
-                    int depth = 0;
-                    for (int j = 0; j < regions[r].Count; j++) if (i != j && Geometry.Contains(regions[r][j], l[0])) depth++;
-                    if ((depth & 1) != 0) { l = (Vector2[])l.Clone(); Array.Reverse(l); }
-                    loops[r].Add(l);
-                    foreach (var p in l) { x0 = Math.Min(x0, p.x); y0 = Math.Min(y0, p.y); x1 = Math.Max(x1, p.x); y1 = Math.Max(y1, p.y); }
-                }
-                boxes[r] = Rect.MinMaxRect(x0 - Near, y0 - Near, x1 + Near, y1 + Near);
-            }
-            // points within Near of each other share an index
-            var points = new List<Vector2>();
+            var px = new List<double>(); var py = new List<double>();
             var grid = new Dictionary<(int, int), List<int>>();
-            const float cell = 0.01f;
-            int Point(Vector2 p)
+            const double cell = 0.01;
+            // points within Near of each other share an index
+            int Point(double x, double y)
             {
-                int cx = (int)Math.Floor(p.x / cell), cy = (int)Math.Floor(p.y / cell);
-                for (int y = cy - 1; y <= cy + 1; y++)
-                    for (int x = cx - 1; x <= cx + 1; x++)
-                        if (grid.TryGetValue((x, y), out var at))
-                            foreach (int k in at) if ((points[k] - p).sqrMagnitude <= Near * Near) return k;
+                int cx = (int)Math.Floor(x / cell), cy = (int)Math.Floor(y / cell);
+                for (int gy = cy - 1; gy <= cy + 1; gy++)
+                    for (int gx = cx - 1; gx <= cx + 1; gx++)
+                        if (grid.TryGetValue((gx, gy), out var at))
+                            foreach (int k in at) { double ex = px[k] - x, ey = py[k] - y; if (ex * ex + ey * ey <= Near * Near) return k; }
                 if (!grid.TryGetValue((cx, cy), out var own)) grid[(cx, cy)] = own = new List<int>();
-                own.Add(points.Count);
-                points.Add(p);
-                return points.Count - 1;
+                own.Add(px.Count); px.Add(x); py.Add(y);
+                return px.Count - 1;
             }
-            foreach (var rl in loops) foreach (var l in rl) foreach (var p in l) Point(p);
+            // the pieces: a region's piece met twice is none (even-odd)
+            var pieces = new HashSet<(int A, int B, int R)>();
+            void Toggle(HashSet<(int A, int B, int R)> to, int a, int b, int r)
+            {
+                if (a == b) return;
+                var k = a < b ? (a, b, r) : (b, a, r);
+                if (!to.Remove(k)) to.Add(k);
+            }
+            for (int r = 0; r < regions.Count; r++)
+                foreach (var l in regions[r])
+                {
+                    if (l.Length < 3) continue;
+                    int first = Point(l[0].x, l[0].y), last = first;
+                    for (int i = 1; i < l.Length; i++) { int k = Point(l[i].x, l[i].y); Toggle(pieces, last, k, r); last = k; }
+                    Toggle(pieces, last, first, r);
+                }
 
-            var kept = new HashSet<(int, int)>();
-            var next = new Dictionary<int, List<int>>();
-            var cuts = new List<float>();
-            for (int r = 0; r < n; r++)
-                foreach (var l in loops[r])
-                    for (int e = 0; e < l.Length; e++)
+            var cuts = new List<(double T, int P)>();
+            for (int round = 0; round < 16; round++)
+            {
+                var all = new (int A, int B, int R)[pieces.Count];
+                pieces.CopyTo(all);
+                var done = new HashSet<(int A, int B, int R)>();
+                bool cut = false;
+                int corners = px.Count;
+                foreach (var e in all)
+                {
+                    double ax = px[e.A], ay = py[e.A], dx = px[e.B] - ax, dy = py[e.B] - ay, len = Math.Sqrt(dx * dx + dy * dy);
+                    dx /= len; dy /= len;
+                    double x0 = Math.Min(ax, px[e.B]) - Near, x1 = Math.Max(ax, px[e.B]) + Near, y0 = Math.Min(ay, py[e.B]) - Near, y1 = Math.Max(ay, py[e.B]) + Near;
+                    cuts.Clear();
+                    for (int k = 0; k < corners; k++)
                     {
-                        Vector2 a = l[e], b = l[(e + 1) % l.Length], d = b - a;
-                        float len = d.magnitude;
-                        if (len < Near) continue;
-                        var u = d / len;
-                        cuts.Clear(); cuts.Add(0f); cuts.Add(len);
-                        var eb = Rect.MinMaxRect(Math.Min(a.x, b.x), Math.Min(a.y, b.y), Math.Max(a.x, b.x), Math.Max(a.y, b.y));
-                        for (int o = 0; o < n; o++)
-                        {
-                            if (o == r || eb.xMin > boxes[o].xMax || eb.xMax < boxes[o].xMin || eb.yMin > boxes[o].yMax || eb.yMax < boxes[o].yMin) continue;
-                            foreach (var ol in loops[o])
-                                for (int f = 0; f < ol.Length; f++) Cut(a, u, len, ol[f], ol[(f + 1) % ol.Length], cuts);
-                        }
-                        cuts.Sort();
-                        for (int k = 0; k + 1 < cuts.Count; k++)
-                        {
-                            if (cuts[k + 1] - cuts[k] < Near) { cuts[k + 1] = cuts[k]; continue; }
-                            var mid = a + u * ((cuts[k] + cuts[k + 1]) * 0.5f);
-                            bool keep = true;
-                            for (int o = 0; o < n && keep; o++)
-                            {
-                                if (o == r || !boxes[o].Contains(mid)) continue;
-                                int side = Border(loops[o], mid, u);
-                                // on the other's border: the same way (one of the two stays), the other way (inside the union)
-                                if (side != 0) keep = side > 0 && r < o;
-                                else keep = !Inside(loops[o], mid);
-                            }
-                            if (!keep) continue;
-                            int p = Point(a + u * cuts[k]), q = Point(a + u * cuts[k + 1]);
-                            if (p == q || !kept.Add((p, q))) continue;
-                            if (!next.TryGetValue(p, out var outs)) next[p] = outs = new List<int>();
-                            outs.Add(q);
-                        }
+                        double x = px[k], y = py[k];
+                        if (x < x0 || x > x1 || y < y0 || y > y1 || k == e.A || k == e.B) continue;
+                        double t = (x - ax) * dx + (y - ay) * dy;
+                        if (t > 0 && t < len && Math.Abs(dx * (y - ay) - dy * (x - ax)) <= Near) cuts.Add((t, k));
                     }
+                    foreach (var o in all)
+                    {
+                        if (o.A == e.A || o.B == e.B || o.A == e.B || o.B == e.A) continue;
+                        double cx = px[o.A], cy = py[o.A], fx = px[o.B], fy = py[o.B];
+                        if ((cx < x0 && fx < x0) || (cx > x1 && fx > x1) || (cy < y0 && fy < y0) || (cy > y1 && fy > y1)) continue;
+                        double sp = dx * (cy - ay) - dy * (cx - ax), sq = dx * (fy - ay) - dy * (fx - ax);
+                        if (Math.Abs(sp) <= Near || Math.Abs(sq) <= Near || (sp > 0) == (sq > 0)) continue;   // an end near this edge cuts it above
+                        double s = sp / (sp - sq), x = cx + (fx - cx) * s, y = cy + (fy - cy) * s, t = (x - ax) * dx + (y - ay) * dy;
+                        if (t > Near && t < len - Near) { int k = Point(x, y); if (k != e.A && k != e.B) cuts.Add((t, k)); }
+                    }
+                    if (cuts.Count == 0) { Toggle(done, e.A, e.B, e.R); continue; }
+                    cut = true;
+                    cuts.Sort((a, b) => a.T != b.T ? a.T.CompareTo(b.T) : a.P.CompareTo(b.P));
+                    int from = e.A;
+                    foreach (var c in cuts) { Toggle(done, from, c.P, e.R); from = c.P; }
+                    Toggle(done, from, e.B, e.R);
+                }
+                pieces = done;
+                if (!cut) break;
+            }
 
+            // the same piece of several regions is one, with the regions it borders
+            var sorted = new List<(int A, int B, int R)>(pieces);
+            sorted.Sort((a, b) => a.A != b.A ? a.A.CompareTo(b.A) : a.B != b.B ? a.B.CompareTo(b.B) : a.R.CompareTo(b.R));
+            var beyond = new bool[regions.Count];
+            var next = new Dictionary<int, List<int>>();
+            for (int i = 0, end; i < sorted.Count; i = end)
+            {
+                var e = sorted[i];
+                for (end = i + 1; end < sorted.Count && sorted[end].A == e.A && sorted[end].B == e.B; end++) { }
+                // a ray from its middle, across it: which regions lie just beyond it, and (those it borders turned over) before it
+                bool up = Math.Abs(px[e.B] - px[e.A]) >= Math.Abs(py[e.B] - py[e.A]);
+                var along = up ? px : py; var across = up ? py : px;
+                double mx = (along[e.A] + along[e.B]) * 0.5, my = (across[e.A] + across[e.B]) * 0.5;
+                Array.Clear(beyond, 0, beyond.Length);
+                for (int k = 0; k < sorted.Count; k++)
+                {
+                    if (k == i) { k = end - 1; continue; }
+                    var o = sorted[k];
+                    double ox = along[o.A], ux = along[o.B];
+                    if ((ox > mx) == (ux > mx)) continue;
+                    if (across[o.A] + (across[o.B] - across[o.A]) * ((mx - ox) / (ux - ox)) > my) beyond[o.R] = !beyond[o.R];
+                }
+                bool after = false, before = false;
+                foreach (bool b in beyond) after |= b;
+                for (int k = i; k < end; k++) beyond[sorted[k].R] = !beyond[sorted[k].R];
+                foreach (bool b in beyond) before |= b;
+                if (after == before) continue;
+                // the inside on the left: above an edge going right, beside (x less) one going up
+                bool forward = (along[e.B] > along[e.A]) == (up ? after : !after) ;
+                int p = forward ? e.A : e.B, q = forward ? e.B : e.A;
+                if (!next.TryGetValue(p, out var outs)) next[p] = outs = new List<int>();
+                outs.Add(q);
+            }
+
+            var points = new List<Vector2>(px.Count);
+            for (int i = 0; i < px.Count; i++) points.Add(new Vector2((float)px[i], (float)py[i]));
             var result = new List<Vector2[]>();
             var starts = new List<int>(next.Keys);
             var path = new List<int>();
@@ -202,45 +236,6 @@ namespace Unity360.Engine
                     if (path.Count >= 3) { var loop = Tidy(path, points); if (loop != null) result.Add(loop); }
                 }
             return result;
-        }
-
-        // Where segment p-q meets the edge a + u * t (0..len): its crossing, or its ends lying on the edge.
-        static void Cut(Vector2 a, Vector2 u, float len, Vector2 p, Vector2 q, List<float> cuts)
-        {
-            float sp = u.x * (p.y - a.y) - u.y * (p.x - a.x), sq = u.x * (q.y - a.y) - u.y * (q.x - a.x);
-            if ((sp > Near && sq > Near) || (sp < -Near && sq < -Near)) return;
-            float tp = (p.x - a.x) * u.x + (p.y - a.y) * u.y, tq = (q.x - a.x) * u.x + (q.y - a.y) * u.y;
-            bool onP = Math.Abs(sp) <= Near, onQ = Math.Abs(sq) <= Near;
-            if (onP && tp > Near && tp < len - Near) cuts.Add(tp);
-            if (onQ && tq > Near && tq < len - Near) cuts.Add(tq);
-            if (onP || onQ) return;
-            float t = tp + (tq - tp) * (sp / (sp - sq));
-            if (t > Near && t < len - Near) cuts.Add(t);
-        }
-
-        // 1: p lies on an edge running the way of u, -1: on one running against it, 0: on none.
-        static int Border(List<Vector2[]> loops, Vector2 p, Vector2 u)
-        {
-            foreach (var l in loops)
-                for (int i = 0; i < l.Length; i++)
-                {
-                    Vector2 a = l[i], e = l[(i + 1) % l.Length] - a;
-                    float len = e.magnitude;
-                    if (len < Near) continue;
-                    e /= len;
-                    float t = (p.x - a.x) * e.x + (p.y - a.y) * e.y, s = e.x * (p.y - a.y) - e.y * (p.x - a.x);
-                    if (Math.Abs(s) > Near || t < -Near || t > len + Near) continue;
-                    float along = e.x * u.x + e.y * u.y;
-                    if (Math.Abs(along) > 0.99f) return along > 0 ? 1 : -1;
-                }
-            return 0;
-        }
-
-        static bool Inside(List<Vector2[]> loops, Vector2 p)
-        {
-            bool c = false;
-            foreach (var l in loops) if (Geometry.Contains(l, p)) c = !c;
-            return c;
         }
 
         // Points in the middle of straight runs left out; null for a sliver.

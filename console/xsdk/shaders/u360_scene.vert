@@ -22,7 +22,7 @@ layout(set = 1, binding = 0) uniform Draw {
     vec4 over;         // the woods' colour of its own, 1 to use it
     vec4 dith;         // the dithered fade: on, by the distance below the player, threshold, smoothness
     vec4 cam;          // 1 / the camera's fade distance (0 none), the radial offset, 1 off while the occlusion is, 1 with the height over the player
-    vec4 more;         // y 1: the mesh has no normals
+    vec4 more;         // y 1: the mesh has no normals; the wobble's size and steps a second
 } D;
 
 layout(set = 2, binding = 0) uniform Env {
@@ -32,10 +32,10 @@ layout(set = 2, binding = 0) uniform Env {
     vec4 woods;        // rgb, 1 / the height fade's spread
     vec4 height;       // its offset, the two waves' phases, the fog's start
     vec4 fog;          // 1 / its range, 1 while the occlusion is off, the dither's strength, 1 / the width in pixels
-    vec4 player;       // where the player is
+    vec4 player;       // where the player is, the wobble's clock
     vec4 spot;         // xy the player on the screen, in widths
     vec4 k0, k1;       // the light: a constant part, a part by the angle
-    vec4 sun;          // towards the light
+    vec4 sun;          // towards the light, the picture's scale (U360_PICTURE_SCALE)
 } E;
 
 layout(location = 0) out vec4 v_color;
@@ -58,7 +58,7 @@ void main() {
     wn = wn * inversesqrt(max(dot(wn, wn), 1e-12));
     vec3 n = mix(wn, D.fixedn.xyz, D.fixedn.w);
     float k = max(dot(n, E.sun.xyz) * 0.5 + 0.5, 0.0) * D.lit.y;
-    vec3 light = mix(vec3(1.0), E.k0.xyz + E.k1.xyz * k, D.lit.x);
+    vec3 light = mix(vec3(E.sun.w), E.k0.xyz + E.k1.xyz * k, D.lit.x);
 
     float s = wp.x + wp.y;
     vec3 off = wp - E.eye.xyz;
@@ -70,7 +70,9 @@ void main() {
     float flip = mix(1.0, -1.0, step(T.viewport.y, 0.0));
     gl_Position = vec4(clip.x, clip.y * flip, (clip.z + clip.w) * 0.5, clip.w);
     v_color = a_color * D.tint;
-    v_uv = vec4(a_uv, D.lit.w, D.lit.z);
+    // the title's "doodle": the picture nudged a few times a second (sines of angles brought into a turn)
+    vec2 turn = fract((a_uv * D.more.z * 2000.0 + floor(E.player.w * D.more.w)) * 0.63661977 + vec2(0.75, 0.5)) * 6.2831853 - 3.1415927;
+    v_uv = vec4(a_uv + (sin(turn) - a_uv) * D.more.z, D.lit.w, D.lit.z);
     v_fill = vec4(D.fill.xyz, 1.0 - D.fill.w);
     v_light = vec4(light, D.on.w);
     v_h = vec4((-wp.z - E.height.x) * E.woods.w, s * 0.125 - E.height.y, s * 0.025 - E.height.z, E.woods.w);

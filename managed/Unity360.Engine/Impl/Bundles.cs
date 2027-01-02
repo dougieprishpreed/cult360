@@ -265,6 +265,16 @@ namespace Unity360.Engine
         public static int UnityEngine_QualitySettings__GetQualityLevel() => 0;
         public static void UnityEngine_QualitySettings__SetQualityLevel(int index, bool applyExpensiveChanges) { }
         public static string[] UnityEngine_QualitySettings__get_names() => new[] { "Default" };
+        // the game's graphics presets set these; the shadows are the renderer's own (Scene3D.GatherCasters), whatever the preset
+        public static ShadowQuality UnityEngine_QualitySettings__get_shadows() => Scene3D.Shadows ? ShadowQuality.All : ShadowQuality.Disable;
+        public static void UnityEngine_QualitySettings__set_shadows(ShadowQuality value) { }
+        static ShadowResolution shadowResolution = ShadowResolution.Medium; static float shadowDistance = 50f; static int pixelLights = 4;
+        public static ShadowResolution UnityEngine_QualitySettings__get_shadowResolution() => shadowResolution;
+        public static void UnityEngine_QualitySettings__set_shadowResolution(ShadowResolution value) => shadowResolution = value;
+        public static float UnityEngine_QualitySettings__get_shadowDistance() => shadowDistance;
+        public static void UnityEngine_QualitySettings__set_shadowDistance(float value) => shadowDistance = value;
+        public static int UnityEngine_QualitySettings__get_pixelLightCount() => pixelLights;
+        public static void UnityEngine_QualitySettings__set_pixelLightCount(int value) => pixelLights = value;
         public static int UnityEngine_QualitySettings__get_antiAliasing() => 0;
         public static int UnityEngine_QualitySettings__get_maxQueuedFrames() => 1;
         public static ColorSpace UnityEngine_QualitySettings__get_activeColorSpace() => ColorSpace.Gamma;

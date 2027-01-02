@@ -1136,6 +1136,7 @@ namespace Cult360.Player
             // A sprite mask writes the stencil only: mode 7 (its sprite's alpha against the cutoff in the tint);
             // a blit has its own mode.
             uint mode = it.Effect >= 0 ? (uint)it.Effect : it.Kind == "mask" ? 7u : lastMode;
+            if (mode == (uint)Effects.UiUber && !Effects.UberShows(ms)) mode = 0;
             // a camera's render texture through a plain UI material (the slot screen's): mode 39 takes its texels as
             // premultiplied, as Unity's linear-space render texture comes out of UI/Default (premultex.frag)
             if (mode == 0 && it.Kind == "ui" && itTex is RenderTexture) mode = 39;
@@ -1170,6 +1171,11 @@ namespace Cult360.Player
             if (mode == Effects.Particle)
             {
                 if (!ParticleFx.Fill(ms, a + 47, textureIds)) return;
+                for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = 0f;
+            }
+            else if (mode == Effects.Lines)
+            {
+                if (!LinesFx.Fill(ms, a + 47, textureIds)) return;
                 for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = 0f;
             }
             else if (mode >= Effects.KnightGlow)

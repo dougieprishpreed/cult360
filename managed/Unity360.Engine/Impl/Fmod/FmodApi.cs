@@ -100,7 +100,7 @@ namespace Unity360.Engine.Fmod
         static Dictionary<string, object> eventBanks, paths, bankInfo;
         static readonly Dictionary<string, string> idOfPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, FBankHandle> banks = new Dictionary<string, FBankHandle>(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, FBus> buses = new Dictionary<string, FBus>();
+        static readonly List<FTable<FBus>> buses = new List<FTable<FBus>>();   // of the banks parsed so far
         static readonly Dictionary<string, FParam> parameters = new Dictionary<string, FParam>();
         static readonly List<string> parameterIds = new List<string>();
         static readonly HashSet<string> reported = new HashSet<string>();
@@ -154,11 +154,9 @@ namespace Unity360.Engine.Fmod
             long t0 = Environment.TickCount64;
             var data = FBank.Load(fn, b.Name);
             b.data = data;
-            foreach (var kv in data.Buses) buses.TryAdd(kv.Key, kv.Value);
+            if (data.Buses.Count > 0) buses.Add(data.Buses);
             foreach (var kv in data.Params)
                 if (parameters.TryAdd(kv.Key, kv.Value)) parameterIds.Add(kv.Key);
-            foreach (var kv in data.Events)
-                if (paths != null && paths.TryGetValue(kv.Key, out var p)) kv.Value.Path = p as string;
             BanksParsed++;
             Log.Line($"FMOD: bank {b.Name}: {data.Events.Count} events, {data.Nodes.Count} nodes ({Environment.TickCount64 - t0} ms)");
         }
@@ -191,7 +189,8 @@ namespace Unity360.Engine.Fmod
         {
             if (id == null) return null;
             if (bank.Buses.TryGetValue(id, out var b)) return b;
-            return buses.TryGetValue(id, out b) ? b : null;
+            foreach (var t in buses) if (t.TryGetValue(id, out b)) return b;
+            return null;
         }
 
         public static FParam Param(string name) => name != null && parameters.TryGetValue(name, out var p) ? p : null;
@@ -1185,7 +1184,11 @@ namespace Unity360.Engine
             count = 0;
             if (k == null) return Invalid;
             if (k.Data != null)
-                foreach (var e in k.Data.Events.Values) { if (array == null || count >= capacity || count >= array.Length) break; array[count++] = FmodStudio.Desc(e).Handle; }
+                foreach (string id in k.Data.Events.Ids())
+                {
+                    if (array == null || count >= capacity || count >= array.Length) break;
+                    if (k.Data.Events.TryGetValue(id, out var e)) array[count++] = FmodStudio.Desc(e).Handle;
+                }
             return Ok;
         }
         public static FM.RESULT FMOD_Studio_Bank__FMOD_Studio_Bank_GetBusCount(IntPtr bank, out int count) { count = 0; return K(bank) != null ? Ok : Invalid; }

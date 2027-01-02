@@ -175,6 +175,19 @@ namespace Cult360.Player
             var aev = ev.FindAll(e => e.EndsWith(" A"));
             Check(string.Join(",", aev) == "OnDisable A,OnDestroy A", "Destroy calls OnDisable then OnDestroy: " + string.Join(",", aev));
 
+            // Lists handed to the engine: grown and shrunk in place, of values and of references.
+            {
+                var lv = new List<Vector3> { Vector3.up }; Unity360.Engine.Icalls.L_UnityEngine_NoAllocHelpers__ResizeList(lv, 40);
+                var lm = new List<Material>(); Unity360.Engine.Icalls.L_UnityEngine_NoAllocHelpers__ResizeList(lm, 3);
+                var arr = Unity360.Engine.Icalls.L_UnityEngine_NoAllocHelpers__ExtractArrayFromList(lm) as Material[];
+                Check(lv.Count == 40 && lv[0] == Vector3.up && lm.Count == 3 && arr != null && arr.Length >= 3, "a list resized in place keeps its type: " + lv.Count + ", " + lm.Count + ", " + arr?.GetType());
+                Unity360.Engine.Icalls.L_UnityEngine_NoAllocHelpers__ResizeList(lm, 1); Unity360.Engine.Icalls.L_UnityEngine_NoAllocHelpers__ResizeList(lv, 1);
+                Check(lm.Count == 1 && lv.Count == 1 && lv[0] == Vector3.up, "and made short again");
+                var mr = new GameObject("Two").AddComponent<MeshRenderer>(); mr.sharedMaterials = new Material[2];
+                mr.GetSharedMaterials(lm);
+                Check(lm.Count == 2, "GetSharedMaterials fills a list: " + lm.Count);
+            }
+
             // CompositeCollider2D: outlines of merged shapes; queries against them.
             {
                 Vector2[] Box(float x0, float y0, float x1, float y1) => new[] { new Vector2(x0, y0), new Vector2(x1, y0), new Vector2(x1, y1), new Vector2(x0, y1) };
@@ -191,6 +204,62 @@ namespace Cult360.Player
                 Check(r5 == "4:1 4:1", "boxes apart stay apart: " + r5);
                 Check(r6 == "4:4", "the same box twice: " + r6);
                 Check(r7 == "8:10", "a box standing on part of a side: " + r7);
+
+                // rounded rooms laid almost on their like, corridors on their sides, folds: the union holds what any of them does
+                {
+                    bool In(List<Vector2[]> ls, Vector2 p) { bool c = false; foreach (var l in ls) for (int i = 0, j = l.Length - 1; i < l.Length; j = i++) if ((l[i].y > p.y) != (l[j].y > p.y) && p.x < (l[j].x - l[i].x) * (p.y - l[i].y) / (l[j].y - l[i].y) + l[i].x) c = !c; return c; }
+                    float Off(List<Vector2[]> ls, Vector2 p) { float b = 1e9f; foreach (var l in ls) for (int i = 0; i < l.Length; i++) { Vector2 a = l[i], e = l[(i + 1) % l.Length] - a; float t = Mathf.Clamp01(Vector2.Dot(p - a, e) / Math.Max(e.sqrMagnitude, 1e-12f)); b = Math.Min(b, (p - a - e * t).magnitude); } return b; }
+                    var rnd = new System.Random(5);
+                    float R(float a, float b) => a + (float)rnd.NextDouble() * (b - a);
+                    int wrong = 0, seen = 0, empty = 0;
+                    for (int round = 0; round < 400; round++)
+                    {
+                        var regions = new List<List<Vector2[]>>();
+                        int n = rnd.Next(8, 30);
+                        var ring = new Vector2[n];
+                        for (int i = 0; i < n; i++) { float an = (i + R(0f, 0.8f)) * Mathf.PI * 2f / n, rad = R(5f, 7f); ring[i] = new Vector2(Mathf.Cos(an) * rad, Mathf.Sin(an) * rad); }
+                        regions.Add(new List<Vector2[]> { ring });
+                        for (int again = rnd.Next(1, 4); again > 0; again--)
+                        {
+                            // the same outline again: points moved by next to nothing, some gone, some added on its sides
+                            float by = new[] { 0f, 1e-4f, 5e-4f, 1e-3f, 2e-3f, 1e-2f }[rnd.Next(6)];
+                            var like = new List<Vector2>();
+                            for (int i = 0; i < n; i++)
+                            {
+                                if (rnd.Next(12) == 0) continue;
+                                like.Add(ring[i] + new Vector2(R(-by, by), R(-by, by)));
+                                if (rnd.Next(4) == 0) like.Add(Vector2.Lerp(ring[i], ring[(i + 1) % n], R(0.1f, 0.9f)) + new Vector2(R(-by, by), R(-by, by)));
+                                if (rnd.Next(12) == 0) { like.Add(ring[i] + new Vector2(R(-2f, 2f), R(-2f, 2f))); like.Add(ring[i] + new Vector2(R(-by, by), R(-by, by))); }
+                            }
+                            regions.Add(new List<Vector2[]> { like.ToArray() });
+                        }
+                        for (int c = rnd.Next(0, 5); c > 0; c--) { float x = R(-6f, 4f), y = rnd.Next(2) == 0 ? 4f : -11f; regions.Add(new List<Vector2[]> { Box(x, y, x + 2f, y + 7f) }); }
+                        var whole = Unity360.Engine.Composites.Union(regions);
+                        if (whole.Count == 0) empty++;
+                        for (int k = 0; k < 120; k++)
+                        {
+                            var p = new Vector2(R(-9f, 9f), R(-12f, 12f));
+                            bool any = false; float off = 1e9f;
+                            foreach (var g in regions) { any |= In(g, p); off = Math.Min(off, Off(g, p)); }
+                            if (off < 0.02f) continue;
+                            seen++; if (In(whole, p) != any) wrong++;
+                        }
+                    }
+                    Check(wrong == 0 && empty == 0 && seen > 30000, "unions of near-alike shapes: " + wrong + " of " + seen + " points wrong, " + empty + " without an outline");
+                }
+
+                {   // what a layout sets, known to the animations while it is on (Cult360.Fixes.LayoutDriven)
+                    var row = new GameObject("Layout row", typeof(RectTransform)); var cell = new GameObject("Layout cell", typeof(RectTransform));
+                    cell.transform.SetParent(row.transform, false);
+                    var group = row.AddComponent<UnityEngine.UI.HorizontalLayoutGroup>();
+                    UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)row.transform);
+                    var nr = (NRectTransform)Objects.Of(cell.transform);
+                    bool on = nr.Driven(DrivenTransformProperties.AnchoredPositionX) && nr.Driven(DrivenTransformProperties.AnchoredPositionY), turn = nr.Driven(DrivenTransformProperties.Rotation);
+                    group.enabled = false; bool off = nr.Driven(DrivenTransformProperties.AnchoredPositionX); group.enabled = true;
+                    cell.transform.SetParent(null, false); bool away = nr.Driven(DrivenTransformProperties.AnchoredPositionX);
+                    Check(on && !turn && !off && !away, "a layout's rects: placed by it " + on + ", turned " + turn + ", when off " + off + ", out of it " + away);
+                    UnityEngine.Object.DestroyImmediate(cell); UnityEngine.Object.DestroyImmediate(row);
+                }
 
                 var room = new GameObject("Room");
                 var rb = room.AddComponent<Rigidbody2D>(); rb.bodyType = RigidbodyType2D.Static;

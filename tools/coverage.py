@@ -5,6 +5,12 @@ functions that ran and those that never did, by size of their console code (the 
 
 Several files are merged (a function run in any counts as run). --out writes "R fN" / "N fN" lines with each
 function's console bytes: the list the cold-code split reads.
+
+  python tools/coverage.py new.bin [more.bin ...] --update work/managed/ran_functions.txt
+
+--update makes tools/paging.py's list again for the build the coverage ran (its linkmap and player.h still there): what
+ran in these runs, what the list had as run before (by name, so other routes' functions stay in the XEX), and the rest as
+never run. A build's new functions are in neither part of the old list and would all stay in the XEX.
 """
 import argparse
 import os
@@ -69,13 +75,38 @@ def map_sizes(path):
     return sizes
 
 
+def update(path, calls, first):
+    from build_managed import function_names, LINKMAP
+    from paging import read_list
+    names = function_names(LINKMAP, os.path.join(ROOT, "work", "managed", "c", "player.h"))
+    before = read_list(path)[0] if os.path.exists(path) else set()
+    ran, never, kept = [], [], 0
+    for fn in sorted(names, key=lambda f: int(f[1:])):
+        i, name = int(fn[1:]), names[fn]
+        if i in calls:
+            ran.append("R %d %d %s" % (calls[i], first[i], name))
+        elif name in before:
+            ran.append("R 0 0 %s" % name)
+            kept += 1
+        else:
+            never.append("N " + name)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# host_native_cov runs (tools/coverage.py --update): every function of the build measured, by name;\n"
+                "# R <calls> <first frame> <name>: ran; N <name>: never ran. The C stage pages the N ones (tools/paging.py).\n")
+        f.write("\n".join(ran + never) + "\n")
+    print("%s: %d ran (%d of them only in earlier lists), %d never ran; the list before had %d" % (path, len(ran), kept, len(never), len(before)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cov", nargs="+")
+    ap.add_argument("--update")
     ap.add_argument("--map", default=os.path.join(ROOT, "work", "hw", "default_x46.map"))
     ap.add_argument("--out")
     a = ap.parse_args()
     calls, first = read_cov(a.cov)
+    if a.update:
+        return update(a.update, calls, first)
     sizes = map_sizes(a.map)
     total = sum(sizes.values())
     ran = sum(s for f, s in sizes.items() if f in calls)

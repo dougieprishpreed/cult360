@@ -40,8 +40,11 @@
  * additive, the texel's alpha to the third power; their fade is in their corners' colours).
  * flags 131072: the scene program (modes 56 opaque, 57 that without writing depth, 58 blended, 59 that writing depth), its
  * 32 values from slot 52 (u360_host.h, U360_BLOCK3D); 262144 its long form. Only drawn from GPU meshes: else as before.
- * flags 524288 and 1048576: a lamp's glowing ball on the screen (mode 61) and in the light mask (62), 8 values from slot 52;
+ * flags 16777216 (with 131072, opaque): the same draw again after it, blended and writing no depth (mode 58), for what its
+ * cutoff dropped. flags 524288 and 1048576: a lamp's glowing ball on the screen (mode 61) and in the light mask (62), 8 values from slot 52;
  * 2097152 a pool of light in the mask (63), 4194304 the mask emptied (64), 8388608 particles overlaid on the picture (65).
+ * 536870912 the title's flames (flame.frag), drawn twice: modes 74 and 75.
+ * 268435456 a light's glow on the ground (decal.frag, mode 70), with 4 one in Hard Light (71), with 2 what that adds (72).
  * The items: mode 40 opaque, 41 alpha blended, 42 cut out (blend alpha = cutoff), 43 additive, 44 SDF text,
  * 45 alpha blended writing depth.
  *
@@ -562,6 +565,21 @@ static void u360_volume_vs(const float* D, const float* E, const float* pos, con
     o[6] = D[35] * (1.0f + (h - 1.0f) * D[37]);
     o[8] = clip[0]; o[9] = clip[1]; o[10] = clip[3];
 }
+/* u360_shadow.vert's: the clip position on the ground's map; the height in eighths of a unit, the cutoff, the alpha, the uv. */
+static void u360_shadow_vs(const float* D, const float* E, const float* pos, const float* uv, const U8* col, float* clip, float* o) {
+    float w[3];
+    unsigned i;
+    for (i = 0; i < 3; i++) w[i] = D[16 + i * 4] * pos[0] + D[17 + i * 4] * pos[1] + D[18 + i * 4] * pos[2] + D[19 + i * 4];
+    clip[0] = (w[0] - E[104] * w[2] - E[106]) * E[108];
+    clip[1] = (w[1] - E[105] * w[2] - E[107]) * (E[109] != 0.0f ? E[109] : E[108]);
+    clip[2] = 0.0f; clip[3] = 1.0f;
+    for (i = 0; i < 40; i++) o[i] = 0.0f;
+    w[2] *= -0.125f;
+    o[0] = w[2] < 0.0f ? 0.0f : w[2] > 1.0f ? 1.0f : w[2];
+    o[1] = D[35] > 0.1f ? D[35] : 0.1f;
+    o[3] = D[31] * (col ? col[3] / 255.0f : 1.0f);
+    o[4] = uv ? uv[0] : 0.0f; o[5] = uv ? uv[1] : 0.0f;
+}
 /* u360_scene.vert's arithmetic: the clip position and its ten varyings (40 floats, in their order). */
 static void u360_scene_vs(const float* D, const float* E, const float* pos, const float* nrm, const float* uv, const U8* col, float* clip, float* o) {
     const float *lit = D + 32, *fixedn = D + 36, *fill = D + 40, *on = D + 44, *over = D + 48, *dith = D + 52, *cam = D + 56, *more = D + 60;
@@ -581,9 +599,13 @@ static void u360_scene_vs(const float* D, const float* E, const float* pos, cons
     k = (k > 0.0f ? k : 0.0f) * lit[1];
     for (i = 0; i < 4; i++) o[i] = D[28 + i] * (col ? col[i] / 255.0f : 1.0f);
     o[4] = uv ? uv[0] : 0.0f; o[5] = uv ? uv[1] : 0.0f; o[6] = lit[3]; o[7] = lit[2];
+    if (more[2] > 0.0f) {
+        float T = (float)floor(P[3] * more[3]), u = o[4], v = o[5], S = more[2] * 2000.0f;
+        o[4] += more[2] * ((float)cos(4.0f * (u * S + T)) - u); o[5] += more[2] * ((float)sin(4.0f * (v * S + T)) - v);
+    }
     for (i = 0; i < 3; i++) o[8 + i] = fill[i];
     o[11] = 1.0f - fill[3];
-    for (i = 0; i < 3; i++) o[12 + i] = 1.0f + (K0[i] + K1[i] * k - 1.0f) * lit[0];
+    for (i = 0; i < 3; i++) o[12 + i] = L[3] + (K0[i] + K1[i] * k - L[3]) * lit[0];
     o[15] = on[3];
     s = w[0] + w[1];
     o[16] = (-w[2] - H[0]) * W[3]; o[17] = s * 0.125f - H[1]; o[18] = s * 0.025f - H[2]; o[19] = W[3];
@@ -612,7 +634,9 @@ void u360_expand_scene(const u360_frame* f, const u360_item* it, float* out) {
     if (!m || it->first + it->count > m->ni || it->block >= f->block3d_count || it->env >= f->env3d_count) return;
     for (t = 0; t < it->count; t++) {
         unsigned v = m->idx[it->first + t];
-        if (it->mode >= 61) u360_volume_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, clip, out + (size_t)t * 40);
+        if (it->mode == 67) u360_shadow_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3,
+                      m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, clip, out + (size_t)t * 40);
+        else if (it->mode >= 61) u360_volume_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, clip, out + (size_t)t * 40);
         else u360_scene_vs(f->blocks3d + (size_t)it->block * U360_BLOCK3D, f->envs3d + (size_t)it->env * U360_ENV3D, m->pos + v * 3,
                       m->nrm ? m->nrm + v * 3 : NULL, m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, clip, out + (size_t)t * 40);
     }
@@ -632,7 +656,8 @@ void u360_expand_mesh(const u360_frame* f, const u360_item* it, u360_vertex3d* o
         float g[9];
         if (it->mode >= 56) {
             float vy[40];
-            if (it->mode >= 61) u360_volume_vs(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, &out[t].x, vy);
+            if (it->mode == 67) u360_shadow_vs(D, E, m->pos + v * 3, m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, &out[t].x, vy);
+            else if (it->mode >= 61) u360_volume_vs(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, &out[t].x, vy);
             else u360_scene_vs(D, E, m->pos + v * 3, m->nrm ? m->nrm + v * 3 : NULL, m->uv ? m->uv + v * 2 : NULL, m->col ? m->col + v * 4 : NULL, &out[t].x, vy);
             out[t].u = vy[4]; out[t].v = vy[5];
             for (k = 0; k < 4; k++) { out[t].color[k] = unorm8(vy[k]); out[t].blend[k] = 255; }
@@ -656,6 +681,23 @@ void u360_check3d_report(void) {
 }
 #endif
 
+/* What this frame's graded view (clear bit 8) drew that casts a shadow (flag 33554432): its items, drawn again into the
+ * ground's map (mode 67) when the host asks (134217728), their blocks as they are (draw_casts, u360_imports.c). */
+static void draw_cast_items(void) {
+    int env = env_block(0.0f);
+    unsigned i;
+    if (env < 0 || !draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + draw_cast_count, sizeof(u360_item))) return;
+    for (i = 0; i < draw_cast_count; i++) {
+        u360_item* it = &draw_items[draw_item_count++];
+        *it = draw_items[draw_casts[i]];
+        it->mode = 67;
+        it->filter &= 7u;
+        it->env = (unsigned)env;
+    }
+    draw_views[draw_view_count - 1].items += draw_cast_count;
+    draw_cast_count = 0;
+}
+
 void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     const U8* p;
     float fill[4] = {0.0f, 0.0f, 0.0f, 0.0f};   /* rgb x alpha, alpha: texel x (1 - a) + rgb (cut out draws) */
@@ -676,6 +718,8 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     if (draw_view_count == 0 || !srt_mem_ok(args, 46 * 4)) return;
     p = srt_mem_ptr(args);
     mesh = le32(p); first = le32(p + 4); count = le32(p + 8); tex = (int)le32(p + 12); flags = le32(p + 16);
+    if (flags & 134217728) { draw_cast_items(); return; }
+    if ((flags & 67108864) && (!u360_gpu_meshes || (flags & 16))) return;
     cutoff = lef(p + 20);
     for (k = 0; k < 16; k++) mvp[k] = lef(p + 24 + k * 4);
     for (k = 0; k < 12; k++) w[k] = lef(p + 88 + k * 4);
@@ -697,6 +741,10 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
 #endif
     if (flags & 32) { sdf_scale = lef(p + 160); sdf_du = lef(p + 164); sdf_dv = lef(p + 168); }
     else if (lef(p + 176) > 0.0f) for (k = 0; k < 4; k++) fill[k] = lef(p + (k < 3 ? 160 + k * 4 : 176));
+    if (draw_scale != 1.0f && !(flags & (8388608 | 268435456))) for (k = 0; k < 3; k++) {   /* (65 and 70, 71 multiply the picture) */
+        if (!(flags & 131072)) tint[k] *= draw_scale;   /* (the scene program's light carries it) */
+        fill[k] *= draw_scale;
+    }
     fold_view_rect(mvp);
     if (flags & 16) {
         if (!srt_mem_ok(args, 52 * 4)) return;
@@ -721,15 +769,17 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     /* 45: blended and writing depth (flags 512: a material's _ZWrite 1 with alpha blending) */
     /* 32768: the particle shader (slots 52 on: fx_read), drawn from vertices made here: its four textures leave no
      * descriptor set for the GPU meshes' constants */
-    mode = (flags & 16252928) ? ((flags & 524288) ? 61u : (flags & 1048576) ? 62u : (flags & 2097152) ? 63u : (flags & 4194304) ? 64u : 65u) : (flags & 131072) ? ((flags & 4) ? ((flags & 512) ? 59u : 58u) : (flags & 16384) ? 57u : 56u) : (flags & 65536) ? 55u : (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
+    mode = (flags & 536870912) ? 74u : (flags & 268435456) ? ((flags & 2) ? 72u : (flags & 4) ? 71u : 70u) : (flags & 16252928) ? ((flags & 524288) ? 61u : (flags & 1048576) ? 62u : (flags & 2097152) ? 63u : (flags & 4194304) ? 64u : 65u) : (flags & 131072) ? ((flags & 4) ? ((flags & 512) ? 59u : 58u) : (flags & 16384) ? 57u : 56u) : (flags & 65536) ? 55u : (flags & 32768) ? ((flags & 512) ? 54u : 53u) : (flags & 4096) ? 47u : (flags & 8192) ? 48u : (flags & 32) ? 44u : (flags & 8) ? 43u
          : (flags & 4) ? ((flags & 1024) ? 46u : (flags & 512) ? 45u : 41u) : (flags & 16384) ? 50u : (flags & 2) ? 42u : 40u;
     if (mode != 42) fill[0] = fill[1] = fill[2] = fill[3] = 0.0f;
+    if (mode == 72) fill[0] = draw_scale;
     if (mode == 50 && !(flags & 2)) cutoff = 0.0f;   /* meshcut.frag: nothing cut */
+    if (flags & 67108864) { mode = 67; cull = 0; }   /* into the ground's map alone */
 #ifdef U360_HOST_NATIVE
     if (check3d < 0) check3d = getenv("U360_CHECK3D") && *getenv("U360_CHECK3D") == '1';
 #endif
     /* SDF text's edge and sharpness ride on its vertices (below); culling only for the modes with culling pipelines */
-    if ((mode < 52 || (mode >= 56 && mode <= 62)) && m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50 || mode >= 56)) {
+    if ((mode < 52 || (mode >= 56 && mode <= 62) || mode == 67) && m && u360_gpu_meshes && (!cull || mode == 40 || mode == 42 || mode == 50 || mode >= 56)) {
         /* the GPU's draw: the mesh, its index range and its constants (u360_mesh.vert) */
         float* b;
         int env = env_block(snap);
@@ -742,6 +792,7 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
             U32 w32[32];
             for (k = 0; k < 32; k++) w32[k] = le32(p + 208 + k * 4);
             memcpy(b + 32, w32, sizeof(w32));
+            if (draw_scale != 1.0f && mode <= 59) for (k = 48; k < 51; k++) b[k] *= draw_scale;   /* a woods' colour of its own */
             b[61] = m->m.nrm ? 0.0f : 1.0f;
             goto made;
         }
@@ -773,6 +824,19 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
         it->block = draw_block3d_count++;
         it->env = (unsigned)env;
         draw_views[draw_view_count - 1].items++;
+        if ((flags & 33554432) && (draw_views[draw_view_count - 1].clear & 8u) && draw_grow((void**)&draw_casts, &draw_cast_cap, draw_cast_count + 1, sizeof(unsigned)))
+            draw_casts[draw_cast_count++] = draw_item_count - 1;
+        if ((flags & 16777216) && mode == 56 && draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + 1, sizeof(u360_item))
+            && draw_grow((void**)&draw_blocks3d, &draw_block3d_cap, draw_block3d_count + 1, U360_BLOCK3D * sizeof(float))) {
+            it = &draw_items[draw_item_count++];
+            *it = it[-1];
+            it->mode = 58;
+            it->block = draw_block3d_count++;
+            b = draw_blocks3d + it->block * U360_BLOCK3D;
+            memcpy(b, b - U360_BLOCK3D, U360_BLOCK3D * sizeof(float));
+            b[35] = 0.5f / 255.0f;   /* its clear texels alone are cut */
+            draw_views[draw_view_count - 1].items++;
+        }
 #ifdef U360_HOST_NATIVE
         if (check3d && mode < 56) {
             /* the CPU's vertices for the same triangles, against the shader's arithmetic */
@@ -878,5 +942,10 @@ void i4_u3609_drawX5Fmesh(wasmModuleInstance* inst, U32 args) {
     it->count = draw_vert3d_count - it->first;
     if (it->count == 0) { draw_item_count--; return; }
     draw_views[draw_view_count - 1].items++;
+    if (mode == 74 && draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + 1, sizeof(u360_item))) {
+        draw_items[draw_item_count] = draw_items[draw_item_count - 1];   /* the same corners again */
+        draw_items[draw_item_count++].mode = 75;
+        draw_views[draw_view_count - 1].items++;
+    }
     draw_build_ms += draw_now_ms() - t0;
 }

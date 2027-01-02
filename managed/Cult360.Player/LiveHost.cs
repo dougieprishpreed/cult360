@@ -945,7 +945,7 @@ void main() {
                 for (int i = 0; i < n; i++) col[i * 4 + 3] = (byte)(col[i * 4 + 3] * Mathf.Clamp01(tint.a));
             if (mode == 1 || mode == 2 || mode == 3) glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
             else glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
-            glUniform1i(uMode, mode == Effects.Logo ? 60 : mode);
+            glUniform1i(uMode, mode == Effects.Logo ? 60 : mode == Effects.UiUber ? 0 : mode);
             glBindTexture(GL_TEXTURE_2D, tex);
             var st = it.Stencil;
             int ss = it.SpriteStencil;

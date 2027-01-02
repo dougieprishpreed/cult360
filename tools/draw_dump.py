@@ -159,7 +159,156 @@ def sample(img, u, v, bits):
     return ((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy).astype(np.float32)
 
 
+def texel(img, u, v, wrap=False):
+    """The nearest texel, held at the edges or repeating."""
+    h, w = img.shape[:2]
+    x, y = np.floor(u * w).astype(np.int64), np.floor(v * h).astype(np.int64)
+    return img[y % h, x % w] if wrap else img[np.clip(y, 0, h - 1), np.clip(x, 0, w - 1)]
+
+
+def room(tx, it, fx, uv, depth):
+    """room.frag: the picture with the fill lights in its alpha, the sun's shadows and the clouds', exposed, to be graded."""
+    p = fx["v"].reshape(7, 4).astype(np.float64)
+    ground = tx.get(int(fx["textures"][2]))
+    c = sample(tx.get(int(it["texture"])), uv[..., 0], uv[..., 1], 0)
+    d = texel(depth, uv[..., 0], uv[..., 1])
+    d = np.where(d >= 0.99999, np.minimum(-(p[3][0] * uv[..., 0] + p[3][1] * uv[..., 1] + p[3][3]) / p[3][2], 1), d)
+    q = np.dstack([uv[..., 0], uv[..., 1], d, np.ones_like(d)])
+    k = 1 / (q @ p[2])
+    fill = np.dstack([(q @ p[0]) * k, (q @ p[1]) * k])
+    e = (q @ p[3]) * k
+    own = fill + p[4][:2] * e[..., None]
+    at = own + p[4][2:] * e[..., None]
+    h = np.maximum(e, 0) + 0.025
+    l = at * 512 - 0.5
+    f = l - np.floor(l)
+    b = (np.floor(l) + 0.5) / 512
+    g = [np.clip((sample(ground, b[..., 0] + ox / 512, b[..., 1] + oy / 512, 0)[..., 1] - h) * 32, 0, 1) for oy in (0, 1) for ox in (0, 1)]
+    s = (g[0] + (g[1] - g[0]) * f[..., 0]) * (1 - f[..., 1]) + (g[2] + (g[3] - g[2]) * f[..., 0]) * f[..., 1]
+    y = np.clip(sample(ground, own[..., 0], own[..., 1], 0)[..., 0] * 2, 0, 1) * np.clip(1 - k * p[5][3], 0, 1)
+    m = np.minimum(c[..., 3] + sample(ground, fill[..., 0], fill[..., 1], 0)[..., 3], 1)
+    shade = (1 - p[5][:3] * s[..., None]) * (1 - p[6][:3] * y[..., None])
+    shade = shade + (1 - shade) * np.clip((np.ptp(c[..., :3], 2) - 0.52) * 5, 0, 1)[..., None]
+    return np.dstack([c[..., :3] * shade * p[6][3], m]).astype(np.float32)
+
+
+def paper(tx, it, fx, uv):
+    """paper.frag"""
+    p = fx["v"].reshape(7, 4)
+    first, second, tile = (tx.get(int(i)) for i in fx["textures"])
+    c = sample(tx.get(int(it["texture"])), uv[..., 0], uv[..., 1], 0)[..., :3]
+    u, v = uv[..., 0] * p[0][0], uv[..., 1] * p[0][1]
+    n = texel(tile, u + p[0][2], v + p[0][3], True)[..., :3] * 2 - 1
+    row = texel(tile, u, v, True)[..., 3] * p[1][2]
+    lum = c @ np.array([0.2126, 0.7152, 0.0722])
+    i = np.clip(np.clip(c + c * n * (p[1][0] * (1 - p[1][1] * np.sqrt(np.maximum(lum, 1e-6))))[..., None], 0, 1) * 16, 0.5, 15.5)
+    x, y = np.floor(i[..., 0]) / 16 + i[..., 2] / 256, row + i[..., 1] * p[2][0]
+    a, b = texel(first, x, y)[..., :3], texel(second, x, y)[..., :3]
+    return np.dstack([c + (a + (b - a) * p[1][3] - c) * p[2][1], np.ones_like(x)])
+
+
+def uilines(tx, it, fx, uv, col, bl, px, py):
+    """uilines.frag; px, py: gl_FragCoord."""
+    p = fx["v"].reshape(7, 4)
+    noise, lines, mask = (tx.get(int(i)) if i >= 0 else None for i in fx["textures"])
+    sx, sy = px * p[0][0], 1 - py * p[0][1]
+    bx, by = sx * 0.5 + 0.5, sy * 0.5 + 0.5
+    n = sample(noise, (bx + p[0][2]) * p[0][3], (by + p[0][2]) * p[0][3], 6)
+    t = sample(lines, bx * n[..., 0] * p[1][0], by * n[..., 1] * p[1][0], 6)
+    def wave(x):
+        y = (x * 0.63661977 + 0.5) % 1.0 * 2 - 1
+        return 4 * y * (1 - np.abs(y))
+    u, v = uv[..., 0], uv[..., 1]
+    wu, wv = wave(u * p[1][2] + p[1][3]), wave(v * p[1][2] + p[1][3] + 0.39269908)
+    shape = sample(tx.get(int(it["texture"])), u + (wu - u) * p[1][1], v + (wv - v) * p[1][1], 0)[..., 3]
+    a = t[..., 3] * shape * shape * col[..., 3] * sample(mask, sx, sy, 0)[..., 0]
+    c = col[..., :3]
+    rgb = c + (c * t[..., :3] - c) * np.clip(c[..., 0:1], 0, 0.5)
+    return np.dstack([rgb * a[..., None], a])
+
+
+def simplex(x, y):
+    """logo.frag's snoise."""
+    m289 = lambda a: a - np.floor(a / 289.0) * 289.0
+    perm = lambda a: m289((a * 34.0 + 1.0) * a)
+    s = (x + y) * 0.366025403784439
+    i, j = np.floor(x + s), np.floor(y + s)
+    t = (i + j) * 0.211324865405187
+    x0, y0 = x - i + t, y - j + t
+    a = (x0 > y0).astype(np.float64)
+    xs = [x0, x0 + 0.211324865405187 - a, x0 - 0.577350269189626]
+    ys = [y0, y0 + 0.211324865405187 - (1 - a), y0 - 0.577350269189626]
+    i, j = m289(i), m289(j)
+    n = 0.0
+    for k, (di, dj) in enumerate(((0, 0), (a, 1 - a), (1, 1))):
+        p = perm(perm(j + dj) + i + di)
+        m = np.maximum(0.5 - xs[k] ** 2 - ys[k] ** 2, 0) ** 4
+        g = 2 * ((p * 0.024390243902439) % 1.0) - 1
+        h = np.abs(g) - 0.5
+        a0 = g - np.floor(g + 0.5)
+        n = n + m * (1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h)) * (a0 * xs[k] + h * ys[k])
+    return 130.0 * n
+
+
+def logo(img, it, uv, col, bl, px, py):
+    """logo.frag: the Massive Monster logo by the screen, the title's (a height of -1) by its own uv."""
+    p = it["params"]
+    own = p[15] <= 0
+    t = sample(img, uv[..., 0], uv[..., 1], 0)
+    sy = uv[..., 1] if own else 1 - py * p[15]
+    n = simplex((uv[..., 0] if own else px) * p[8] + p[10], sy * p[9] + p[10]) * 0.5 + 0.5
+    pw = np.maximum(sy + p[11], 1e-6) ** p[12]
+    s = np.clip((pw * (1 - n) - p[13]) * p[14], 0, 1)
+    s = (s * s * (3 - 2 * s))[..., None]
+    pw = pw[..., None]
+    under, over = np.minimum(s * pw, 1), 1 - pw * s
+    lum = np.array([0.299, 0.587, 0.114])
+    if own:
+        top, low = np.clip(over * p[0:3] * t[..., :3], 0, 1), ((t[..., :3] * p[4:7]) @ lum)[..., None]
+    else:
+        top, low = np.clip(over * p[0:3], 0, 1), p[4:7]
+    a = t[..., 3:] * (1 if own else t[..., :1]) * col[..., 3:] * bl[..., 3:]
+    return np.dstack([np.clip(under * low + top, 0, 1) * col[..., :3] * bl[..., :3] * a, a])
+
+
+def goop(tx, it, fx, uv, col, bl):
+    """goop.frag"""
+    p = fx["v"].reshape(7, 4).astype(np.float64)
+    look = lambda i, x, y, f: sample(tx.get(int(fx["textures"][i])), x, y, f)
+    u, v = uv[..., 0], uv[..., 1]
+    ax, ay = u * p[0][0] + p[0][2], v * p[0][1] + p[0][3]
+    n = (simplex(ax * p[1][0], ay * p[1][0]) * 0.5 + 0.5)[..., None]
+    push = (look(1, ax, ay, 6)[..., :2] + n) * (p[1][1] - col[..., 3:] * p[1][2])
+    qx, qy = u + push[..., 0] - p[2][0], v + push[..., 1] - p[2][1]
+    s = look(0, p[2][0] + qx * p[2][2] + qy * p[2][3], p[2][1] + qy * p[2][2] - qx * p[2][3], 0)
+    a = np.clip((0.1 - s[..., :1]) * 10, 0, 1)
+    own = sample(tx.get(int(it["texture"])), uv[..., 0] * p[4][0] + p[4][2], uv[..., 1] * p[4][1] + p[4][3], int(it["filter"]) & 7)[..., 3:]
+    a = a * a * (3 - 2 * a) * col[..., 3:] * p[1][3] * (1 + (own - 1) * p[5][0])
+    a = np.minimum(a, p[3][3])
+    return np.dstack([(s[..., :3] * col[..., :3] * p[1][3] + p[3][:3]) * a * a, a]), np.ones(u.shape, bool)
+
+
+def trail(tx, it, fx, uv, col, bl):
+    """trail.frag"""
+    p = fx["v"].reshape(7, 4).astype(np.float64)
+    m = sample(tx.get(int(fx["textures"][0])), uv[..., 0] * p[0][0] + p[0][2], uv[..., 1] * p[0][1] + p[0][3], 0)
+    n = sample(tx.get(int(fx["textures"][1])), uv[..., 0] * p[1][0] + p[1][2], uv[..., 1] * p[1][1] + p[1][3], 6)[..., 0]
+    x = (m[..., 0] + (m[..., 3] - m[..., 0]) * p[5][3]) * col[..., 3] - n * p[2][0] + p[2][1]
+    s = np.clip(x / p[2][1], 0, 1)
+    s = (s * s * (3 - 2 * s))[..., None]
+    c = p[3] * s * col
+    c = c + (p[4] - c) * ((x >= p[2][1]) * p[4][3])[..., None]
+    on = np.minimum(x, c[..., 3] - p[2][2]) >= 0
+    rgb = c[..., :3] * col[..., :3] * p[2][3]
+    by = c[..., 3:] + (rgb - c[..., 3:]) * p[5][1]
+    return np.dstack([rgb * (by + (1 - by) * p[5][0]), c[..., 3] * p[5][2]]), on
+
+
 def particle(tx, it, fx, uv, col, bl):
+    if fx["v"][24] < -1.5:
+        return trail(tx, it, fx, uv, col, bl)
+    if fx["v"][24] < 0:
+        return goop(tx, it, fx, uv, col, bl)
     """particle.frag: premultiplied colour, and where it is kept."""
     p = fx["v"].reshape(7, 4)
     u, v = uv[..., 0], uv[..., 1]
@@ -235,13 +384,14 @@ def volume(img, o):
     return np.dstack([o[..., 0:3] * k[..., None], k])
 
 
-def grade(img, tables, uv):
-    """grade.frag"""
-    c = np.minimum(sample(img, uv[..., 0], uv[..., 1], 0), 0.999)
+def grade(img, tables, uv, gain=1.0):
+    """grade.frag; uv None: of img's pixels as they are (room.frag's)"""
+    p = img if uv is None else sample(img, uv[..., 0], uv[..., 1], 0) * np.array([gain, gain, gain, 1.0])
+    c = np.minimum(p, 0.999)
     x = c[..., 0] * 0.030273438 + 0.00048828125 + np.floor(c[..., 2] * 31 + 0.5) / 32
     y = (c[..., 1] * 0.96875 + 0.015625) * 0.5
     dark, lit = sample(tables, x, y, 0)[..., :3], sample(tables, x, y + 0.5, 0)[..., :3]
-    return np.dstack([dark + (lit - dark) * c[..., 3:], np.ones_like(x)])
+    return np.dstack([(dark + (lit - dark) * p[..., 3:]) * np.maximum(p[..., :3], 1), np.ones_like(x)])
 
 
 COMPARE = [lambda a, b: np.zeros_like(b, bool), np.less, np.equal, np.less_equal, np.greater, np.not_equal, np.greater_equal,
@@ -316,8 +466,8 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                 print("frame %d view %d item %d mode %d tex %s corners %d box %s ui stencil %08x" % (
                     no, vi, k, it["mode"], tx.keys.get(int(it["texture"]), it["texture"]), it["count"], [int(b) for b in it["box"]], it["uistencil"]))
             mode = int(it["mode"])
-            flat = not (40 <= mode <= 50 or 53 <= mode <= 59 or 61 <= mode <= 65)
-            own = scenes["o"][it["block"]:it["block"] + it["count"]] if 56 <= mode <= 62 and mode != 60 else None
+            flat = not (40 <= mode <= 50 or 53 <= mode <= 59 or 61 <= mode <= 65 or mode == 67 or 70 <= mode <= 72 or mode in (74, 75))
+            own = scenes["o"][it["block"]:it["block"] + it["count"]] if 56 <= mode <= 62 and mode != 60 or mode == 67 else None
             vs = (verts if flat else verts3)[it["first"]:it["first"] + it["count"]]
             if flat:
                 pts = vs["xy"].astype(np.float64)
@@ -356,7 +506,7 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                     Z = np.round((L @ zs[t:t + 3]) * 16777215) / 16777215   # D24
                     old = depth[ay:by, ax:bx]
                     near = on & (np.abs(Z - old) * 16777215 <= fights) & (owner[ay:by, ax:bx] >= 0) if fights and writes else None
-                    on = on & ((Z <= old) | (mode in (63, 64))) & (Z >= 0)
+                    on = on & ((Z <= old) | (mode in (63, 64, 67, 70, 71, 72) or (mode == 53 and fxs[it["block"]]["v"][24] < -1.5))) & (Z >= 0)
                     L = L * iw[t:t + 3]   # perspective-correct
                     L = L / L.sum(-1, keepdims=True)
                     if not on.any() and near is None:
@@ -375,6 +525,11 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                         S[on] = (S[on] & (~wr & 255)) | ((ref if op == 2 else 0) & wr)
                     continue
                 D = screen[ay:by, ax:bx]
+                if mode == 67:
+                    o = L @ own[t:t + 3].astype(np.float64)
+                    on = on & (sample(img, o[..., 4], o[..., 5], int(it["filter"]) & 7)[..., 3] * o[..., 3] >= o[..., 1])
+                    D[on, 1] = np.maximum(D[..., 1], np.round(o[..., 0] * 255) / 255)[on]
+                    continue
                 if own is not None:
                     o = L @ own[t:t + 3].astype(np.float64)
                     if mode < 60:
@@ -391,9 +546,18 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                         else:
                             D[on, 3] = np.minimum(D[..., 3] + out[..., 3], 1)[on]
                 elif mode == 60:
-                    out = grade(img, tx.get(int(it["textures"][0])), uv)
+                    out = grade(img, tx.get(int(it["textures"][0])), uv, float((col * bl)[..., 0].max()) / 0.3)
                     if show:
                         out = np.dstack([sample(img, uv[..., 0], uv[..., 1], 0)[..., {"plain": [0, 1, 2], "mask": [3, 3, 3]}[show]], np.ones_like(X)])
+                elif mode == 66:
+                    c = room(tx, it, fxs[it["block"]], uv, canvases[int(it["texture"]) - RT_BASE][2])
+                    out = grade(c, tx.get(int(it["textures"][0])), None)
+                    if show:
+                        out = np.dstack([c[..., {"plain": [0, 1, 2], "mask": [3, 3, 3]}[show]], np.ones_like(X)])
+                elif mode == 68:
+                    out = paper(tx, it, fxs[it["block"]], uv)
+                elif mode == 69:
+                    out = uilines(tx, it, fxs[it["block"]], uv, col, bl, X, Y if target else H - Y)
                 elif mode in (63, 64, 65):
                     c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]) & 7)
                     if mode == 65:
@@ -402,10 +566,38 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                     else:
                         D[on, 3] = 0 if mode == 64 else np.minimum(D[..., 3] + np.clip(c[..., 0] * c[..., 3] * col[..., 3] * 2, 0, 1), 1)[on]
                     out = c
+                elif mode in (74, 75):
+                    c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]) & 7) * col
+                    on = on & (c[..., 3] >= 0.5)
+                    r = np.minimum(c[..., 0] * 1.15, 1)
+                    if mode == 74:
+                        D[on, 1:3] = np.clip(r[..., None] - D[..., 1:3], 0, 1)[on]
+                    else:
+                        D[on, 0] = r[on]
+                        D[on, 3] = 1
+                    out = c
+                elif mode in (70, 71, 72):
+                    c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]) & 7) * col * 2
+                    s, a = c[..., :3], c[..., 3:]
+                    if mode == 72:
+                        out = np.dstack([np.maximum(s * 2 - 1, 0) * a * bl[..., :1], np.zeros_like(X)])
+                    else:
+                        m = np.maximum(np.minimum(s, 1 - s), 0) if mode == 71 else s
+                        D[on, :3] = np.clip(2 * D[..., :3] * np.clip(0.5 + m * a, 0, 1), 0, 1)[on]
+                        out = c
+                elif mode == 73:
+                    p = it["params"]
+                    w = 2 * np.pi * (uv * p[5] + p[6])
+                    u = uv + (np.dstack([np.cos(w[..., 0]), np.sin(w[..., 1])]) - uv) * p[4]
+                    c = sample(img, u[..., 0], u[..., 1], int(it["filter"]) & 7) * col * bl
+                    rgb = c[..., :3] + (c[..., :3].mean(axis=2, keepdims=True) - c[..., :3]) * p[7]
+                    out = np.dstack([(rgb + (np.asarray(p[0:3]) - rgb) * p[3]) * c[..., 3:], c[..., 3:]])
+                elif mode == 51:
+                    out = logo(img, it, uv, col, bl, X, Y)
                 elif it["mode"] == 55:
                     c = sample(img, uv[..., 0], uv[..., 1], int(it["filter"]))
                     out = np.dstack([c[..., :3] * col[..., :3] * c[..., 3:] ** 3, np.zeros_like(c[..., 3])])
-                elif it["mode"] >= 52:
+                elif 52 <= it["mode"] <= 54:
                     out, keep = particle(tx, it, fxs[it["block"]], uv, col, bl)
                     on = on & keep
                 else:
@@ -436,7 +628,7 @@ def draw(no, data, tx, SW, SH, listing, crop=None, fights=0, at=None, show=None)
                 if not flat and writes:
                     depth[ay:by, ax:bx][on] = Z[on]
                     owner[ay:by, ax:bx][on] = k
-                if mode not in (56, 57, 62, 63, 64, 65):
+                if mode not in (56, 57, 62, 63, 64, 65, 70, 71, 74, 75):
                     D[on] = np.clip(out + D * (1 - out[..., 3:]), 0, 1)[on]
                 if at and ax <= at[0] < bx and ay <= H - 1 - at[1] < by and on[H - 1 - at[1] - ay, at[0] - ax]:
                     p = (H - 1 - at[1] - ay, at[0] - ax)

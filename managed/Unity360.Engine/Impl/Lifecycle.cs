@@ -180,7 +180,7 @@ namespace Unity360.Engine
             {
                 if (c is NBehaviour b)
                 {
-                    if (b.Awoken && b.Enabled) Behaviours.Send(b, b.Messages.OnDisable);
+                    Behaviours.Disable(b);
                     // A GameObject going inactive stops its behaviours' coroutines.
                     Coroutines.StopAll(b);
                 }
@@ -204,13 +204,12 @@ namespace Unity360.Engine
             var go = t.GameObject;
             if (go.Destroyed) return;
             if (go.Spawn != null) SpawnTrace.Gone(go);
-            bool active = go.ActiveInHierarchy;
             foreach (var child in t.Children.ToArray()) DestroyTree(child, false);
             foreach (var c in go.Components.ToArray())
             {
                 if (c is NBehaviour b)
                 {
-                    if (active && b.Awoken && b.Enabled) Behaviours.Send(b, b.Messages.OnDisable);
+                    Behaviours.Disable(b);
                     if (b.Awoken) Behaviours.Send(b, b.Messages.OnDestroy);
                     Coroutines.StopAll(b);
                 }
@@ -227,7 +226,7 @@ namespace Unity360.Engine
         {
             if (c is NBehaviour b)
             {
-                if (c.GameObject.ActiveInHierarchy && b.Awoken && b.Enabled) Behaviours.Send(b, b.Messages.OnDisable);
+                Behaviours.Disable(b);
                 if (b.Awoken) Behaviours.Send(b, b.Messages.OnDestroy);
                 Coroutines.StopAll(b);
             }

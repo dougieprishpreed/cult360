@@ -11,6 +11,9 @@ namespace Unity360.Engine
     // operations returned as objects, and arguments Unity 6 dropped, added or retyped. Each says which glue it reaches.
     public static unsafe partial class Icalls
     {
+        /// <summary>A list filled from native code (Mesh.GetIndices into a list, as ProBuilder's planes do): its length.</summary>
+        public static void UnityEngine_NoAllocHelpers__Internal_ResizeList(object list, int size) => L_UnityEngine_NoAllocHelpers__ResizeList(list, size);
+
         // ------------------------------------------------------------ async operations
 
         /// <summary>

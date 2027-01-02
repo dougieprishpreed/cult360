@@ -202,7 +202,7 @@ namespace Unity360.Engine
     /// <summary>
     /// A ParticleSystem's modules as serialized, read once a prefab or scene object (instances share it): the main
     /// module, emission (rate and bursts), shape, size / rotation / colour / velocity / force over lifetime and the
-    /// texture sheet (grid or sprites). Noise, collision, sub-emitters, trails and lights are left out.
+    /// texture sheet (grid or sprites). Sub-emitters too (at birth and death). Noise, collision, trails and lights are left out.
     /// </summary>
     public sealed class PConfig
     {
@@ -238,6 +238,13 @@ namespace Unity360.Engine
         public float Cycles = 1f;
         public PCurve FrameOverTime, StartFrame;
         public Sprite[] Sprites = Array.Empty<Sprite>();
+        /// <summary>A sub-emitter: its system's object in the same file; when it emits (0 along a particle's life from its birth, 1 as
+        /// it collides, 2 as it dies); what its particles take from that particle (1 colour, 2 size, 4 rotation); how often.</summary>
+        public struct Sub { public long PathId; public int Type, Inherit; public float Probability; }
+        public Sub[] Subs = Array.Empty<Sub>();
+        /// <summary>InheritVelocityModule: a sub-emitter's particles start with this much of their parent particle's velocity.</summary>
+        public bool InheritOn;
+        public PCurve Inherit;
 
         /// <summary>A copy for one system whose scripts change its modules (its curves are never written, only replaced).</summary>
         public PConfig Copy() => (PConfig)MemberwiseClone();
@@ -365,6 +372,19 @@ namespace Unity360.Engine
                 c.Sprites = list.ToArray();
                 if (c.Sprites.Length == 0) c.UvOn = false;
             }
+
+            var sm = Tree.Get(t, "SubModule");
+            if (Tree.Bool(sm, "enabled"))
+            {
+                var subs = new List<Sub>();
+                foreach (var e in Tree.List(sm, "subEmitters"))
+                    if (Tree.Get(e, "emitter") is PPtr p && !p.IsNull && p.FileId == 0)
+                        subs.Add(new Sub { PathId = p.PathId, Type = (int)Tree.Int(e, "type"), Inherit = (int)Tree.Int(e, "properties"), Probability = Tree.Float(e, "emitProbability", 1f) });
+                c.Subs = subs.ToArray();
+            }
+            var iv = Tree.Get(t, "InheritVelocityModule");
+            c.InheritOn = Tree.Bool(iv, "enabled");
+            if (c.InheritOn) c.Inherit = PCurve.Read(Tree.Get(iv, "m_Curve"), 1f);
             return c;
         }
 
@@ -376,6 +396,8 @@ namespace Unity360.Engine
     {
         public Vector3 Pos, Vel, Rot3;
         public float Age, Life, Size, SizeY, SizeZ, Rot, Rnd, Rnd2;
+        /// <summary>How far it went (counted for the sub-emitters that emit by distance).</summary>
+        public float Way;
         public Color Color;
         public int Row;
     }
@@ -458,6 +480,8 @@ namespace Unity360.Engine
             if (!startPending) return;
             startPending = false;
             var c = Config;
+            isSub = FindParent(c);
+            FindSubs(c);
             if (burstsDone.Length != c.Bursts.Length) burstsDone = new int[c.Bursts.Length]; else Array.Clear(burstsDone);
             delay = c.StartDelay.Eval(0f, Rand());
             moved = false; distAcc = 0f;
@@ -550,7 +574,7 @@ namespace Unity360.Engine
                 delay -= dt;
                 if (delay > 0f) { Age(c, dt); return; }
             }
-            if (Emitting && c.Emission)
+            if (Emitting && c.Emission && !isSub)
             {
                 float t0 = Time, t1 = Time + dt;
                 float nt = Math.Clamp(t0 / c.Duration, 0f, 1f);
@@ -595,8 +619,13 @@ namespace Unity360.Engine
             for (int i = 0; i < Count; i++)
             {
                 ref var p = ref P[i];
+                float age0 = p.Age;
                 p.Age += dt;
-                if (p.Age >= p.Life) { P[i] = P[Count - 1]; Count--; i--; continue; }
+                if (p.Age >= p.Life)
+                {
+                    if (subs != null) { var dead = p; Event(c, ref dead, 2); }
+                    P[i] = P[Count - 1]; Count--; i--; continue;
+                }
                 float f = p.Age / p.Life;
                 p.Vel += g * (gm * dt);
                 if (c.ForceOn)
@@ -613,11 +642,137 @@ namespace Unity360.Engine
                 }
                 p.Pos += vel * dt;
                 if (c.RotOn) p.Rot += c.RotCurve.Eval(f, p.Rnd) * dt;
+                if (subs != null) Along(c, ref p, vel, age0, f);
                 if (p.Pos.x < lo.x) lo.x = p.Pos.x; if (p.Pos.x > hi.x) hi.x = p.Pos.x;
                 if (p.Pos.y < lo.y) lo.y = p.Pos.y; if (p.Pos.y > hi.y) hi.y = p.Pos.y;
                 if (p.Pos.z < lo.z) lo.z = p.Pos.z; if (p.Pos.z > hi.z) hi.z = p.Pos.z;
             }
             Lo = lo; Hi = hi;
+        }
+
+        // ---- sub-emitters ----
+        // A system another one names as its sub-emitter emits only where that one's particles are, never by itself: 1,515 of the
+        // game's would have (run 19: the co-op bonus's black ring round the Lamb, its parent's rate held at 0 by the game).
+        bool isSub;
+        NParticleSystem[] subs;
+        internal bool IsSub => isSub;
+
+        /// <summary>Whether a system above this one in the hierarchy names it as its sub-emitter (Unity keeps them so).</summary>
+        bool FindParent(PConfig c)
+        {
+            var me = src ?? Data;
+            if (me == null || GameObject == null) return false;
+            for (var t = GameObject.Transform.Parent; t != null; t = t.Parent)
+                foreach (var k in t.GameObject.Components)
+                    if (k is NParticleSystem above && (above.src ?? above.Data)?.File == me.File)
+                        foreach (var s in above.Config.Subs) if (s.PathId == me.PathId) return true;
+            return false;
+        }
+
+        void FindSubs(PConfig c)
+        {
+            subs = null;
+            var me = src ?? Data;
+            if (c.Subs.Length == 0 || me == null || GameObject == null) return;
+            var found = new NParticleSystem[c.Subs.Length];
+            bool any = false;
+            Particles.Below(GameObject.Transform, p =>
+            {
+                var o = p.src ?? p.Data;
+                if (o == null || o.File != me.File) return;
+                for (int i = 0; i < found.Length; i++) if (found[i] == null && c.Subs[i].PathId == o.PathId) { found[i] = p; any = true; }
+            });
+            if (any) subs = found;
+        }
+
+        NParticleSystem SubAt(int i)
+        {
+            var s = subs[i];
+            return s != null && !s.Destroyed && s.GameObject != null && s.GameObject.ActiveInHierarchy && s.Config.Emission ? s : null;
+        }
+
+        /// <summary>A particle collided (1) or died (2): those sub-emitters' bursts at once.</summary>
+        void Event(PConfig c, ref PParticle p, int type)
+        {
+            for (int i = 0; i < subs.Length; i++)
+            {
+                if (c.Subs[i].Type != type || SubAt(i) is not NParticleSystem s) continue;
+                if (c.Subs[i].Probability < 1f && Rand() >= c.Subs[i].Probability) continue;
+                int n = 0;
+                foreach (var b in s.Config.Bursts) if (b.Probability >= 1f || Rand() < b.Probability) n += Math.Max(0, (int)Math.Round(b.Count.Eval(0f, Rand())));
+                if (n > 0) s.EmitFrom(this, c, ref p, p.Vel, n, 0f, c.Subs[i].Inherit);
+            }
+        }
+
+        /// <summary>A living particle's birth sub-emitters over the step from age0: their rate, distance and bursts on its own clock.</summary>
+        void Along(PConfig c, ref PParticle p, Vector3 vel, float age0, float f)
+        {
+            float way0 = p.Way;
+            p.Way += vel.magnitude * (p.Age - age0);
+            for (int i = 0; i < subs.Length; i++)
+            {
+                if (c.Subs[i].Type != 0 || SubAt(i) is not NParticleSystem s) continue;
+                var q = s.Config;
+                // the same particle emits or not for its whole life
+                if (c.Subs[i].Probability < 1f && Frac(p.Rnd * 7.31f + p.Rnd2 + i * 0.37f) >= c.Subs[i].Probability) continue;
+                float lag = q.StartDelay.Eval(0f, p.Rnd), a = age0 - lag, b = p.Age - lag;
+                if (b <= 0f || (!q.Looping && a >= q.Duration)) continue;
+                a = Math.Max(0f, a);
+                if (!q.Looping) b = Math.Min(b, q.Duration);
+                float nt = Frac(a / q.Duration);
+                float rate = Math.Max(0f, q.Rate.Eval(nt, p.Rnd2));
+                int n = (int)(b * rate) - (int)(a * rate);
+                if (q.RateDistance != null)
+                {
+                    float per = Math.Max(0f, q.RateDistance.Eval(nt, p.Rnd2));
+                    n += (int)(p.Way * per) - (int)(way0 * per);
+                }
+                int loop0 = q.Looping ? (int)(a / q.Duration) : 0, loop1 = q.Looping ? (int)(b / q.Duration) : 0;
+                for (int k = 0; k < q.Bursts.Length; k++)
+                {
+                    ref var u = ref q.Bursts[k];
+                    for (int l = loop0; l <= loop1; l++)
+                        for (int y = 0; y < (u.Cycles <= 0 ? 1000 : u.Cycles); y++)
+                        {
+                            float in1 = u.Time + y * u.Interval, at = l * q.Duration + in1;
+                            if (at >= b || in1 > q.Duration) break;
+                            if (at < a || (u.Probability < 1f && Rand() >= u.Probability)) continue;
+                            n += Math.Max(0, (int)Math.Round(u.Count.Eval(nt, Rand())));
+                        }
+                }
+                if (n > 0) s.EmitFrom(this, c, ref p, vel, Math.Min(n, q.MaxParticles), nt, c.Subs[i].Inherit);
+            }
+        }
+
+        static float Frac(float v) => v - (float)Math.Floor(v);
+
+        /// <summary>This sub-emitter's particles at a parent's particle: placed there, with its velocity's share (InheritVelocity), colour and size.</summary>
+        void EmitFrom(NParticleSystem parent, PConfig pc, ref PParticle p, Vector3 vel, int n, float nt, int inherit)
+        {
+            EnsureStarted();
+            var c = Config;
+            var tr = GameObject.Transform;
+            Vector3 at = p.Pos, v = vel;
+            if (pc.Space != 1) { at = parent.SimMatrix().MultiplyPoint3x4(at); v = parent.GameObject.Transform.Rotation * v; }
+            Vector3 off = at - tr.Position;
+            if (c.Space != 1) { MathX.Invert(SimMatrix(), out var inv); off = inv.MultiplyVector(off); v = Quaternion.Inverse(tr.Rotation) * v; }
+            int from = Count;
+            Emit(n, nt);
+            float f = Math.Clamp(p.Age / p.Life, 0f, 1f);
+            for (int i = from; i < Count; i++)
+            {
+                ref var q = ref P[i];
+                q.Pos += off;
+                if (c.InheritOn) q.Vel += v * c.Inherit.Eval(nt, q.Rnd);
+                if ((inherit & 1) != 0) q.Color *= pc.ColorOn ? p.Color * pc.ColorOver.Eval(f, p.Rnd) : p.Color;
+                if ((inherit & 2) != 0)
+                {
+                    float k = p.Size * (pc.SizeOn ? pc.SizeCurve.Eval(f, p.Rnd) : 1f);
+                    q.Size *= k; q.SizeY *= k; q.SizeZ *= k;
+                }
+                if ((inherit & 4) != 0) { q.Rot += p.Rot; q.Rot3 += p.Rot3; }
+                if (i == 0) Lo = Hi = q.Pos; else { Lo = Vector3.Min(Lo, q.Pos); Hi = Vector3.Max(Hi, q.Pos); }
+            }
         }
 
         /// <summary>
@@ -874,7 +1029,7 @@ namespace Unity360.Engine
             if (withChildren && ps.GameObject != null) Below(ps.GameObject.Transform, act);
         }
 
-        static void Below(NTransform t, Action<NParticleSystem> act)
+        internal static void Below(NTransform t, Action<NParticleSystem> act)
         {
             foreach (var ch in t.Children)
             {

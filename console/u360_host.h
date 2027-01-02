@@ -63,6 +63,9 @@ typedef struct u360_vertex {
 /* Render textures (what a camera or a blit drew this frame) as textures:
  * U360_RT_BASE + the engine's number for one (Effects.TargetId). */
 #define U360_RT_BASE 0x40000000
+/* A graded camera's picture (a view with clear bit 16) is drawn at this scale, for the light over 1 the game's half floats
+ * keep and its grade goes by (room.frag, grade.frag; ConsoleHost3D.PictureScale is the same number). */
+#define U360_PICTURE_SCALE 0.6f
 /* The first texture ids are the host's own (the boot's loading icon: u360_shot.h); the glue numbers the game's from here. */
 #define U360_HOST_TEXTURES 16
 
@@ -107,6 +110,11 @@ typedef struct u360_item {
 } u360_item;
 #define U360_UI_STENCIL 0x80u
 
+/* Mode 66 (room.frag), a whole picture's: texture a camera's, textures[0] its colour tables, in its u360_fx the tables again,
+ * U360_ITS_DEPTH and the ground's map; drawn as mode 60 where that can't be. Mode 67 (shadow.frag), a mesh item into that map.
+ * Mode 68 (paper.frag), a whole picture's: two palettes and the tile of its grain and pattern. Mode 69 (uilines.frag), a canvas
+ * item's: the noise, the lines, the mask. */
+#define U360_ITS_DEPTH (-2)
 /* Items of modes 52 (2D), 53 and 54 (3D, the second writing depth): Cult of the Lamb's COTL/FX_ParticleMaster_A
  * shaders (particle.frag, particlepolar.frag). item.block is its place in u360_frame.fx: the gradient's, noise A's and
  * noise B's textures (-1 none: white) and the fragment program's seven vectors (ParticleFx.cs). */
@@ -117,7 +125,7 @@ typedef struct u360_fx {
 
 /* A view: its rect in its target's pixels (from the bottom left), clear (1
  * the colour, 2 depth and stencil, 4 go on in the target with what it held:
- * after a grab's copy) and colour, its items; the target: 0 the
+ * after a grab's copy, 8 its depth is read after it: mode 66) and colour, its items; the target: 0 the
  * screen, else a render texture's number (U360_RT_BASE + it as a texture),
  * tw x th pixels, cleared with alpha a. */
 typedef struct u360_view {

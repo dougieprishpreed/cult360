@@ -16,6 +16,30 @@ namespace Unity360.Engine
         public Vector2 AnchorMin = new Vector2(0.5f, 0.5f), AnchorMax = new Vector2(0.5f, 0.5f);
         public Vector2 SizeDelta = new Vector2(100, 100), Pivot = new Vector2(0.5f, 0.5f);
 
+        // What a layout component sets here, and which: one on this object (a fitter) and its parent's group at most.
+        // Unity has the layout run again when an animation wrote it (RectTransform.reapplyDrivenProperties): the layout's
+        // value is the one drawn. Here the animation leaves it alone (NAnimator.BindRect), the same picture without a
+        // layout pass each frame.
+        NBehaviour driver0, driver1;
+        DrivenTransformProperties driven0, driven1;
+
+        /// <summary>A layout component says what it sets (DrivenRectTransformTracker.Add, empty in Unity's player: a game's fix calls this).</summary>
+        public static void Drive(UObject driver, RectTransform rect, DrivenTransformProperties what)
+        {
+            if (!(Objects.Of(rect) is NRectTransform rt) || !(Objects.Of(driver) is NBehaviour by)) return;
+            if (rt.driver0 == by) rt.driven0 |= what;
+            else if (rt.driver1 == by) rt.driven1 |= what;
+            else if (!Drives(rt.driver0)) { rt.driver0 = by; rt.driven0 = what; }
+            else { rt.driver1 = by; rt.driven1 = what; }
+        }
+
+        static bool Drives(NBehaviour by) => by != null && !by.Destroyed && by.GameObject != null && Behaviours.ActiveAndEnabled(by);
+
+        /// <summary>Whether a layout that is on sets any of these (a parent's group: while it is the parent).</summary>
+        public bool Driven(DrivenTransformProperties what) =>
+            (driven0 & what) != 0 && Drives(driver0) && (driver0.GameObject == GameObject || driver0.GameObject == Parent?.GameObject)
+            || (driven1 & what) != 0 && Drives(driver1) && (driver1.GameObject == GameObject || driver1.GameObject == Parent?.GameObject);
+
         public override void Load(ChobObject co, SceneBuild b)
         {
             var t = co.Tree;

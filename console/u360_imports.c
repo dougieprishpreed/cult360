@@ -154,6 +154,9 @@ static U8 unorm8(float f) {
     return (U8)(f <= 0.0f ? 0 : f >= 1.0f ? 255 : (int)(f * 255.0f + 0.5f));
 }
 
+static unsigned* draw_casts;   /* the items of the graded view that cast a shadow (u360_draw3d.inc) */
+static unsigned draw_cast_cap, draw_cast_count;
+static float draw_scale = 1.0f;   /* of the colours drawn into the view now (U360_PICTURE_SCALE) */
 static void draw_view_add(const float* xywh, unsigned clear, float r, float g, float b, unsigned target, unsigned tw, unsigned th, float a) {
     u360_view* v;
     if (!draw_grow((void**)&draw_views, &draw_view_cap, draw_view_count + 1, sizeof(u360_view))) return;
@@ -163,10 +166,12 @@ static void draw_view_add(const float* xywh, unsigned clear, float r, float g, f
     v->w = xywh[2];
     v->h = xywh[3];
     v->clear = clear;
-    v->r = r;
-    v->g = g;
-    v->b = b;
+    draw_scale = (clear & 16u) ? U360_PICTURE_SCALE : 1.0f;
+    v->r = r * draw_scale;
+    v->g = g * draw_scale;
+    v->b = b * draw_scale;
     v->first_item = draw_item_count;
+    if (clear & 8u) draw_cast_count = 0;
     v->items = 0;
     v->target = target;
     v->tw = tw;
@@ -439,7 +444,7 @@ static remap_page* remap_page_for(const u360_item* it) {
     int page;
     /* the light ray reads two more textures at its uvs; the Knight's glow and
      * the Bishop's darkness sample render textures */
-    if (it->texture < 0 || (unsigned)it->texture >= plat_cap || it->mode == 6 || it->mode == 8 || it->mode == 9) return NULL;
+    if (it->texture < 0 || (unsigned)it->texture >= plat_cap || it->mode == 6 || it->mode == 8 || it->mode == 9 || it->mode == 73) return NULL;
     page = page_of_plat[it->texture] - 1;
     if (page < 0 || rm_pages[page].count == 0) return NULL;
     return &rm_pages[page];
@@ -974,7 +979,7 @@ static int fx_read(const U8* p, float* colour, int* data) {
     int k;
     if (!draw_grow((void**)&draw_fxs, &draw_fx_cap, draw_fx_count + 1, sizeof(u360_fx))) return -1;
     x = &draw_fxs[draw_fx_count];
-    for (k = 0; k < 3; k++) x->textures[k] = draw_texture((int)le32(p + 4 * k));
+    for (k = 0; k < 3; k++) { int id = (int)le32(p + 4 * k); x->textures[k] = id == U360_ITS_DEPTH ? id : draw_texture(id); }
     for (k = 0; k < 28; k++) x->v[k] = lef(p + 12 + 4 * k);
     for (k = 0; k < 4; k++) colour[k] = lef(p + 124 + 4 * k);
     *data = (int)le32(p + 140);
@@ -1003,7 +1008,7 @@ static void fx_item(u360_item* it, const U8* p) {
     int c;
     if (at < 0) { it->mode = 0; return; }
 #ifdef U360_HOST_NATIVE
-    memcpy(fx_test, p, sizeof(fx_test));
+    if (it->mode == 52) memcpy(fx_test, p, sizeof(fx_test));
 #endif
     it->block = (unsigned)at;
     for (k = 0; k < it->count; k++, v++) {
@@ -1052,6 +1057,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     blend[1] = unorm8(tint[1]);
     blend[2] = unorm8(tint[2]);
     blend[3] = unorm8((flags & 1) ? lef(a + 28) : tint[3]);
+    if (draw_scale != 1.0f && (mode < 52 || mode == 73)) for (k = 0; k < 3; k++) blend[k] = (U8)(blend[k] * draw_scale + 0.5f);
     /* a clipped triangle is at most a heptagon: five triangles */
     if (!draw_grow((void**)&draw_verts, &draw_vert_cap, draw_vert_count + (clipped ? ntri / 3 * 15 : ntri), sizeof(u360_vertex)) ||
         !draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + 1, sizeof(u360_item)))
@@ -1065,6 +1071,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     for (k = 0; k < 12; k++) it->params[k] = mode == 6 ? (k < 3 ? lef(a + 112 + 4 * k) : 0.0f) : lef(a + 128 + 4 * k);
     /* mode 51 (LogoDesaturate_ScreenSpace): its last four values in slots 28-30 and 45 (ConsoleHost.HostItem) */
     for (k = 12; k < 16; k++) it->params[k] = mode == 51 ? lef(a + (k < 15 ? 112 + 4 * (k - 12) : 180)) : 0.0f;
+    if (mode == 73) for (k = 0; k < 3; k++) it->params[k] *= draw_scale;   /* uiuber.frag's fill */
     it->stencil = le32(a + 124) & 0xFFu;
     it->filter = (le32(a + 124) >> 8) & 7u;   /* the stencil word's bit 8: FilterMode.Point, 9 and 10: U and V repeat */
     it->uistencil = le32(a + 184);
@@ -1073,7 +1080,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     if (!clipped) {
         draw_item_unclipped(it, tri, ntri, pos, npos, uv, nuv, col, ncol, affine ? m : NULL, blend);
         if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
-        if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
+        if ((mode == 52 || (mode >= 66 && mode < 70)) && it < draw_items + draw_item_count) fx_item(it, a + 188);
         if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
         if (draw_spin_set) spin_items(kept_from);
         draw_build_ms += draw_now_ms() - t0;
@@ -1122,7 +1129,7 @@ void i4_u3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     }
     draw_item_done(it);
     if (mode == 5 && it < draw_items + draw_item_count) sdf_item(it, blend);
-    if (mode == 52 && it < draw_items + draw_item_count) fx_item(it, a + 188);
+    if ((mode == 52 || (mode >= 66 && mode < 70)) && it < draw_items + draw_item_count) fx_item(it, a + 188);
     if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
     if (draw_spin_set) spin_items(kept_from);
     draw_build_ms += draw_now_ms() - t0;

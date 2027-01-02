@@ -20,6 +20,19 @@ namespace Unity360.Engine
         public static Sprite UnityEngine_Sprite__CreateSprite_Injected(Texture2D texture, ref Rect rect, ref Vector2 pivot, float pixelsPerUnit, uint extrude, SpriteMeshType meshType, ref Vector4 border, bool generateFallbackPhysicsShape, SecondarySpriteTexture[] secondaryTexture)
             => L_UnityEngine_Sprite__INTERNAL_CALL_Create(texture, ref rect, ref pivot, pixelsPerUnit, extrude, meshType, ref border, generateFallbackPhysicsShape);
 
+        // ------------------------------------------------------------ Renderer: its materials into the caller's array (GetMaterials, GetSharedMaterials)
+
+        public static int UnityEngine_Renderer__GetMaterialCount(Renderer self) => Rend(self)?.Materials.Length ?? 0;
+        public static void UnityEngine_Renderer__CopySharedMaterialArray(Renderer self, Material[] m) => Fill(m, L_UnityEngine_Renderer__GetSharedMaterialArray(self));
+        public static void UnityEngine_Renderer__CopyMaterialArray(Renderer self, Material[] m) => Fill(m, L_UnityEngine_Renderer__GetMaterialArray(self));
+        static void Fill(Material[] to, Material[] from) { if (to != null) Array.Copy(from, to, Math.Min(from.Length, to.Length)); }
+
+        // ------------------------------------------------------------ Graphics.DrawMesh
+
+        public static void UnityEngine_Graphics__Internal_DrawMesh_Injected(Mesh mesh, int submeshIndex, ref Matrix4x4 matrix, Material material, int layer, Camera camera, MaterialPropertyBlock properties,
+            UnityEngine.Rendering.ShadowCastingMode castShadows, bool receiveShadows, Transform probeAnchor, UnityEngine.Rendering.LightProbeUsage lightProbeUsage, LightProbeProxyVolume lightProbeProxyVolume)
+            => Scene3D.AskMesh(MeshData.Of(mesh), submeshIndex, in matrix, material, layer, Objects.Of(camera) as NCamera, BlockOf(properties));
+
         // ------------------------------------------------------------ Physics2D: every hit in an array (never null)
 
         public static RaycastHit2D[] UnityEngine_Physics2D__LinecastAll_Internal_Injected(ref PhysicsScene2D physicsScene, ref Vector2 start, ref Vector2 end, ref ContactFilter2D contactFilter)

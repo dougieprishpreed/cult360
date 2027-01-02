@@ -33,7 +33,19 @@ namespace Unity360.Engine
         // a vertex: position, uv, tangent, normal, colour
         internal const int Stride = 12 + 8 + 16 + 12 + 4, UvAt = 12, TangentAt = 20, NormalAt = 36, ColorAt = 48;
 
-        public override void Added() { base.Added(); if (!Scene3D.shapes.Contains(this)) Scene3D.shapes.Add(this); }
+        static Material plain;
+        /// <summary>One made by a script starts with two plain sprite materials, as Unity's does (the fill's, the edges'): a
+        /// generated room's ground puts its own in their places (GenerateRoom.CreateSpriteShape), and had none to replace.</summary>
+        public override void Added()
+        {
+            base.Added();
+            if (Materials.Length == 0)
+            {
+                if (plain == null) { var sh = Shader.Find("Sprites/Default"); if (sh != null) plain = new Material(sh) { name = "Sprites-Default" }; }
+                Materials = new[] { plain, plain };
+            }
+            if (!Scene3D.shapes.Contains(this)) Scene3D.shapes.Add(this);
+        }
         public override void Removed() { base.Removed(); Scene3D.shapes.Remove(this); Free(); }
 
         public override void Load(ChobObject co, SceneBuild b)

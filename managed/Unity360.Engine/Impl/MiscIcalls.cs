@@ -63,6 +63,7 @@ namespace Unity360.Engine
             [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_items")]
             static extern ref T[] Items(System.Collections.Generic.List<T> list);
             public static T[] Of(System.Collections.Generic.List<T> l) => Items(l);
+            public static ref T[] Ref(System.Collections.Generic.List<T> l) => ref Items(l);
         }
     }
 }
