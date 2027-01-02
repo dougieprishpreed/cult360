@@ -333,6 +333,11 @@ def split_cold(cdir, linkmap, hot_list, all_cold=False):
                     hot.add(line[2:].rstrip("\n"))
                 elif line.startswith("C "):
                     cold.add(line[2:].rstrip("\n"))
+        # A method the sampling didn't know is -O2, in case it runs often; not one the coverage run (ran_functions.txt)
+        # says never ran (build 53: 6,635 unknown since build 49's sampling; few bytes, most are paged or tiny).
+        if os.path.exists(RAN_LIST):
+            with open(RAN_LIST, encoding="utf-8") as f:
+                cold.update(n for n in (line[2:].rstrip("\n") for line in f if line.startswith("N ")) if n not in hot)
         names = function_names(linkmap, os.path.join(cdir, "player.h"))
     sig = re.compile(r"^\w+ (f\d+)\(wasmModuleInstance\* instance")
     n_hot = n_cold = n_new = 0

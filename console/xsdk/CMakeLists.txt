@@ -158,7 +158,9 @@ target_link_options(cult360 PRIVATE "-Wl,--wrap=srt_plat_commit")
 # when one of its functions is first called. cov75 (2026-12-11): 8 of the 150 MB of player code ran from boot to Game
 # Biome Intro.
 set(U360_PAGED_DIR "${U360_PLAYER_C}/paged")
-set(U360_PAGE_REGION_MB 24 CACHE STRING "the region paged code is loaded into, MB")
+# 24 up to build 52: run 19 had 19.8 MB in it, the code of the fight and the player among it, which ran_functions.txt
+# now keeps in the XEX (2.8 MB).
+set(U360_PAGE_REGION_MB 16 CACHE STRING "the region paged code is loaded into, MB")
 if(EXISTS "${U360_PAGED_DIR}/stubs.S")
     file(GLOB PAGED_SOURCES "${U360_PAGED_DIR}/g*.c")
     add_library(u360_paged OBJECT ${PAGED_SOURCES})
